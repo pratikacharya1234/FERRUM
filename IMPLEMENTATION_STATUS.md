@@ -1,7 +1,7 @@
 # FERRUM Implementation Status
 
-**Status**: Experimental — working CPU training stack + benchmarked raw CUDA layer, not yet connected
-**Last Updated**: July 24, 2026
+**Status**: Experimental — working CPU training stack; CUDA layer and GPU dispatch exist but are unverified on GPU hardware
+**Last Updated**: December 4, 2026
 
 This document states what is *verified*, what merely *exists*, and what is
 *known broken*. "Verified" means we ran it and looked at the output, not that
@@ -18,63 +18,30 @@ FERRUM has two working halves:
    accuracy, and CIFAR-10 (real data, 5000-image subset, MLP + Adam, 3 epochs):
    train loss 1.93 → 1.40, test accuracy 34.8% → 39.8% vs 10% random baseline.
 2. **Raw CUDA layer** (`ferrum-cuda`): CUDA Driver API + cuBLAS + NVRTC loaded
-   via `dlopen` at runtime. Verified on an A100: 144–162 TFLOPS TF32,
-   272 TFLOPS FP16, ~30 µs fused element-wise chains, ~2850 GB/s alloc+fill.
+   via `dlopen` at runtime. No GPU benchmark or correctness run is recorded
+   in the repository, so its performance and correctness are unverified.
 
-**The two halves are connected and end-to-end GPU training is verified**
-(2026-07-25): `Tensor` ops on `Device::Cuda` dispatch to cuBLAS + NVRTC
-kernels through a registered backend (`ferrum_cuda::register_gpu_backend()`),
-confirmed correct on an A100 by `examples/gpu_smoke.rs` (41/41 checks incl.
-autograd backward and Adam-path math). **CIFAR-10 trains on GPU with a loss
-curve numerically equivalent to CPU (1.93 → 1.39 over 3 epochs, test acc
-39.1% vs 39.8% CPU) at 0.2 s/epoch vs 33 s on CPU — ~165× faster.** F32
-only; unimplemented ops fail loudly instead of silently computing on CPU.
+**The two halves are connected in code**: `Tensor` ops on `Device::Cuda`
+dispatch to cuBLAS + NVRTC kernels through a registered backend
+(`ferrum_cuda::register_gpu_backend()`). `examples/gpu_smoke.rs` is the
+correctness gate for that path, but no run of it is recorded in the
+repository, so **GPU compute and GPU training are unverified**. Earlier
+versions of this document reported A100 results; they were removed because
+nothing in the repository backs them. F32 only; unimplemented ops fail loudly
+instead of silently computing on CPU.
 
 ---
 
-## Test Summary (measured 2026-07-24, `cargo test --workspace --release`)
+## Test Summary
 
-**217 tests, 0 failures.** Per-crate (unit + integration + doc tests):
-
-| Crate | Tests | Notes |
-|---|---|---|
-| `ferrum-core` | 60 | Tensor/shape/dtype/device/storage + 7 doc tests |
-| `ferrum-cuda` | 43 | FFI structure tests; GPU-dependent paths need real hardware |
-| `ferrum-nn` | 29 | Layer construction + forward shapes |
-| `ferrum-autograd` | 27 | Tape, backward, gradient checks (incl. 13 integration) |
-| `ferrum-data` | 20 | Datasets, samplers, transforms |
-| `ferrum-optim` | 19 | SGD/Adam/scheduler math |
-| `ferrum-distributed` | 15 | Local/simulated collectives |
-| `ferrum` (facade) | 2 | |
-| `ferrum-ops` | 2 | |
-| `ferrum-serialize` | **0** | **No test coverage — treat save/load as unverified** |
-| `ferrum-examples` | 0 | Examples are run manually, not tested |
+This document no longer lists test counts: they went stale with every change.
+Run `cargo test --workspace`; the counts measured for each release are in
+[CHANGELOG.md](CHANGELOG.md). `cargo test` never runs GPU code: GPU-dependent
+tests return early when no CUDA device is present.
 
 What the tests do **not** cover: GPU execution correctness (CI has no GPU),
 backward passes for conv/recurrent/attention layers, serialization round-trips,
 and multi-process distributed runs.
-
----
-
-## Verified GPU Performance (A100-SXM4-40GB, Colab, CUDA 12)
-
-Via `cargo run --release --example bench` — exercises `ferrum-cuda` directly.
-
-| Benchmark | Result (range over runs) | Reference (PyTorch, same GPU) |
-|---|---|---|
-| Matmul TF32 4096³ (cuBLAS) | 144–165 TFLOPS | ~156 TFLOPS |
-| Matmul FP16 4096³ (`cublasGemmEx`) | 268–272 TFLOPS | ~312 TFLOPS |
-| Fused element-wise chain, 1M elements (NVRTC) | 23–30 µs | ~30 µs |
-| Alloc + fill 256 MB (memory pool) | 2850–3000 GB/s | ~2000 GB/s |
-
-FP16 details (measured, not guessed):
-- `CUBLAS_GEMM_DEFAULT_TENSOR_OP` (99) + `CUBLAS_COMPUTE_32F_FAST_16F` (74):
-  **272 TFLOPS** — current configuration.
-- `CUBLAS_GEMM_DEFAULT` (−1), same compute type: **230 TFLOPS** — the
-  non-deprecated constant is *slower* here; that's why the deprecated one is
-  kept, with a comment, in `ferrum-cuda/src/cublas.rs`.
-- The remaining ~13% gap to PyTorch is the `cublasGemmEx` vs `cublasLt`
-  difference (workspace + heuristic algorithm search), not a tuning issue.
 
 ---
 
@@ -87,9 +54,9 @@ unit-tested, end-to-end unproven) · **Broken/Missing** (known not to work).
 |---|---|---|
 | `ferrum-core` tensors (CPU) | Verified | Full op set on CPU; naive matmul (slow, correct) |
 | `ferrum-core` CUDA storage | Verified | alloc / zero-fill / HtoD / DtoH via dlopen |
-| `ferrum-core` CUDA compute | **Verified** (A100, 28/28 smoke) | Ops dispatch to a registered `GpuBackend` (cuBLAS + NVRTC kernels, F32); loud errors otherwise. Includes autograd backward on GPU |
+| `ferrum-core` CUDA compute | Exists (unverified on GPU) | Ops dispatch to a registered `GpuBackend` (cuBLAS + NVRTC kernels, F32); loud errors otherwise. Includes autograd backward on GPU |
 | `ferrum-autograd` | Verified | For the primitive op set listed below |
-| `ferrum-cuda` cuBLAS/NVRTC | Verified | Benchmarked on A100 (numbers above) |
+| `ferrum-cuda` cuBLAS/NVRTC | Exists (unverified on GPU) | No benchmark or GPU run recorded in the repository |
 | `ferrum-nn` Linear + activations | Verified | Trains end to end (XOR, CIFAR-10 example) |
 | `ferrum-nn` Conv/RNN/LSTM/GRU/Transformer | Exists | Forward + shape tests only; trainability undemonstrated |
 | `ferrum-optim` SGD/Adam | Verified | In-place updates through shared storage confirmed |
@@ -102,7 +69,11 @@ unit-tested, end-to-end unproven) · **Broken/Missing** (known not to work).
 
 `add`, `sub`, `mul`, `div` (all with broadcast gradient reduction to each
 operand's shape), `matmul`, `sum`, `mean`, `sum_dim`, `cat`, `pow`, `exp`,
-`log`, `relu`, `sigmoid`, `tanh`, `neg`.
+`log`, `relu`, `sigmoid`, `tanh`, `neg`; and in `ferrum-nn`, `gelu` (exact
+erf), `softmax`, `log_softmax`, `Dropout` / `dropout_with_mask` (backward
+reuses the forward mask), `l1_loss`, `smooth_l1_loss`. The `ferrum-nn` ops are
+checked against PyTorch, values and input gradients, in
+`ferrum-nn/tests/backward_reference.rs`.
 
 Verified empirically by `examples/grad_probe.rs`, which checks gradient
 existence and shape for the patterns used in training. Run it after touching
@@ -116,20 +87,14 @@ cargo run --release --example grad_probe
 
 ## Known Issues (current, honest)
 
-1. **GPU op dispatch and GPU training: VERIFIED on A100 (2026-07-25).**
-   `examples/gpu_smoke.rs` passes **41/41** on an A100-SXM4-40GB (CUDA
-   12.8): every dispatched op (matmul incl. transposed views and
-   [128,3072] training shapes, broadcast binary, unary, scalar, reductions,
-   `contiguous`, expand views, in-place updates), the full cross-entropy
-   chain intermediate-by-intermediate, a complete training step with
-   gradient parity vs CPU, and the Adam denominator on mixed-sign values.
-   CIFAR-10 GPU training matches the CPU loss curve at ~165× speed.
-   Two real bugs were found and fixed during verification:
+1. **GPU op dispatch and GPU training are unverified.** Run
+   `examples/gpu_smoke.rs` on a CUDA machine and keep its log before relying
+   on GPU results. Two bugs in that path are fixed in code:
    - `CudaDevice::new` created a second CUDA context, invalidating cached
-     kernel handles (CUDA error 400) — it now reuses the current context.
-   - NVRTC kernels compiled with `--use_fast_math`, whose `powf` is NaN
-     for negative bases — Adam's `grad.pow(2.0)` NaN'd the weights on the
-     first optimizer step. Fast math is off; `pow(2.0)` is `x*x`.
+     kernel handles; it now reuses the current context.
+   - NVRTC kernels were compiled with `--use_fast_math`, whose `powf` is NaN
+     for negative bases, so Adam's `grad.pow(2.0)` would NaN the weights.
+     Fast math is off; `pow(2.0)` is `x*x`.
 2. **CPU matmul is a naive triple loop.** `ferrum-ops` has tiled/parallel/BLAS
    variants that are not wired into `Tensor::matmul`.
 3. **`expand` is not tracked by autograd.** A pre-expanded operand receives a
@@ -147,8 +112,8 @@ cargo run --release --example grad_probe
    untrainable).
 5. **The MNIST example does not train.** Forward-only on synthetic data; kept
    as an API demo. XOR and CIFAR-10 are the real training examples.
-6. **FP16 matmul uses deprecated algo 99 deliberately** (272 vs 230 TFLOPS —
-   see benchmark section).
+6. **FP16 matmul uses deprecated algo 99 deliberately** (see
+   `ferrum-cuda/src/cublas.rs`; no benchmark is recorded in the repository).
 7. **`ferrum-serialize` is untested.**
 
 ---
@@ -164,11 +129,10 @@ lands. The "GPU-first" design goal stands; the implementation is not there yet.
 
 ## Roadmap (ordered by impact)
 
-1. **GPU op dispatch**: route `Tensor::matmul` / element-wise ops to
-   cuBLAS/NVRTC for `Device::Cuda` tensors. Turns benchmark numbers into
-   training speed.
-2. **`cublasLt`**: workspace + `cublasLtMatmulAlgoGetHeuristic` to close
-   FP16 272 → ~312 TFLOPS.
+1. **Verify GPU dispatch on hardware**: run `examples/gpu_smoke.rs` and a
+   CIFAR-10 GPU run, and commit the logs.
+2. **`cublasLt`**: workspace + `cublasLtMatmulAlgoGetHeuristic` for FP16
+   matmul.
 3. **CPU BLAS matmul** in `Tensor::matmul`.
 4. **Backward coverage** for conv/recurrent/attention layers, with gradient
    checks in `grad_probe` style.

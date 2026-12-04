@@ -9,7 +9,7 @@ keywords = ["deep-learning", "distributed", "training", "gpu"]
 categories = ["science"]
 
 [dependencies]
-ferrum-core = { path = "../ferrum-core", version = "1.0.0" }
+ferrum-core = { path = "../ferrum-core", version = "0.3.0" }
 thiserror = "1.0"
 parking_lot = "0.12"
 crossbeam-channel = "0.5"

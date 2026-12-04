@@ -44,8 +44,22 @@ pub fn l1_loss(predictions: &Tensor, targets: &Tensor) -> Result<Tensor> {
     let diff = predictions.sub(targets)?;
     let data = diff.to_vec::<f32>()?;
     let abs_data: Vec<f32> = data.iter().map(|&x| x.abs()).collect();
-    let abs_tensor = Tensor::from_slice(&abs_data, diff.shape().to_vec(), diff.device())?;
+    // d|x|/dx = sign(x), with sign(0) = 0 as in PyTorch.
+    let abs_tensor = ferrum_core::autograd_ops::elementwise_f32("abs_backward", &diff, abs_data, || {
+        data.iter().map(|&x| sign(x)).collect()
+    })?;
     abs_tensor.mean()
+}
+
+/// `sign(x)` with `sign(0) = 0` (PyTorch's subgradient choice at 0).
+fn sign(x: f32) -> f32 {
+    if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
 }
 
 /// Smooth L1 Loss (Huber loss with delta=1).
@@ -69,20 +83,28 @@ pub fn smooth_l1_loss(predictions: &Tensor, targets: &Tensor) -> Result<Tensor> 
             abs_x - 0.5
         }
     }).collect();
-    let smooth_tensor = Tensor::from_slice(&smooth_data, diff.shape().to_vec(), diff.device())?;
+    // Derivative: x where |x| < 1, sign(x) elsewhere.
+    let smooth_tensor = ferrum_core::autograd_ops::elementwise_f32(
+        "smooth_l1_backward",
+        &diff,
+        smooth_data,
+        || data.iter().map(|&x| if x.abs() < 1.0 { x } else { sign(x) }).collect(),
+    )?;
     smooth_tensor.mean()
 }
 
-/// Cross Entropy Loss (without softmax).
+/// Cross Entropy Loss with soft targets (without softmax).
 ///
-/// Expects log probabilities as input (use with log_softmax).
+/// Expects log probabilities as input (use with log_softmax). Matches PyTorch's
+/// soft-target cross entropy with mean reduction: sum over classes, then mean
+/// over the batch (the leading dimension).
 ///
 /// ```text
-/// CE = -(1/n) Σ targets * log(predictions)
+/// CE = -(1/N) Σ_n Σ_c targets[n,c] * log_probs[n,c]
 /// ```
 pub fn cross_entropy_loss(log_probs: &Tensor, targets: &Tensor) -> Result<Tensor> {
     let product = targets.mul(log_probs)?;
-    product.mean()?.neg()
+    product.sum_dim(-1, false)?.mean()?.neg()
 }
 
 /// Negative Log Likelihood loss.
@@ -98,6 +120,7 @@ pub fn cross_entropy_loss(log_probs: &Tensor, targets: &Tensor) -> Result<Tensor
 /// * `log_probs` - Log probabilities from log_softmax, shape [batch, classes]
 /// * `targets` - Class indices, shape [batch]
 pub fn nll_loss(log_probs: &Tensor, targets: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("nll_loss", &[log_probs, targets])?;
     let log_probs_data = log_probs.to_vec::<f32>()?;
     let targets_data = targets.to_vec::<i64>()?;
     let batch_size = targets_data.len();
@@ -117,39 +140,10 @@ pub fn nll_loss(log_probs: &Tensor, targets: &Tensor) -> Result<Tensor> {
 
 /// Softmax function along specified dimension.
 ///
-/// Numerically stable: subtracts max before exp.
+/// Numerically stable: subtracts max before exp. Same function as
+/// [`crate::activation::softmax`], including its backward.
 pub fn softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
-    let shape = input.shape();
-    let ndim = shape.len() as i64;
-    let dim = if dim < 0 { ndim + dim } else { dim } as usize;
-
-    let data = input.to_vec::<f32>()?;
-    let mut output = vec![0.0f32; data.len()];
-    let dim_size = shape[dim];
-    let outer: usize = shape[..dim].iter().product();
-    let inner: usize = shape[dim + 1..].iter().product();
-
-    for o in 0..outer {
-        for i in 0..inner {
-            let mut max_val = f32::NEG_INFINITY;
-            for d in 0..dim_size {
-                let idx = o * dim_size * inner + d * inner + i;
-                max_val = max_val.max(data[idx]);
-            }
-            let mut sum = 0.0f32;
-            for d in 0..dim_size {
-                let idx = o * dim_size * inner + d * inner + i;
-                let v = (data[idx] - max_val).exp();
-                output[idx] = v;
-                sum += v;
-            }
-            for d in 0..dim_size {
-                let idx = o * dim_size * inner + d * inner + i;
-                output[idx] /= sum;
-            }
-        }
-    }
-    Tensor::from_slice(&output, shape.to_vec(), input.device())
+    crate::activation::softmax(input, dim)
 }
 
 /// Log Softmax function along a dimension.

@@ -424,6 +424,39 @@ pub struct Storage {
 }
 
 impl Storage {
+    /// True if both handles point at the same buffer. Locking one buffer twice
+    /// (read and write) from the same thread deadlocks, so callers check this first.
+    pub fn same_buffer(&self, other: &Storage) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Lock `dst` for writing and `src` for reading, always in the same global
+    /// order (by lock address), so two threads running `a op= b` and `b op= a`
+    /// cannot each hold one lock while waiting for the other.
+    ///
+    /// # Panics
+    ///
+    /// Panics if both handles share one buffer: that would lock one `RwLock`
+    /// twice and deadlock. Callers copy the source first (see `same_buffer`).
+    pub fn lock_write_read<'a, T: bytemuck::Pod>(
+        dst: &'a Storage,
+        src: &'a Storage,
+    ) -> (StorageWriteGuard<'a, T>, StorageReadGuard<'a, T>) {
+        assert!(
+            !dst.same_buffer(src),
+            "lock_write_read: source and destination share a buffer"
+        );
+        if Arc::as_ptr(&dst.inner) < Arc::as_ptr(&src.inner) {
+            let w = dst.write_as::<T>();
+            let r = src.read_as::<T>();
+            (w, r)
+        } else {
+            let r = src.read_as::<T>();
+            let w = dst.write_as::<T>();
+            (w, r)
+        }
+    }
+
     /// Create uninitialized storage of the given size.
     ///
     /// # Warning
@@ -458,13 +491,13 @@ impl Storage {
     /// Get the size in bytes.
     #[inline]
     pub fn size(&self) -> usize {
-        self.inner.read().size
+        self.inner.read_recursive().size
     }
 
     /// Get the device.
     #[inline]
     pub fn device(&self) -> Device {
-        self.inner.read().device
+        self.inner.read_recursive().device
     }
 
     /// Check if this storage has a unique reference (not shared).
@@ -488,7 +521,7 @@ impl Storage {
             return Ok(false);
         }
 
-        let new_inner = self.inner.read().clone_data()?;
+        let new_inner = self.inner.read_recursive().clone_data()?;
         self.inner = Arc::new(RwLock::new(new_inner));
         Ok(true)
     }
@@ -499,7 +532,7 @@ impl Storage {
     /// for kernel launches; it must never be dereferenced on the host.
     #[inline]
     pub fn device_ptr(&self) -> u64 {
-        self.inner.read().ptr.as_ptr() as u64
+        self.inner.read_recursive().ptr.as_ptr() as u64
     }
 
     /// Copy `dst.len()` bytes starting at `byte_offset` into host memory.
@@ -508,7 +541,7 @@ impl Storage {
     /// (`cuMemcpyDtoH`). This is the only sanctioned way to read CUDA
     /// storage contents from the host.
     pub fn copy_to_host(&self, dst: &mut [u8], byte_offset: usize) -> Result<()> {
-        let inner = self.inner.read();
+        let inner = self.inner.read_recursive();
         if byte_offset + dst.len() > inner.size {
             return Err(FerrumError::InternalError {
                 message: format!(
@@ -645,12 +678,17 @@ impl Storage {
 
     /// Read data as a typed slice.
     ///
+    /// Read locks are recursive: a thread that already holds a read lock on this
+    /// buffer (for example `x.mul(&x)`) gets a second one even while a writer on
+    /// another thread is queued. A fair read would wait behind that writer, and the
+    /// writer waits for the first read, so the two threads would deadlock.
+    ///
     /// # Panics
     ///
     /// Panics if the size is not aligned to `T`.
     pub fn read_as<T: bytemuck::Pod>(&self) -> StorageReadGuard<'_, T> {
         StorageReadGuard {
-            guard: self.inner.read(),
+            guard: self.inner.read_recursive(),
             _marker: std::marker::PhantomData,
         }
     }
@@ -676,7 +714,7 @@ impl Storage {
     /// - The pointer is not used after the storage is dropped
     #[inline]
     pub unsafe fn as_ptr(&self) -> *const u8 {
-        self.inner.read().as_ptr()
+        self.inner.read_recursive().as_ptr()
     }
 
     /// Get raw pointer for write access (use with caution).
@@ -695,7 +733,7 @@ impl Storage {
 
 impl std::fmt::Debug for Storage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let inner = self.inner.read();
+        let inner = self.inner.read_recursive();
         f.debug_struct("Storage")
             .field("size", &inner.size)
             .field("device", &inner.device)

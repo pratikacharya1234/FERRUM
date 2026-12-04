@@ -94,15 +94,35 @@ impl Linear {
 
 impl Module for Linear {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        // input: [batch, in_features]
+        // input: [..., in_features] (any leading dims, e.g. [batch, seq, in])
         // weight: [in_features, out_features]
         // output = input @ weight + bias
-        let output = input.matmul(&self.weight)?;
+        let in_shape = input.shape().to_vec();
+        let ndim = in_shape.len();
+        if ndim == 0 {
+            return Err(ferrum_core::FerrumError::InvalidShape {
+                message: "Linear input must have at least one dimension".to_string(),
+            });
+        }
+        let out_features = self.weight.shape()[1];
+        // Matmul runs on 2-D operands: flatten leading dims, multiply, restore them.
+        let flat = if ndim == 2 {
+            input.clone()
+        } else {
+            let rows: usize = in_shape[..ndim - 1].iter().product();
+            input.reshape(vec![rows, in_shape[ndim - 1]])?
+        };
+        let mut output = flat.matmul(&self.weight)?;
 
         if let Some(ref bias) = self.bias {
-            output.add(bias)
-        } else {
+            output = output.add(bias)?;
+        }
+        if ndim == 2 {
             Ok(output)
+        } else {
+            let mut out_shape = in_shape[..ndim - 1].to_vec();
+            out_shape.push(out_features);
+            output.reshape(out_shape)
         }
     }
 

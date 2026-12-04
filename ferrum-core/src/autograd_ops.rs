@@ -46,7 +46,8 @@ pub type RecordCallback = Arc<
         Box<dyn BackwardFn>,  // backward function
         &[u64],               // input tensor IDs
         u64,                  // output tensor ID
-        Vec<Tensor>,          // saved tensors for backward
+        Vec<Tensor>,          // saved tensors for backward (values, not routing)
+        Vec<Tensor>,          // input tensors: receive gradients in backward
     )
     + Send
     + Sync,
@@ -137,12 +138,19 @@ pub fn new_tensor_id() -> u64 {
 /// Record an operation to the computation graph.
 ///
 /// The output_tensor_id should be the tensor_id of the result tensor.
+///
+/// `inputs` are the tensors the op consumed, in the same order as the
+/// gradients returned by `backward`. They are stored separately from
+/// `saved_tensors` so that gradients reach the inputs even when the op
+/// saves nothing (e.g. sum, neg, exp).
 pub fn record_operation(
     backward_fn: Box<dyn BackwardFn>,
-    input_tensor_ids: &[u64],
+    inputs: &[&Tensor],
     output_tensor_id: u64,
     saved_tensors: Vec<Tensor>,
 ) {
+    let input_tensor_ids: Vec<u64> = inputs.iter().map(|t| t.autograd_id()).collect();
+    let input_tensors: Vec<Tensor> = inputs.iter().map(|t| (*t).clone()).collect();
     // First, check if enabled and get the callback (if any) without holding borrow
     let record_fn = AUTOGRAD_CTX.with(|ctx| {
         let ctx = ctx.borrow();
@@ -155,7 +163,7 @@ pub fn record_operation(
     
     // Call the callback outside of the borrow
     if let Some(record) = record_fn {
-        record(backward_fn, input_tensor_ids, output_tensor_id, saved_tensors);
+        record(backward_fn, &input_tensor_ids, output_tensor_id, saved_tensors, input_tensors);
     }
 }
 
@@ -371,6 +379,137 @@ impl BackwardFn for SumBackward {
     }
 }
 
+/// Backward of a permutation view: the gradient is permuted back by the inverse.
+#[derive(Clone)]
+pub struct PermuteBackward {
+    pub inverse_perm: Vec<usize>,
+}
+
+impl BackwardFn for PermuteBackward {
+    fn name(&self) -> &'static str { "permute_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.permute(&self.inverse_perm)?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Backward of a reshape: the gradient is reshaped back to the input shape.
+#[derive(Clone)]
+pub struct ReshapeBackward {
+    pub input_shape: Vec<usize>,
+}
+
+impl BackwardFn for ReshapeBackward {
+    fn name(&self) -> &'static str { "reshape_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.reshape(self.input_shape.clone())?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Backward of a broadcast: sums the gradient over the broadcast dimensions
+/// (leading dims added by expand, and size-1 input dims that were expanded).
+#[derive(Clone)]
+pub struct ExpandBackward {
+    pub input_shape: Vec<usize>,
+}
+
+impl BackwardFn for ExpandBackward {
+    fn name(&self) -> &'static str { "expand_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        let mut g = grad_output.clone();
+        let extra = g.ndim() - self.input_shape.len();
+        for _ in 0..extra {
+            g = g.sum_dim(0, false)?;
+        }
+        for (d, &size) in self.input_shape.iter().enumerate() {
+            if size == 1 && g.shape()[d] != 1 {
+                g = g.sum_dim(d as i64, true)?;
+            }
+        }
+        Ok(vec![Some(g)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Backward of an op that returns its input's values unchanged (e.g. contiguous copy).
+#[derive(Clone)]
+pub struct IdentityBackward;
+
+impl BackwardFn for IdentityBackward {
+    fn name(&self) -> &'static str { "identity_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.clone())])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Fail loudly when an op with no backward would silently drop gradients.
+///
+/// Call this at the top of any op that builds its output without recording it
+/// on the tape. It only fires while autograd is recording and an input needs a
+/// gradient, so inference is unaffected.
+pub fn require_backward(op: &str, inputs: &[&Tensor]) -> Result<()> {
+    if is_autograd_enabled() && inputs.iter().any(|t| t.requires_grad()) {
+        return Err(crate::FerrumError::not_implemented(format!(
+            "autograd: `{op}` has no backward implemented, so its gradient would be \
+             silently dropped. Run it outside the gradient tape, or do not require \
+             gradients on its inputs."
+        )));
+    }
+    Ok(())
+}
+
+/// Scalar multiply backward: gradient is scaled by the same scalar.
+#[derive(Clone)]
+pub struct ScaleBackward {
+    pub scalar: f64,
+}
+
+impl BackwardFn for ScaleBackward {
+    fn name(&self) -> &'static str { "scale_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.mul_scalar(self.scalar)?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Scalar add backward: the gradient passes through unchanged.
+#[derive(Clone)]
+pub struct AddScalarBackward;
+
+impl BackwardFn for AddScalarBackward {
+    fn name(&self) -> &'static str { "add_scalar_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.clone())])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
 /// Mean backward: gradient is 1/n expanded to input shape.
 #[derive(Clone)]
 pub struct MeanBackward {
@@ -581,6 +720,96 @@ impl BackwardFn for NegBackward {
     }
 }
 
+/// Backward of an elementwise op whose local derivative was computed during the
+/// forward pass and saved as `saved[0]` (same shape as the input):
+/// `grad_input = grad_output * derivative`.
+///
+/// Used by ops whose forward is a host loop (GELU, dropout, |x|, smooth-L1):
+/// computing the derivative next to the value keeps the two consistent, and
+/// for dropout it is how the forward mask is reused.
+#[derive(Clone)]
+pub struct ElementwiseBackward {
+    pub op: &'static str,
+}
+
+impl BackwardFn for ElementwiseBackward {
+    fn name(&self) -> &'static str { self.op }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.mul(&saved[0])?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Build the output of a host-computed elementwise op and, when a gradient is
+/// needed, record it with [`ElementwiseBackward`].
+///
+/// `derivative` is only called when the op is recorded, so inference pays
+/// nothing for it. It must return one value per element, in the same
+/// (row-major) order as `values`.
+pub fn elementwise_f32(
+    op: &'static str,
+    input: &Tensor,
+    values: Vec<f32>,
+    derivative: impl FnOnce() -> Vec<f32>,
+) -> Result<Tensor> {
+    let shape = input.shape().to_vec();
+    let out = Tensor::from_slice(&values, shape.clone(), input.device())?;
+    if !(is_autograd_enabled() && input.requires_grad()) {
+        return Ok(out);
+    }
+    let deriv = Tensor::from_slice(&derivative(), shape, input.device())?;
+    let out = out.into_op_output();
+    record_operation(
+        Box::new(ElementwiseBackward { op }),
+        &[input],
+        out.autograd_id(),
+        vec![deriv],
+    );
+    Ok(out)
+}
+
+/// Softmax backward along `dim`, from the saved output `y = softmax(x)`:
+/// `grad_x = y * (grad_y - sum(grad_y * y, dim))`.
+#[derive(Clone)]
+pub struct SoftmaxBackward {
+    pub dim: i64,
+}
+
+impl BackwardFn for SoftmaxBackward {
+    fn name(&self) -> &'static str { "softmax_backward" }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        let y = &saved[0];
+        let dot = grad_output.mul(y)?.sum_dim(self.dim, true)?;
+        let grad = grad_output.sub(&dot)?.mul(y)?;
+        Ok(vec![Some(grad)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record a softmax along `dim` (non-negative) whose output `out` was computed
+/// on the host. Returns `out` unchanged when no gradient is needed.
+pub fn record_softmax(input: &Tensor, out: Tensor, dim: usize) -> Result<Tensor> {
+    if !(is_autograd_enabled() && input.requires_grad()) {
+        return Ok(out);
+    }
+    let out = out.into_op_output();
+    record_operation(
+        Box::new(SoftmaxBackward { dim: dim as i64 }),
+        &[input],
+        out.autograd_id(),
+        vec![out.detach()],
+    );
+    Ok(out)
+}
+
 // ============================================================================
 // HELPER FUNCTIONS
 // ============================================================================
@@ -616,8 +845,11 @@ fn reduce_to_shape(grad: &Tensor, target_shape: &Shape) -> Result<Tensor> {
     
     // Sum over extra leading dimensions one at a time
     for _ in 0..offset {
-        // Sum along axis 0 repeatedly
+        // Sum over the leading axis, then drop it: sum_along_axis keeps the
+        // dimension, so without dropping it the next pass would sum a size-1 axis.
         result = sum_along_axis(&result, 0)?;
+        let rest: Vec<usize> = result.shape()[1..].to_vec();
+        result = result.reshape(rest)?;
     }
     
     // Now handle dimensions that were broadcast (size 1 in target)

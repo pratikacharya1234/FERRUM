@@ -648,14 +648,13 @@ impl Tensor {
         
         // Record operation for autograd
         if result.requires_grad && autograd_ops::is_autograd_enabled() {
-            let tensor_ids: Vec<u64> = tensors.iter().map(|t| t.tensor_id).collect();
             let sizes: Vec<usize> = tensors.iter().map(|t| t.shape()[axis]).collect();
             autograd_ops::record_operation(
                 Box::new(autograd_ops::CatBackward { 
                     dim: axis,
                     sizes,
                 }),
-                &tensor_ids,
+                tensors,
                 result.tensor_id,
                 vec![],
             );
@@ -807,6 +806,19 @@ impl Tensor {
         self
     }
 
+    /// Mark a freshly built op output as part of the autograd graph. Like
+    /// every other op output it requires a gradient but has no gradient slot:
+    /// only leaves keep `.grad()`.
+    pub(crate) fn into_op_output(mut self) -> Self {
+        self.requires_grad = true;
+        self
+    }
+
+    /// Unique autograd id of this tensor (used by the graph to link ops).
+    pub fn autograd_id(&self) -> u64 {
+        self.tensor_id
+    }
+
     /// Get the gradient tensor (if computed).
     pub fn grad(&self) -> Option<Tensor> {
         self.grad.as_ref().and_then(|g| g.read().clone())
@@ -873,17 +885,18 @@ impl Tensor {
         // If contiguous, we can create a view
         if self.is_contiguous() {
             let new_strides = new_shape.strides_contiguous();
-            return Ok(Self {
-                storage: self.storage.clone(),
-                shape: new_shape,
-                strides: new_strides,
-                offset: self.offset,
-                dtype: self.dtype,
-                device: self.device,
-                requires_grad: self.requires_grad,
-                grad: self.grad.clone(),
-                tensor_id: self.tensor_id, // Keep same ID for views
-            });
+            let out = self.new_view(new_shape.clone(), new_strides, self.offset);
+            if self.requires_grad && autograd_ops::is_autograd_enabled() {
+                autograd_ops::record_operation(
+                    Box::new(autograd_ops::ReshapeBackward {
+                        input_shape: self.shape().to_vec(),
+                    }),
+                    &[self],
+                    out.autograd_id(),
+                    vec![],
+                );
+            }
+            return Ok(out);
         }
 
         // Non-contiguous: need to make contiguous first
@@ -903,22 +916,42 @@ impl Tensor {
         }
 
         #[cfg(feature = "cuda")]
-        if self.device.is_cuda() {
-            let mut new_tensor = self.cuda_materialize_contiguous()?;
-            new_tensor.requires_grad = self.requires_grad;
-            new_tensor.grad = self.grad.clone();
-            return Ok(new_tensor);
-        }
+        let new_tensor = if self.device.is_cuda() {
+            self.cuda_materialize_contiguous()?
+        } else {
+            self.copy_contiguous_cpu()?
+        };
+        #[cfg(not(feature = "cuda"))]
+        let new_tensor = self.copy_contiguous_cpu()?;
 
+        // A copy is a new value: its own identity and gradient slot. Its
+        // backward is the identity (the gradient is already in input layout).
+        let mut out = new_tensor;
+        out.tensor_id = autograd_ops::new_tensor_id();
+        out.requires_grad = self.requires_grad;
+        out.grad = if self.requires_grad {
+            Some(Arc::new(RwLock::new(None)))
+        } else {
+            None
+        };
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::IdentityBackward),
+                &[self],
+                out.autograd_id(),
+                vec![],
+            );
+        }
+        Ok(out)
+    }
+
+    /// Copy a non-contiguous tensor into fresh contiguous CPU storage.
+    fn copy_contiguous_cpu(&self) -> Result<Self> {
         // Need to copy data to new contiguous storage
         let mut new_tensor = unsafe { Self::uninit(self.shape.clone(), self.dtype, self.device) };
 
         // Copy data element by element respecting strides
         self.copy_to_contiguous(&mut new_tensor)?;
-
-        new_tensor.requires_grad = self.requires_grad;
-        new_tensor.grad = self.grad.clone();
-
         Ok(new_tensor)
     }
 
@@ -1242,6 +1275,11 @@ impl Tensor {
     }
 
     fn copy_to_contiguous_typed<T: Copy + bytemuck::Pod>(&self, dst: &mut Tensor) -> Result<()> {
+        if self.storage.same_buffer(&dst.storage) {
+            return Err(FerrumError::InternalError {
+                message: "copy_to_contiguous: destination shares a buffer with the source".to_string(),
+            });
+        }
         let src_data = self.storage.read_as::<T>();
         let mut dst_data = dst.storage.write_as::<T>();
 
@@ -1284,23 +1322,7 @@ impl Tensor {
 
         let mut perm: Vec<usize> = (0..ndim).collect();
         perm.swap(d0, d1);
-
-        let new_shape = self.shape.transpose(&perm)?;
-
-        let mut new_strides = self.strides.clone();
-        new_strides.swap(d0, d1);
-
-        Ok(Self {
-            storage: self.storage.clone(),
-            shape: new_shape,
-            strides: new_strides,
-            offset: self.offset,
-            dtype: self.dtype,
-            device: self.device,
-            requires_grad: self.requires_grad,
-            grad: self.grad.clone(),
-            tensor_id: self.tensor_id,
-        })
+        self.permute(&perm)
     }
 
     /// Transpose (for 2D tensors, swaps dimensions).
@@ -1319,17 +1341,48 @@ impl Tensor {
         let new_strides: SmallVec<[usize; MAX_INLINE_DIMS]> =
             dims.iter().map(|&d| self.strides[d]).collect();
 
-        Ok(Self {
+        let out = self.new_view(new_shape, new_strides, self.offset);
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            // inverse[dims[i]] = i: the gradient of output dim i maps back to input dim dims[i].
+            let mut inverse_perm = vec![0usize; dims.len()];
+            for (i, &d) in dims.iter().enumerate() {
+                inverse_perm[d] = i;
+            }
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::PermuteBackward { inverse_perm }),
+                &[self],
+                out.autograd_id(),
+                vec![],
+            );
+        }
+        Ok(out)
+    }
+
+    /// A view of `self` with its own autograd identity and gradient slot.
+    ///
+    /// Sharing `tensor_id` or the gradient cell with the source would make the
+    /// view's gradient land on the base tensor, untransposed.
+    fn new_view(
+        &self,
+        shape: Shape,
+        strides: SmallVec<[usize; MAX_INLINE_DIMS]>,
+        offset: usize,
+    ) -> Self {
+        Self {
             storage: self.storage.clone(),
-            shape: new_shape,
-            strides: new_strides,
-            offset: self.offset,
+            shape,
+            strides,
+            offset,
             dtype: self.dtype,
             device: self.device,
             requires_grad: self.requires_grad,
-            grad: self.grad.clone(),
-            tensor_id: self.tensor_id,
-        })
+            grad: if self.requires_grad {
+                Some(Arc::new(RwLock::new(None)))
+            } else {
+                None
+            },
+            tensor_id: autograd_ops::new_tensor_id(),
+        }
     }
 
     /// Add a dimension of size 1.
@@ -1350,17 +1403,16 @@ impl Tensor {
         };
         new_strides.insert(actual_dim, new_stride);
 
-        Ok(Self {
-            storage: self.storage.clone(),
-            shape: new_shape,
-            strides: new_strides,
-            offset: self.offset,
-            dtype: self.dtype,
-            device: self.device,
-            requires_grad: self.requires_grad,
-            grad: self.grad.clone(),
-            tensor_id: self.tensor_id,
-        })
+        let out = self.new_view(new_shape, new_strides, self.offset);
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::ReshapeBackward { input_shape: self.shape().to_vec() }),
+                &[self],
+                out.autograd_id(),
+                vec![],
+            );
+        }
+        Ok(out)
     }
 
     /// Remove dimensions of size 1.
@@ -1385,17 +1437,16 @@ impl Tensor {
             }
         };
 
-        Ok(Self {
-            storage: self.storage.clone(),
-            shape: new_shape,
-            strides: new_strides,
-            offset: self.offset,
-            dtype: self.dtype,
-            device: self.device,
-            requires_grad: self.requires_grad,
-            grad: self.grad.clone(),
-            tensor_id: self.tensor_id,
-        })
+        let out = self.new_view(new_shape, new_strides, self.offset);
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::ReshapeBackward { input_shape: self.shape().to_vec() }),
+                &[self],
+                out.autograd_id(),
+                vec![],
+            );
+        }
+        Ok(out)
     }
 
     /// Expand tensor to a larger size (broadcasting).
@@ -1408,17 +1459,16 @@ impl Tensor {
         // here produces strides that index past the underlying storage.
         let new_strides = self.broadcast_view_strides(new_shape.dims())?;
 
-        Ok(Self {
-            storage: self.storage.clone(),
-            shape: new_shape,
-            strides: new_strides,
-            offset: self.offset,
-            dtype: self.dtype,
-            device: self.device,
-            requires_grad: self.requires_grad,
-            grad: self.grad.clone(),
-            tensor_id: self.tensor_id,
-        })
+        let out = self.new_view(new_shape, new_strides, self.offset);
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::ExpandBackward { input_shape: self.shape().to_vec() }),
+                &[self],
+                out.autograd_id(),
+                vec![],
+            );
+        }
+        Ok(out)
     }
 
     /// Returns a new tensor that is a narrowed version of this tensor.
@@ -1430,6 +1480,7 @@ impl Tensor {
     /// * `start` - The starting index
     /// * `length` - The length of the narrowed dimension
     pub fn narrow(&self, dim: usize, start: usize, length: usize) -> Result<Self> {
+        autograd_ops::require_backward("narrow", &[self])?;
         let shape = self.shape();
         
         if dim >= shape.len() {
@@ -1608,6 +1659,7 @@ impl Tensor {
         if self.dtype == dtype {
             return Ok(self.clone());
         }
+        autograd_ops::require_backward("to_dtype", &[self])?;
 
         let contiguous = self.contiguous()?;
         let mut new_tensor = Self::zeros(self.shape.clone(), dtype, self.device);
@@ -1659,6 +1711,7 @@ impl Tensor {
         if self.device == device {
             return Ok(self.clone());
         }
+        autograd_ops::require_backward("to_device", &[self])?;
 
         // CPU to CPU is a no-op
         if self.device.is_cpu() && device.is_cpu() {
@@ -1734,7 +1787,7 @@ impl Tensor {
             };
             autograd_ops::record_operation(
                 Box::new(backward),
-                &[self.tensor_id, other.tensor_id],
+                &[self, other],
                 result.tensor_id,
                 vec![self.clone(), other.clone()], // Save inputs to set gradients
             );
@@ -1755,7 +1808,7 @@ impl Tensor {
             };
             autograd_ops::record_operation(
                 Box::new(backward),
-                &[self.tensor_id, other.tensor_id],
+                &[self, other],
                 result.tensor_id,
                 vec![self.clone(), other.clone()], // Save inputs to set gradients
             );
@@ -1772,7 +1825,7 @@ impl Tensor {
         if (self.requires_grad || other.requires_grad) && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::MulBackward),
-                &[self.tensor_id, other.tensor_id],
+                &[self, other],
                 result.tensor_id,
                 vec![self.clone(), other.clone()],
             );
@@ -1789,7 +1842,7 @@ impl Tensor {
         if (self.requires_grad || other.requires_grad) && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::DivBackward),
-                &[self.tensor_id, other.tensor_id],
+                &[self, other],
                 result.tensor_id,
                 vec![self.clone(), other.clone()],
             );
@@ -1800,17 +1853,139 @@ impl Tensor {
 
     /// Add a scalar.
     pub fn add_scalar(&self, scalar: f64) -> Result<Self> {
-        self.scalar_op(scalar, "add_scalar", |a, s| a + s, |a, s| a + s)
+        let mut result = self.scalar_op(scalar, "add_scalar", |a, s| a + s, |a, s| a + s)?;
+        result.requires_grad = self.requires_grad;
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::AddScalarBackward),
+                &[self],
+                result.tensor_id,
+                vec![],
+            );
+        }
+        Ok(result)
     }
 
     /// Multiply by a scalar.
     pub fn mul_scalar(&self, scalar: f64) -> Result<Self> {
-        self.scalar_op(scalar, "mul_scalar", |a, s| a * s, |a, s| a * s)
+        let mut result = self.scalar_op(scalar, "mul_scalar", |a, s| a * s, |a, s| a * s)?;
+        result.requires_grad = self.requires_grad;
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::ScaleBackward { scalar }),
+                &[self],
+                result.tensor_id,
+                vec![],
+            );
+        }
+        Ok(result)
     }
 
     // ========================================================================
     // IN-PLACE OPERATIONS (for optimizer updates, no autograd)
     // ========================================================================
+
+    /// Contiguous view of `other` that does not share a buffer with `self`.
+    ///
+    /// In-place ops take a write lock on `self` and a read lock on `other`. If both
+    /// tensors share one buffer those locks are on the same `RwLock`, which deadlocks,
+    /// so the aliased case copies `other` into its own buffer first.
+    fn unaliased_contiguous(&self, other: &Tensor) -> Result<Tensor> {
+        let c = other.contiguous()?;
+        if !self.storage.same_buffer(&c.storage) {
+            return Ok(c);
+        }
+        match c.dtype {
+            DType::F32 => Tensor::from_slice(&c.to_vec::<f32>()?, c.shape().to_vec(), c.device()),
+            DType::F64 => Tensor::from_slice(&c.to_vec::<f64>()?, c.shape().to_vec(), c.device()),
+            DType::I32 => Tensor::from_slice(&c.to_vec::<i32>()?, c.shape().to_vec(), c.device()),
+            DType::I64 => Tensor::from_slice(&c.to_vec::<i64>()?, c.shape().to_vec(), c.device()),
+            dtype => Err(FerrumError::UnsupportedDType { operation: "in-place op on aliased tensors", dtype }),
+        }
+    }
+
+    /// Storage index of every element of `self`, in row-major (logical) order.
+    fn storage_indices(&self) -> Vec<usize> {
+        let shape = self.shape();
+        let ndim = shape.len();
+        let numel = self.numel();
+        let mut out = Vec::with_capacity(numel);
+        let mut coords = vec![0usize; ndim];
+        for _ in 0..numel {
+            let mut idx = self.offset;
+            for d in 0..ndim {
+                idx += coords[d] * self.strides[d];
+            }
+            out.push(idx);
+            for d in (0..ndim).rev() {
+                coords[d] += 1;
+                if coords[d] < shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+        out
+    }
+
+    /// An in-place target must not map two elements to one storage slot. A stride
+    /// of 0 on a dimension longer than 1 (as `expand` makes) would do that, and the
+    /// result would depend on iteration order, so such targets are rejected.
+    fn check_inplace_target(&self, operation: &'static str) -> Result<()> {
+        let overlapping = self
+            .shape()
+            .iter()
+            .zip(self.strides.iter())
+            .any(|(&size, &stride)| size > 1 && stride == 0);
+        if overlapping {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "{operation}: target has overlapping elements (stride 0, e.g. from expand); \
+                     call contiguous() first"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// CPU body of `self op= other` for one element type. Honours the offset and
+    /// strides of both tensors, copies `other` first when it shares `self`'s buffer,
+    /// and takes the two locks in a fixed global order.
+    fn binary_inplace_cpu<T: Copy + bytemuck::Pod>(
+        &self,
+        other: &Tensor,
+        f: impl Fn(&mut T, T),
+    ) -> Result<()> {
+        let src = self.unaliased_contiguous(other)?;
+        let n = self.numel();
+        let (mut dst_guard, src_guard) = Storage::lock_write_read::<T>(&self.storage, &src.storage);
+        let src_vals = &src_guard.as_slice()[src.offset..src.offset + n];
+        let dst = dst_guard.as_mut_slice();
+        if self.is_contiguous() {
+            for (d, &s) in dst[self.offset..self.offset + n].iter_mut().zip(src_vals) {
+                f(d, s);
+            }
+        } else {
+            for (i, &s) in self.storage_indices().into_iter().zip(src_vals) {
+                f(&mut dst[i], s);
+            }
+        }
+        Ok(())
+    }
+
+    /// CPU body of a scalar in-place op; touches only the elements of `self`.
+    fn scalar_inplace_cpu<T: Copy + bytemuck::Pod>(&self, f: impl Fn(&mut T)) {
+        let n = self.numel();
+        let mut guard = self.storage.write_as::<T>();
+        let data = guard.as_mut_slice();
+        if self.is_contiguous() {
+            data[self.offset..self.offset + n].iter_mut().for_each(f);
+        } else {
+            for i in self.storage_indices() {
+                f(&mut data[i]);
+            }
+        }
+    }
 
     /// In-place subtraction: self = self - other
     ///
@@ -1840,25 +2015,10 @@ impl Tensor {
             return self.cuda_binary_inplace(other, crate::gpu::GpuBinaryOp::Sub);
         }
 
-        let other_contiguous = other.contiguous()?;
-
+        self.check_inplace_target("sub_inplace")?;
         match self.dtype {
-            DType::F32 => {
-                let mut self_data = self.storage.write_as::<f32>();
-                let other_data = other_contiguous.storage.read_as::<f32>();
-
-                for (s, o) in self_data.as_mut_slice().iter_mut().zip(other_data.as_slice().iter()) {
-                    *s -= *o;
-                }
-            }
-            DType::F64 => {
-                let mut self_data = self.storage.write_as::<f64>();
-                let other_data = other_contiguous.storage.read_as::<f64>();
-                
-                for (s, o) in self_data.as_mut_slice().iter_mut().zip(other_data.as_slice().iter()) {
-                    *s -= *o;
-                }
-            }
+            DType::F32 => self.binary_inplace_cpu::<f32>(other, |s, o| *s -= o)?,
+            DType::F64 => self.binary_inplace_cpu::<f64>(other, |s, o| *s -= o)?,
             _ => {
                 return Err(FerrumError::UnsupportedDType {
                     operation: "sub_inplace",
@@ -1896,25 +2056,10 @@ impl Tensor {
             return self.cuda_binary_inplace(other, crate::gpu::GpuBinaryOp::Add);
         }
 
-        let other_contiguous = other.contiguous()?;
-
+        self.check_inplace_target("add_inplace")?;
         match self.dtype {
-            DType::F32 => {
-                let mut self_data = self.storage.write_as::<f32>();
-                let other_data = other_contiguous.storage.read_as::<f32>();
-
-                for (s, o) in self_data.as_mut_slice().iter_mut().zip(other_data.as_slice().iter()) {
-                    *s += *o;
-                }
-            }
-            DType::F64 => {
-                let mut self_data = self.storage.write_as::<f64>();
-                let other_data = other_contiguous.storage.read_as::<f64>();
-                
-                for (s, o) in self_data.as_mut_slice().iter_mut().zip(other_data.as_slice().iter()) {
-                    *s += *o;
-                }
-            }
+            DType::F32 => self.binary_inplace_cpu::<f32>(other, |s, o| *s += o)?,
+            DType::F64 => self.binary_inplace_cpu::<f64>(other, |s, o| *s += o)?,
             _ => {
                 return Err(FerrumError::UnsupportedDType {
                     operation: "add_inplace",
@@ -1928,6 +2073,7 @@ impl Tensor {
 
     /// In-place scalar multiplication: self = self * scalar
     pub fn mul_scalar_inplace(&self, scalar: f64) -> Result<()> {
+        autograd_ops::require_backward("mul_scalar_inplace", &[self])?;
         #[cfg(feature = "cuda")]
         if self.device.is_cuda() {
             self.cuda_f32_only("mul_scalar_inplace")?;
@@ -1950,20 +2096,13 @@ impl Tensor {
                 });
         }
 
+        self.check_inplace_target("mul_scalar_inplace")?;
         match self.dtype {
             DType::F32 => {
-                let mut self_data = self.storage.write_as::<f32>();
                 let s = scalar as f32;
-                for v in self_data.as_mut_slice().iter_mut() {
-                    *v *= s;
-                }
+                self.scalar_inplace_cpu::<f32>(|v| *v *= s);
             }
-            DType::F64 => {
-                let mut self_data = self.storage.write_as::<f64>();
-                for v in self_data.as_mut_slice().iter_mut() {
-                    *v *= scalar;
-                }
-            }
+            DType::F64 => self.scalar_inplace_cpu::<f64>(|v| *v *= scalar),
             _ => {
                 return Err(FerrumError::UnsupportedDType {
                     operation: "mul_scalar_inplace",
@@ -2129,13 +2268,15 @@ impl Tensor {
 
     /// Negate the tensor with automatic differentiation.
     pub fn neg(&self) -> Result<Self> {
-        let result = self.mul_scalar(-1.0)?;
-        
+        // Compute directly (not via mul_scalar) so the op is recorded exactly once.
+        let mut result = self.scalar_op(-1.0, "neg", |a, s| a * s, |a, s| a * s)?;
+        result.requires_grad = self.requires_grad;
+
         // Record operation for autograd
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::NegBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![],
             );
@@ -2155,7 +2296,7 @@ impl Tensor {
                     Box::new(autograd_ops::SumBackward {
                         input_shape: self.shape.clone(),
                     }),
-                    &[self.tensor_id],
+                    &[self],
                     result.tensor_id,
                     vec![],
                 );
@@ -2193,7 +2334,7 @@ impl Tensor {
                 Box::new(autograd_ops::SumBackward {
                     input_shape: self.shape.clone(),
                 }),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![],
             );
@@ -2213,7 +2354,7 @@ impl Tensor {
                     Box::new(autograd_ops::MeanBackward {
                         input_shape: self.shape.clone(),
                     }),
-                    &[self.tensor_id],
+                    &[self],
                     result.tensor_id,
                     vec![],
                 );
@@ -2252,7 +2393,7 @@ impl Tensor {
                 Box::new(autograd_ops::MeanBackward {
                     input_shape: self.shape.clone(),
                 }),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![],
             );
@@ -2315,7 +2456,7 @@ impl Tensor {
                         dim: axis,
                         keepdim,
                     }),
-                    &[self.tensor_id],
+                    &[self],
                     result.tensor_id,
                     vec![],
                 );
@@ -2376,7 +2517,7 @@ impl Tensor {
                     dim: axis,
                     keepdim,
                 }),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![],
             );
@@ -2628,6 +2769,7 @@ impl Tensor {
     /// # Returns
     /// Tuple of (max_values, indices)
     pub fn max_dim(&self, dim: i64, keepdim: bool) -> Result<(Self, Self)> {
+        autograd_ops::require_backward("max_dim", &[self])?;
         let ndim = self.shape.ndim();
         let axis = if dim < 0 {
             (ndim as i64 + dim) as usize
@@ -2735,6 +2877,7 @@ impl Tensor {
     /// # Returns
     /// Tuple of (min_values, indices)
     pub fn min_dim(&self, dim: i64, keepdim: bool) -> Result<(Self, Self)> {
+        autograd_ops::require_backward("min_dim", &[self])?;
         let ndim = self.shape.ndim();
         let axis = if dim < 0 {
             (ndim as i64 + dim) as usize
@@ -2843,7 +2986,7 @@ impl Tensor {
             if self.requires_grad && autograd_ops::is_autograd_enabled() {
                 autograd_ops::record_operation(
                     Box::new(autograd_ops::PowBackward { exponent }),
-                    &[self.tensor_id],
+                    &[self],
                     result.tensor_id,
                     vec![self.clone()],
                 );
@@ -2884,7 +3027,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::PowBackward { exponent }),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![self.clone()],
             );
@@ -2906,7 +3049,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::ExpBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![result.clone()], // Save exp(x) for backward
             );
@@ -2923,7 +3066,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::LogBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![self.clone()],
             );
@@ -2988,7 +3131,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::ReLUBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![self.clone()],
             );
@@ -3009,7 +3152,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::SigmoidBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![result.clone()], // Save sigmoid(x) for backward
             );
@@ -3026,7 +3169,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::TanhBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![result.clone()], // Save tanh(x) for backward
             );
@@ -3088,7 +3231,7 @@ impl Tensor {
         if (self.requires_grad || other.requires_grad) && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::MatMulBackward),
-                &[self.tensor_id, other.tensor_id],
+                &[self, other],
                 result.tensor_id,
                 vec![self.clone(), other.clone()],
             );

@@ -210,6 +210,8 @@ fn conv1d_forward(
     input: &Tensor, weight: &Tensor, bias: Option<&Tensor>,
     stride: usize, padding: usize, dilation: usize, groups: usize,
 ) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("conv1d", &[input, weight])?;
+    if let Some(b) = bias { ferrum_core::autograd_ops::require_backward("conv1d", &[b])?; }
     let input_shape = input.shape();
     let weight_shape = weight.shape();
 
@@ -278,6 +280,8 @@ fn conv2d_forward(
     input: &Tensor, weight: &Tensor, bias: Option<&Tensor>,
     stride: (usize, usize), padding: (usize, usize), dilation: (usize, usize), groups: usize,
 ) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("conv2d", &[input, weight])?;
+    if let Some(b) = bias { ferrum_core::autograd_ops::require_backward("conv2d", &[b])?; }
     let input_shape = input.shape();
     let weight_shape = weight.shape();
 
@@ -361,6 +365,7 @@ fn conv2d_forward(
 fn max_pool2d_forward(
     input: &Tensor, kernel_size: (usize, usize), stride: (usize, usize), padding: (usize, usize),
 ) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("max_pool2d", &[input])?;
     let shape = input.shape();
     if shape.len() != 4 {
         return Err(FerrumError::ShapeMismatch {
@@ -406,6 +411,7 @@ fn max_pool2d_forward(
 fn avg_pool2d_forward(
     input: &Tensor, kernel_size: (usize, usize), stride: (usize, usize), padding: (usize, usize),
 ) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("avg_pool2d", &[input])?;
     let shape = input.shape();
     if shape.len() != 4 {
         return Err(FerrumError::ShapeMismatch {
@@ -452,6 +458,7 @@ fn avg_pool2d_forward(
 }
 
 fn adaptive_avg_pool2d_forward(input: &Tensor, output_size: (usize, usize)) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("adaptive_avg_pool2d", &[input])?;
     let shape = input.shape();
     if shape.len() != 4 {
         return Err(FerrumError::ShapeMismatch {
@@ -471,10 +478,11 @@ fn adaptive_avg_pool2d_forward(input: &Tensor, output_size: (usize, usize)) -> R
         for c in 0..channels {
             for oh in 0..out_h {
                 for ow in 0..out_w {
+                    // PyTorch bins: start = floor(o * in / out), end = ceil((o + 1) * in / out)
                     let ih_start = (oh * in_h) / out_h;
-                    let ih_end = ((oh + 1) * in_h) / out_h;
+                    let ih_end = ((oh + 1) * in_h).div_ceil(out_h);
                     let iw_start = (ow * in_w) / out_w;
-                    let iw_end = ((ow + 1) * in_w) / out_w;
+                    let iw_end = ((ow + 1) * in_w).div_ceil(out_w);
 
                     let mut sum = 0.0f32;
                     let mut count = 0;

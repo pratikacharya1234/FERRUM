@@ -76,6 +76,7 @@ impl CalibrationStats {
 /// # Formula
 /// `q = clamp(round(x / scale) + zero_point, 0, 255)`
 pub fn quantize_tensor(t: &Tensor, stats: &CalibrationStats) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("quantize_tensor", &[t])?;
     let data = t.to_vec::<f32>()?;
     let quantized: Vec<u8> = data
         .iter()
@@ -210,6 +211,7 @@ impl QuantizedLinear {
 
     /// Forward pass: quantized matmul + dequantize.
     pub fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("quantized_linear", &[input])?;
         // Quantize input
         let q_input = quantize_tensor(input, &self.input_stats)?;
 
@@ -218,7 +220,8 @@ impl QuantizedLinear {
         let fp_weight = dequantize_tensor(&self.weight, &self.weight_stats)?;
 
         // Matmul
-        let mut output = fp_input.matmul(&fp_weight)?;
+        // Weight is stored [out_features, in_features] (from_linear), so transpose for x @ W^T.
+        let mut output = fp_input.matmul(&fp_weight.t()?)?;
 
         // Add bias
         if let Some(bias) = &self.bias {
@@ -294,6 +297,7 @@ impl QuantizedConv2d {
 
     /// Forward pass: quantized conv2d.
     pub fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("quantized_conv2d", &[input])?;
         // Quantize input
         let q_input = quantize_tensor(input, &self.input_stats)?;
 

@@ -181,6 +181,7 @@ impl Default for Autocast {
 /// FP16 format: 1 sign bit, 5 exponent bits, 10 mantissa bits
 /// Range: ±65504, smallest normal: ~6e-8
 pub fn to_half(tensor: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("to_half", &[tensor])?;
     let data = tensor.to_vec::<f32>()?;
     let fp16_data: Vec<u16> = data.iter().map(|&x| f32_to_f16(x)).collect();
     
@@ -196,6 +197,7 @@ pub fn to_half(tensor: &Tensor) -> Result<Tensor> {
 /// BF16 format: 1 sign bit, 8 exponent bits, 7 mantissa bits
 /// Same range as FP32 but reduced precision
 pub fn to_bfloat16(tensor: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("to_bfloat16", &[tensor])?;
     let data = tensor.to_vec::<f32>()?;
     let bf16_data: Vec<u16> = data.iter().map(|&x| f32_to_bf16(x)).collect();
     
@@ -211,30 +213,40 @@ pub fn to_float(tensor: &Tensor) -> Result<Tensor> {
 
 /// Convert f32 to f16 (IEEE 754 half-precision).
 fn f32_to_f16(val: f32) -> u16 {
+    // Round to nearest, ties to even (IEEE 754), matching PyTorch's conversion.
     let bits = val.to_bits();
-    let sign = (bits >> 16) as u16 & 0x8000;
-    let exp = ((bits >> 23) as i32 - 127 + 15) as u16;
-    let mantissa = (bits >> 13) as u16 & 0x3FF;
-    
-    if exp == 0 {
-        // Zero or denormalized
-        if mantissa == 0 {
-            sign
-        } else {
-            sign | (mantissa >> 1)
-        }
-    } else if exp == 0x1F {
-        // Inf or NaN
-        sign | 0x7C00 | (mantissa >> 1)
-    } else if exp >= 0x1F {
-        // Overflow -> Inf
-        sign | 0x7C00
-    } else if exp == 1 {
-        // Denormalized
-        sign | (mantissa >> 1)
-    } else {
-        sign | (exp << 10) | mantissa
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let man = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        // Inf or NaN (keep NaN non-zero in the mantissa)
+        return sign | 0x7C00 | if man != 0 { 0x200 } else { 0 };
     }
+    let e = exp - 127 + 15; // half-precision biased exponent
+    if e >= 0x1F {
+        return sign | 0x7C00; // overflow -> infinity
+    }
+    if e <= 0 {
+        // Subnormal half (or zero). Value = m * 2^(e - 14) in units of the half subnormal step.
+        if e < -10 {
+            return sign; // below half the smallest subnormal: rounds to zero
+        }
+        let m = man | 0x0080_0000; // implicit leading bit
+        let shift = (14 - e) as u32;
+        let mut q = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        if rem > half || (rem == half && (q & 1) == 1) {
+            q += 1; // may carry into the smallest normal, which is correct
+        }
+        return sign | q as u16;
+    }
+    let mut out = ((e as u32) << 10) | (man >> 13);
+    let rem = man & 0x1FFF;
+    if rem > 0x1000 || (rem == 0x1000 && (out & 1) == 1) {
+        out += 1; // a carry into the exponent is also correct
+    }
+    sign | out as u16
 }
 
 /// Convert f16 to f32.
@@ -266,19 +278,13 @@ fn f16_to_f32(val: u16) -> f32 {
 
 /// Convert f32 to bf16 (brain floating point).
 fn f32_to_bf16(val: f32) -> u16 {
+    // Round to nearest, ties to even (the top 16 bits of f32, rounded), matching PyTorch.
     let bits = val.to_bits();
-    let sign = (bits >> 16) as u16 & 0x8000;
-    let exp = ((bits >> 23) as i32 - 127 + 127) as u16;
-    let mantissa = (bits >> 16) as u16 & 0x7F;
-    
-    if exp == 0 {
-        sign | (mantissa >> 1)
-    } else if exp >= 0xFF {
-        // Inf or NaN
-        sign | 0x7F80 | mantissa
-    } else {
-        sign | (exp << 7) | mantissa
+    if val.is_nan() {
+        return 0x7FC0;
     }
+    let rounded = bits.wrapping_add(0x7FFF + ((bits >> 16) & 1));
+    (rounded >> 16) as u16
 }
 
 /// Convert bf16 to f32.

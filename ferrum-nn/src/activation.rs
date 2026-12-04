@@ -86,6 +86,7 @@ impl Default for LeakyReLU {
 
 impl Module for LeakyReLU {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("leaky_relu", &[input])?;
         // LeakyReLU: x if x > 0 else negative_slope * x
         let data = input.to_vec::<f32>()?;
         let output: Vec<f32> = data.iter()
@@ -215,6 +216,7 @@ impl Default for ELU {
 
 impl Module for ELU {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("elu", &[input])?;
         // ELU: x if x > 0 else alpha * (exp(x) - 1)
         let data = input.to_vec::<f32>()?;
         let output: Vec<f32> = data.iter()
@@ -232,73 +234,39 @@ impl Module for ELU {
 // Functional API
 // ============================================================================
 
-/// Softmax function along specified dimension.
+/// Softmax function along specified dimension (negative `dim` counts from the end).
 /// Numerically stable: subtracts max before exp.
 pub fn softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
     let shape = input.shape();
     let ndim = shape.len() as i64;
-    let dim = if dim < 0 { ndim + dim } else { dim } as usize;
+    let d = if dim < 0 { ndim + dim } else { dim };
+    if d < 0 || d >= ndim {
+        return Err(ferrum_core::FerrumError::InvalidAxis { axis: dim, ndim: shape.len() });
+    }
+    let dim = d as usize;
 
-    // For last-dim softmax (most common), use optimized path
-    if dim == (ndim - 1) as usize {
-        let data = input.to_vec::<f32>()?;
-        let mut output = vec![0.0f32; data.len()];
-        let outer: usize = shape[..dim].iter().product();
-        let inner = shape[dim];
-
-        for o in 0..outer {
-            let base = o * inner;
-            // Find max for numerical stability
-            let mut max_val = f32::NEG_INFINITY;
-            for j in 0..inner {
-                max_val = max_val.max(data[base + j]);
-            }
-            // Compute exp(x - max) and sum
+    let data = input.to_vec::<f32>()?;
+    let mut output = vec![0.0f32; data.len()];
+    let dim_size = shape[dim];
+    let outer: usize = shape[..dim].iter().product();
+    let inner: usize = shape[dim + 1..].iter().product();
+    for o in 0..outer {
+        for i in 0..inner {
+            let idx = |d: usize| o * dim_size * inner + d * inner + i;
+            let max_val = (0..dim_size).map(|d| data[idx(d)]).fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0.0f32;
-            for j in 0..inner {
-                let v = (data[base + j] - max_val).exp();
-                output[base + j] = v;
+            for d in 0..dim_size {
+                let v = (data[idx(d)] - max_val).exp();
+                output[idx(d)] = v;
                 sum += v;
             }
-            // Normalize
-            for j in 0..inner {
-                output[base + j] /= sum;
+            for d in 0..dim_size {
+                output[idx(d)] /= sum;
             }
         }
-        Tensor::from_slice(&output, shape.to_vec(), input.device())
-    } else {
-        // Generic dim softmax
-        let data = input.to_vec::<f32>()?;
-        let mut output = vec![0.0f32; data.len()];
-        let dim_size = shape[dim];
-        let outer: usize = shape[..dim].iter().product();
-        let inner: usize = shape[dim + 1..].iter().product();
-
-        for o in 0..outer {
-            for i in 0..inner {
-                // Find max
-                let mut max_val = f32::NEG_INFINITY;
-                for d in 0..dim_size {
-                    let idx = o * dim_size * inner + d * inner + i;
-                    max_val = max_val.max(data[idx]);
-                }
-                // Compute exp and sum
-                let mut sum = 0.0f32;
-                for d in 0..dim_size {
-                    let idx = o * dim_size * inner + d * inner + i;
-                    let v = (data[idx] - max_val).exp();
-                    output[idx] = v;
-                    sum += v;
-                }
-                // Normalize
-                for d in 0..dim_size {
-                    let idx = o * dim_size * inner + d * inner + i;
-                    output[idx] /= sum;
-                }
-            }
-        }
-        Tensor::from_slice(&output, shape.to_vec(), input.device())
     }
+    let out = Tensor::from_slice(&output, shape.to_vec(), input.device())?;
+    ferrum_core::autograd_ops::record_softmax(input, out, dim)
 }
 
 /// Log softmax function along specified dimension.
@@ -308,22 +276,32 @@ pub fn log_softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
 }
 
 /// GELU activation function.
+///
+/// Exact (erf) form, PyTorch's default: `x * Φ(x) = 0.5 * x * (1 + erf(x / √2))`.
+/// The gradient is `Φ(x) + x * φ(x)`, with `φ` the standard normal density.
 pub fn gelu(input: &Tensor) -> Result<Tensor> {
-    // GELU: x * Φ(x) where Φ is the standard Gaussian CDF
-    // Approximate: 0.5 * x * (1 + tanh(sqrt(2/π) * (x + 0.044715 * x^3)))
     let data = input.to_vec::<f32>()?;
-    let sqrt_2_over_pi = 0.7978845608028654f32;
+    // Φ(x) = erfc(-x/√2) / 2, which unlike (1 + erf(x/√2)) / 2 keeps its
+    // precision for large negative x.
+    let cdf = |x: f64| 0.5 * libm::erfc(-x / std::f64::consts::SQRT_2);
     let output: Vec<f32> = data.iter()
-        .map(|&x| {
-            let inner = sqrt_2_over_pi * (x + 0.044715 * x * x * x);
-            0.5 * x * (1.0 + inner.tanh())
-        })
+        .map(|&x| (x as f64 * cdf(x as f64)) as f32)
         .collect();
-    Tensor::from_slice(&output, input.shape().to_vec(), input.device())
+    ferrum_core::autograd_ops::elementwise_f32("gelu_backward", input, output, || {
+        let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
+        data.iter()
+            .map(|&x| {
+                let x = x as f64;
+                let pdf = inv_sqrt_2pi * (-0.5 * x * x).exp();
+                (cdf(x) + x * pdf) as f32
+            })
+            .collect()
+    })
 }
 
 /// SiLU (Swish) activation: x * sigmoid(x)
 pub fn silu(input: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("silu", &[input])?;
     let data = input.to_vec::<f32>()?;
     let output: Vec<f32> = data.iter()
         .map(|&x| x * (1.0 / (1.0 + (-x).exp())))

@@ -284,14 +284,14 @@ is verified vs merely existing.
 
 ### High Priority
 
-1. **GPU op dispatch** (roadmap Phase 1)
-   - Route `Tensor::matmul` / element-wise ops to the existing cuBLAS/NVRTC
-     layer when tensors live on `Device::Cuda`
-   - Today GPU tensors are storage-only; this is the framework's biggest gap
+1. **Verify GPU op dispatch on hardware** (roadmap Phase 1)
+   - `Tensor` ops on `Device::Cuda` dispatch to cuBLAS/NVRTC through
+     `ferrum_cuda::register_gpu_backend()`, but no GPU run is recorded
+   - Run `examples/gpu_smoke.rs` and a GPU CIFAR-10 run; commit the logs
 
 2. **`cublasLt` FP16 matmul** (Phase 2)
    - Workspace allocation + `cublasLtMatmulAlgoGetHeuristic` via dlopen
-   - Target: close the measured 272 → ~312 TFLOPS gap vs PyTorch on A100
+   - Measure against `cublasGemmEx` on real hardware and commit the log
 
 3. **Fast CPU matmul** (Phase 3)
    - Wire `ferrum-ops`' tiled/parallel/BLAS matmul into `Tensor::matmul`

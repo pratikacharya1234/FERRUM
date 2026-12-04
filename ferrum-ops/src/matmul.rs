@@ -25,6 +25,7 @@ pub fn matmul_optimized(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 /// Tiled matrix multiplication for better cache utilization.
 /// Uses blocking to improve L1/L2 cache hits.
 pub fn matmul_tiled(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("matmul_tiled", &[a, b])?;
     let a_shape = a.shape();
     let b_shape = b.shape();
     
@@ -76,6 +77,7 @@ pub fn matmul_tiled(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 
 /// Parallel tiled matrix multiplication using rayon.
 pub fn matmul_parallel(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("matmul_parallel", &[a, b])?;
     let a_shape = a.shape();
     let b_shape = b.shape();
     
@@ -119,6 +121,7 @@ pub fn matmul_parallel(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 /// BLAS-accelerated matrix multiplication (when openblas feature is enabled).
 #[cfg(feature = "openblas")]
 pub fn matmul_blas(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("matmul_blas", &[a, b])?;
     use blas::sgemm;
     
     let a_shape = a.shape();

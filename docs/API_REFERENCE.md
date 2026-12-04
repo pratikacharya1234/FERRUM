@@ -14,7 +14,8 @@ Conventions in this document:
 
 Status caveats that apply everywhere: GPU compute on `Device::Cuda` tensors
 is **F32-only** and requires `ferrum_cuda::register_gpu_backend()` at
-startup (verified 28/28 vs CPU on A100 by `examples/gpu_smoke.rs`); ops
+startup, and is **unverified on GPU hardware** (`examples/gpu_smoke.rs` is
+the correctness gate, but no run of it is recorded in the repository); ops
 without a GPU implementation error loudly rather than falling back to CPU.
 The differentiable op set is the one listed under [Autograd](#autograd).
 See [../IMPLEMENTATION_STATUS.md](../IMPLEMENTATION_STATUS.md).
@@ -36,7 +37,7 @@ use ferrum::prelude::*;
 
 ```rust
 Device::Cpu          // verified for all ops
-Device::Cuda(usize)  // F32 compute via registered backend; A100-verified
+Device::Cuda(usize)  // F32 compute via registered backend; unverified on GPU
 Device::default()    // Cuda(0) if a GPU is detected, else Cpu
 ```
 
@@ -150,9 +151,13 @@ let g = w.grad();  // Option<Tensor>, same shape as w
 - Run forward + `backward()` inside `with_tape`; step the optimizer outside.
 - Gradients accumulate; call `optimizer.zero_grad()` each iteration.
 
-**Differentiable ops (verified backward)**: `add`, `sub`, `mul`, `div`,
-`matmul`, `sum`, `mean`, `sum_dim`, `cat`, `pow`, `exp`, `log`, `relu`,
-`sigmoid`, `tanh`, `neg`.
+**Differentiable ops (backward checked against PyTorch)**: `add`, `sub`,
+`mul`, `div`, `matmul`, `sum`, `mean`, `sum_dim`, `cat`, `pow`, `sqrt`, `exp`,
+`log`, `relu`, `sigmoid`, `tanh`, `neg`, the views `transpose`, `permute`,
+`reshape`, `squeeze`, `unsqueeze`, `expand`, `contiguous`; and in `ferrum-nn`
+`layer_norm`, `batch_norm`, `gelu`, `softmax`, `log_softmax`, `Dropout` /
+`dropout_with_mask`, `mse_loss`, `bce_loss`, `cross_entropy_loss`, `l1_loss`,
+`smooth_l1_loss`.
 
 Anything not on that list either has no backward or an unverified one —
 gradient-check before relying on it (`examples/grad_probe.rs` shows how).
@@ -272,19 +277,18 @@ yourself before trusting it with real weights.
 
 ---
 
-## Raw CUDA layer (`ferrum_cuda`) — verified via benchmarks
+## Raw CUDA layer (`ferrum_cuda`) — unverified on GPU hardware
 
-Not reachable from the Tensor API yet; used directly by `examples/bench`:
+Used directly by `examples/bench`, and by `Tensor` ops on `Device::Cuda` once
+`ferrum_cuda::register_gpu_backend()` has run:
 
 - CUDA Driver API via `dlopen("libcuda.so.1")`: contexts, memory, copies.
 - `gemm_ex(...)`: `cublasGemmEx` wrapper. FP16 currently pinned to algo `99`
-  + compute type `74` — measured fastest (272 TFLOPS on A100; the
-  non-deprecated default measures 230). See `ferrum-cuda/src/cublas.rs`.
+  + compute type `74`, deliberately; see `ferrum-cuda/src/cublas.rs`. No
+  benchmark of that choice is recorded in the repository.
 - NVRTC runtime compilation of fused element-wise kernels.
 - GPU memory pool.
 
-A100 benchmark results are tabulated in
-[../IMPLEMENTATION_STATUS.md](../IMPLEMENTATION_STATUS.md).
 
 ---
 
@@ -295,5 +299,5 @@ A100 benchmark results are tabulated in
 | XOR training | `cargo run --release --example train_xor_autograd` | Verified: 4/4 accuracy |
 | CIFAR-10 MLP | `cargo run --release --example cifar10` | Verified training stack on real data (CPU) |
 | Gradient probe | `cargo run --release --example grad_probe` | Diagnostic for autograd patterns |
-| GPU benchmarks | `cargo run --release --example bench` | Verified on A100 |
+| GPU benchmarks | `cargo run --release --example bench` | Unverified: needs a CUDA machine |
 | MNIST | `cargo run --release --example mnist` | Forward-only API demo (no training) |

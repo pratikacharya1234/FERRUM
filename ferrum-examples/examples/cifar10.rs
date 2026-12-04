@@ -20,6 +20,11 @@
 //! - `CIFAR10_EPOCHS`: epochs (default 3)
 //! - `CIFAR10_DEVICE`: `cpu` or `cuda` (default: auto-detect — cuda when
 //!   an NVIDIA GPU is present, else cpu)
+//! - `CIFAR10_MIN_ACC`: fail (exit 1) unless final test accuracy, as a fraction,
+//!   is at least this value. Unset: no accuracy check.
+//!
+//! The run always checks that the final epoch's train loss is lower than the
+//! first epoch's; it exits 1 otherwise.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -207,6 +212,9 @@ fn main() -> Result<()> {
     let n_test = env_usize("CIFAR10_TEST", 1000);
     let epochs = env_usize("CIFAR10_EPOCHS", 3);
     let batch_size = 128;
+    let min_acc: Option<f64> = std::env::var("CIFAR10_MIN_ACC")
+        .ok()
+        .and_then(|v| v.parse().ok());
 
     let device = select_device();
 
@@ -238,6 +246,8 @@ fn main() -> Result<()> {
         (rng_state >> 33) as usize
     };
 
+    let mut epoch_losses: Vec<f64> = Vec::new();
+    let mut last_test_acc = 0.0f64;
     for epoch in 1..=epochs {
         let mut indices: Vec<usize> = (0..train.len()).collect();
         for i in (1..indices.len()).rev() {
@@ -289,6 +299,8 @@ fn main() -> Result<()> {
             test_batches += 1;
         }
 
+        epoch_losses.push(epoch_loss / num_batches as f64);
+        last_test_acc = test_acc / test_batches as f64;
         println!(
             "Epoch {epoch}/{epochs}: train loss {:.4}, train acc {:.1}%, test acc {:.1}% ({:.1}s)",
             epoch_loss / num_batches as f64,
@@ -301,5 +313,26 @@ fn main() -> Result<()> {
     println!();
     println!("Random baseline is 10%. If test accuracy is well above that and");
     println!("loss decreased across epochs, the training stack works end to end.");
+
+    let mut failures = Vec::new();
+    if let (Some(first), Some(last)) = (epoch_losses.first(), epoch_losses.last()) {
+        if epochs > 1 && !(last < first) {
+            failures.push(format!("train loss did not decrease: {first:.4} -> {last:.4}"));
+        }
+    }
+    if let Some(min) = min_acc {
+        if last_test_acc < min {
+            failures.push(format!(
+                "test accuracy {:.4} below CIFAR10_MIN_ACC {min:.4}",
+                last_test_acc
+            ));
+        }
+    }
+    if !failures.is_empty() {
+        for f in &failures {
+            eprintln!("CHECK FAILED: {f}");
+        }
+        std::process::exit(1);
+    }
     Ok(())
 }

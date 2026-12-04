@@ -110,6 +110,9 @@ impl LSTMCell {
     /// Forward pass for single timestep.
     /// Returns (h', c')
     pub fn forward(&self, input: &Tensor, hx: (&Tensor, &Tensor)) -> Result<(Tensor, Tensor)> {
+        let mut params: Vec<&Tensor> = vec![input, hx.0, hx.1, &self.weight_ih, &self.weight_hh];
+        params.extend([self.bias_ih.as_ref(), self.bias_hh.as_ref()].into_iter().flatten());
+        ferrum_core::autograd_ops::require_backward("lstm_cell", &params)?;
         let (h, c) = hx;
         
         // gates = W_ih @ x + b_ih + W_hh @ h + b_hh
@@ -194,6 +197,9 @@ impl GRUCell {
 
     /// Forward pass for single timestep.
     pub fn forward(&self, input: &Tensor, hidden: &Tensor) -> Result<Tensor> {
+        let mut params: Vec<&Tensor> = vec![input, hidden, &self.weight_ih, &self.weight_hh];
+        params.extend([self.bias_ih.as_ref(), self.bias_hh.as_ref()].into_iter().flatten());
+        ferrum_core::autograd_ops::require_backward("gru_cell", &params)?;
         let hs = self.hidden_size;
         let batch = input.shape()[0];
 
@@ -264,6 +270,7 @@ impl RNN {
     /// input: [seq_len, batch, input_size]
     /// Returns: (output, h_n)
     pub fn forward_seq(&self, input: &Tensor, h_0: Option<&Tensor>) -> Result<(Tensor, Tensor)> {
+        ferrum_core::autograd_ops::require_backward("lstm_or_rnn_seq", &[input])?;
         let input_shape = input.shape();
         let seq_len = input_shape[0];
         let batch = input_shape[1];
@@ -310,6 +317,7 @@ impl RNN {
     }
 
     fn get_timestep(&self, input: &Tensor, t: usize) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("get_timestep", &[input])?;
         let shape = input.shape();
         let batch = shape[1];
         let feat = shape[2];
@@ -320,6 +328,7 @@ impl RNN {
     }
 
     fn get_layer_hidden(&self, h: &Tensor, layer: usize) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("get_layer_hidden", &[h])?;
         let shape = h.shape();
         let batch = shape[1];
         let hs = shape[2];
@@ -330,6 +339,7 @@ impl RNN {
     }
 
     fn stack_outputs(&self, outputs: &[Tensor], seq_len: usize, batch: usize) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("stack_outputs", &outputs.iter().collect::<Vec<_>>())?;
         let mut all_data = Vec::new();
         for out in outputs {
             all_data.extend(out.to_vec::<f32>()?);
@@ -555,6 +565,7 @@ impl Module for GRU {
 fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
 
 fn get_timestep(input: &Tensor, t: usize) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("get_timestep", &[input])?;
     let shape = input.shape();
     let batch = shape[1];
     let feat = shape[2];
@@ -565,6 +576,7 @@ fn get_timestep(input: &Tensor, t: usize) -> Result<Tensor> {
 }
 
 fn stack_outputs(outputs: &[Tensor], seq_len: usize, batch: usize, hidden_size: usize, device: Device) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("stack_outputs", &outputs.iter().collect::<Vec<_>>())?;
     let mut all_data = Vec::new();
     for out in outputs {
         all_data.extend(out.to_vec::<f32>()?);
@@ -611,5 +623,145 @@ mod tests {
         let input = Tensor::randn((5, 2, 10), DType::F32, Device::Cpu);
         let output = lstm.forward(&input).unwrap();
         assert_eq!(output.shape(), &[5, 2, 20]);
+    }
+}
+
+/// Cell-level checks against PyTorch (`tests/fixtures/rnn_cells_reference.txt`).
+/// In-crate because the cells keep their parameters private and expose no `Module` impl.
+#[cfg(test)]
+mod pytorch_cell_tests {
+    use super::*;
+    use ferrum_autograd::tape::GradientTape;
+    use ferrum_core::AutogradTensor;
+    use std::collections::HashMap;
+
+    const REFERENCE: &str = include_str!("../tests/fixtures/rnn_cells_reference.txt");
+    const TOL: f64 = 1e-4;
+    const IN: usize = 3;
+    const H: usize = 4;
+    const B: usize = 2;
+
+    fn parse() -> HashMap<String, Vec<f64>> {
+        REFERENCE
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let mut parts = l.split_whitespace();
+                let key = parts.next().unwrap().to_string();
+                (key, parts.map(|p| p.parse::<f64>().unwrap()).collect())
+            })
+            .collect()
+    }
+
+    fn cpu(v: &[f64], shape: &[usize]) -> Tensor {
+        let f: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+        Tensor::from_slice(&f, shape.to_vec(), Device::Cpu).unwrap()
+    }
+
+    fn check(what: &str, got: &[f32], want: &[f64]) {
+        assert_eq!(got.len(), want.len(), "{what}: length {} want {}", got.len(), want.len());
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!(
+                (*g as f64 - w).abs() <= TOL * w.abs().max(1.0),
+                "{what}[{i}]: got {g}, want {w}"
+            );
+        }
+    }
+
+    /// PyTorch layout: weight_ih [gates*H, in], weight_hh [gates*H, H], biases [gates*H].
+    fn params(fx: &HashMap<String, Vec<f64>>, c: &str, gates: usize) -> (Tensor, Tensor, Tensor, Tensor) {
+        (
+            cpu(&fx[&format!("wih_{c}")], &[gates * H, IN]),
+            cpu(&fx[&format!("whh_{c}")], &[gates * H, H]),
+            cpu(&fx[&format!("bih_{c}")], &[gates * H]),
+            cpu(&fx[&format!("bhh_{c}")], &[gates * H]),
+        )
+    }
+
+    #[test]
+    fn rnn_cell_forward_and_input_grad_match_pytorch() {
+        let fx = parse();
+        let (wih, whh, bih, bhh) = params(&fx, "rnn", 1);
+        let cell = RNNCell {
+            weight_ih: wih,
+            weight_hh: whh,
+            bias_ih: Some(bih),
+            bias_hh: Some(bhh),
+            hidden_size: H,
+            nonlinearity: Nonlinearity::Tanh,
+        };
+        let h = cpu(&fx["h_rnn"], &[B, H]);
+
+        let fwd = cell.forward(&cpu(&fx["x_rnn"], &[B, IN]), &h).unwrap();
+        check("rnn y", &fwd.to_vec::<f32>().unwrap(), &fx["y_rnn"]);
+
+        let dx = GradientTape::with_tape(|_| -> Result<Vec<f32>> {
+            let x = cpu(&fx["x_rnn"], &[B, IN]).with_requires_grad(true);
+            let y = cell.forward(&x, &h)?;
+            let loss = y.mul(&cpu(&fx["c_rnn"], &[B, H]))?.sum()?;
+            loss.backward()?;
+            Ok(x.grad().expect("dx").to_vec::<f32>()?)
+        })
+        .unwrap();
+        check("rnn dx", &dx, &fx["dx_rnn"]);
+    }
+
+    #[test]
+    fn lstm_cell_forward_matches_pytorch() {
+        let fx = parse();
+        let (wih, whh, bih, bhh) = params(&fx, "lstm", 4);
+        let cell = LSTMCell {
+            weight_ih: wih,
+            weight_hh: whh,
+            bias_ih: Some(bih),
+            bias_hh: Some(bhh),
+            hidden_size: H,
+        };
+        let x = cpu(&fx["x_lstm"], &[B, IN]);
+        let h = cpu(&fx["h_lstm"], &[B, H]);
+        let c = cpu(&fx["c0_lstm"], &[B, H]);
+        let (yh, yc) = cell.forward(&x, (&h, &c)).unwrap();
+        check("lstm h", &yh.to_vec::<f32>().unwrap(), &fx["y_lstm"]);
+        check("lstm c", &yc.to_vec::<f32>().unwrap(), &fx["yc_lstm"]);
+    }
+
+    #[test]
+    fn gru_cell_forward_matches_pytorch() {
+        let fx = parse();
+        let (wih, whh, bih, bhh) = params(&fx, "gru", 3);
+        let cell = GRUCell {
+            weight_ih: wih,
+            weight_hh: whh,
+            bias_ih: Some(bih),
+            bias_hh: Some(bhh),
+            hidden_size: H,
+        };
+        let x = cpu(&fx["x_gru"], &[B, IN]);
+        let h = cpu(&fx["h_gru"], &[B, H]);
+        let y = cell.forward(&x, &h).unwrap();
+        check("gru h", &y.to_vec::<f32>().unwrap(), &fx["y_gru"]);
+    }
+
+    #[test]
+    fn lstm_and_gru_cells_error_when_gradient_needed() {
+        let fx = parse();
+        let (wih, whh, bih, bhh) = params(&fx, "lstm", 4);
+        let lstm = LSTMCell { weight_ih: wih, weight_hh: whh, bias_ih: Some(bih), bias_hh: Some(bhh), hidden_size: H };
+        let (wih, whh, bih, bhh) = params(&fx, "gru", 3);
+        let gru = GRUCell { weight_ih: wih, weight_hh: whh, bias_ih: Some(bih), bias_hh: Some(bhh), hidden_size: H };
+        let h = cpu(&fx["h_lstm"], &[B, H]);
+        let c = cpu(&fx["c0_lstm"], &[B, H]);
+
+        let err = GradientTape::with_tape(|_| -> Result<()> {
+            let x = cpu(&fx["x_lstm"], &[B, IN]).with_requires_grad(true);
+            lstm.forward(&x, (&h, &c)).map(|_| ())
+        });
+        assert!(err.unwrap_err().to_string().contains("no backward"), "lstm");
+
+        let err = GradientTape::with_tape(|_| -> Result<()> {
+            let x = cpu(&fx["x_gru"], &[B, IN]).with_requires_grad(true);
+            gru.forward(&x, &h).map(|_| ())
+        });
+        assert!(err.unwrap_err().to_string().contains("no backward"), "gru");
     }
 }

@@ -1,0 +1,149 @@
+mode_matmul_left grad
+shape_matmul_left 2 3
+in_matmul_left 0.5 -1.2 2 1.5 0.3 -0.7
+loss_matmul_left -12.3450003
+dx_matmul_left 2.60000014 0.299999982 -3.19999981 -3.10000014 0.950000048 3.5999999
+mode_matmul_right grad
+shape_matmul_right 3 2
+in_matmul_right 0.5 -1.2 2 1.5 0.3 -0.7
+loss_matmul_right -3.05500031
+dx_matmul_right 0.5 -0.199999988 -1.4000001 0.399999976 1.3499999 2.5
+mode_matmul_intermediate grad
+shape_matmul_intermediate 2 3
+in_matmul_intermediate 0.5 -1.2 2 1.5 0.3 -0.7
+loss_matmul_intermediate -6.05749989
+dx_matmul_intermediate 1.30000007 0.149999991 -1.5999999 -1.55000007 0.475000024 1.79999995
+mode_matmul_reused grad
+shape_matmul_reused 2 3
+in_matmul_reused 0.5 -1.2 2 1.5 0.3 -0.7
+loss_matmul_reused 15.6949997
+dx_matmul_reused -1.25 -2.85000014 5.05000019 8.25 3.60000014 -7.19999981
+mode_div_num grad
+shape_div_num 2 3
+in_div_num 0.5 -1.2 2 1.5 0.3 -0.7
+loss_div_num 8.00469017
+dx_div_num 1.11111116 -1.42857146 0.833333313 1.66666675 0.227272719 -2.14285707
+mode_div_den grad
+shape_div_den 2 3
+in_div_den 0.5 1.2 2 1.5 0.3 0.7
+loss_div_den 5.12261915
+dx_div_den -4.4000001 -0.555555522 -0.112499997 -2.9333334 3.61111069 1.83673489
+mode_div_intermediate grad
+shape_div_intermediate 2 3
+in_div_intermediate 0.5 1.2 2 1.5 0.3 0.7
+loss_div_intermediate 4.18656683
+dx_div_intermediate -0.301783264 -0.138408303 -0.0510204099 -0.96420747 0.103999995 0.214030921
+mode_div_reused grad
+shape_div_reused 2 3
+in_div_reused 0.5 1.2 2 1.5 0.3 0.7
+loss_div_reused 0.815802932
+dx_div_reused 0.444444478 -0.413223118 0.0555555597 0.480000019 0.147928998 -0.519031107
+mode_pow_leaf grad
+shape_pow_leaf 2 3
+in_pow_leaf 0.5 1.2 2 1.5 0.3 0.7
+loss_pow_leaf 7.51472807
+dx_pow_leaf 0.883883476 -6.57267094 3.53553391 13.7783804 0.102697983 -2.19623232
+mode_pow_intermediate grad
+shape_pow_intermediate 2 3
+in_pow_intermediate 0.5 1.2 2 1.5 0.3 0.7
+loss_pow_intermediate 1.73196864
+dx_pow_intermediate 0.183749989 -1.47000027 0.907500029 3.25125003 0.0234375 -0.455624968
+mode_pow_reused grad
+shape_pow_reused 2 3
+in_pow_reused 0.5 1.2 2 1.5 0.3 0.7
+loss_pow_reused 10.2862492
+dx_pow_reused 0.75 -8.64000034 6 20.25 0.0675000027 -2.20499992
+mode_sqrt_leaf grad
+shape_sqrt_leaf 2 3
+in_sqrt_leaf 0.5 1.2 2 1.5 0.3 0.7
+loss_sqrt_leaf 1.77949882
+dx_sqrt_leaf 0.707106769 -0.912870884 0.176776692 1.2247448 0.228217721 -0.896421432
+mode_sqrt_intermediate grad
+shape_sqrt_intermediate 2 3
+in_sqrt_intermediate 0.5 1.2 2 1.5 0.3 0.7
+loss_sqrt_intermediate 2.5165906
+dx_sqrt_intermediate 1 -1.29099441 0.25 1.7320509 0.322748601 -1.26773131
+mode_sqrt_reused grad
+shape_sqrt_reused 2 3
+in_sqrt_reused 0.5 1.2 2 1.5 0.3 0.7
+loss_sqrt_reused 3.81263733
+dx_sqrt_reused 1.06066012 -3.28633547 1.06066012 5.51135206 0.205395967 -1.88248515
+mode_log_leaf grad
+shape_log_leaf 2 3
+in_log_leaf 0.5 1.2 2 1.5 0.3 0.7
+loss_log_leaf 0.73919785
+dx_log_leaf 2 -1.66666663 0.25 2 0.833333313 -2.14285707
+mode_log_intermediate grad
+shape_log_intermediate 2 3
+in_log_intermediate 0.5 1.2 2 1.5 0.3 0.7
+loss_log_intermediate 0.0748141408
+dx_log_intermediate 1.42857146 -1.42857134 0.227272719 1.76470578 0.5 -1.66666675
+mode_log_reused grad
+shape_log_reused 2 3
+in_log_reused 0.5 1.2 2 1.5 0.3 0.7
+loss_log_reused 2.01780558
+dx_log_reused 0.306852818 -2.3646431 0.846573591 4.21639538 -0.0509932041 -0.964987516
+mode_relu_leaf grad
+shape_relu_leaf 2 3
+in_relu_leaf 0.5 -1.2 2 1.5 0.3 -0.7
+loss_relu_leaf 6.07499981
+dx_relu_leaf 1 0 0.5 3 0.25 0
+mode_relu_intermediate grad
+shape_relu_intermediate 2 3
+in_relu_intermediate 0.5 -1.2 2 1.5 0.3 -0.7
+loss_relu_intermediate 2.10000014
+dx_relu_intermediate 0.5 0 0.25 1.5 0 0
+mode_relu_reused grad
+shape_relu_reused 2 3
+in_relu_reused 0.5 -1.2 2 1.5 0.3 -0.7
+loss_relu_reused 9.02250004
+dx_relu_reused 1 0 2 9 0.150000006 0
+mode_mse_leaf grad
+shape_mse_leaf 2 3
+in_mse_leaf 0.5 -1.2 2 1.5 0.3 -0.7
+loss_mse_leaf 2.06000018
+dx_mse_leaf 0.100000009 -0.76666677 0.833333373 0.200000018 -0.0333333313 0.199999988
+mode_mse_intermediate grad
+shape_mse_intermediate 2 3
+in_mse_intermediate 0.5 -1.2 2 1.5 0.3 -0.7
+loss_mse_intermediate 1.02166665
+dx_mse_intermediate 0.00833333284 -0.283333361 0.25 -0.0249999966 -0.0416666679 0.158333331
+mode_mse_reused grad
+shape_mse_reused 2 3
+in_mse_reused 0.5 -1.2 2 1.5 0.3 -0.7
+loss_mse_reused 0.355000019
+dx_mse_reused 0.0416666679 -0.100000009 0.166666672 0.125 0.0250000022 -0.0583333336
+mode_bce_leaf grad
+shape_bce_leaf 2 3
+in_bce_leaf 0.2 0.7 0.4 0.9 0.55 0.1
+loss_bce_leaf 1.12258065
+dx_bce_leaf -0.833333254 0.555555522 -0.416666657 1.66666639 -0.303030282 0.185185194
+mode_bce_intermediate grad
+shape_bce_intermediate 2 3
+in_bce_intermediate 0.2 0.7 0.4 0.9 0.55 0.1
+loss_bce_intermediate 0.833452702
+dx_bce_intermediate -0.277777761 0.185185194 -0.208333328 0.238095224 -0.175438583 0.111111112
+mode_bce_reused grad
+shape_bce_reused 2 3
+in_bce_reused 0.2 0.7 0.4 0.9 0.55 0.1
+loss_bce_reused 1.2132057
+dx_bce_reused -0.813333273 0.625555515 -0.376666665 1.75666642 -0.248030275 0.195185199
+mode_cross_entropy_leaf grad
+shape_cross_entropy_leaf 2 3
+in_cross_entropy_leaf 0.5 -1.2 2 1.5 0.3 -0.7
+loss_cross_entropy_leaf -0.149999976
+dx_cross_entropy_leaf -0 -0.5 -0 -0.5 -0 -0
+mode_cross_entropy_intermediate grad
+shape_cross_entropy_intermediate 2 3
+in_cross_entropy_intermediate 0.5 -1.2 2 1.5 0.3 -0.7
+loss_cross_entropy_intermediate -0.0749999881
+dx_cross_entropy_intermediate -0 -0.25 -0 -0.25 -0 -0
+mode_cross_entropy_reused grad
+shape_cross_entropy_reused 2 3
+in_cross_entropy_reused 0.5 -1.2 2 1.5 0.3 -0.7
+loss_cross_entropy_reused 0
+dx_cross_entropy_reused 0 0 0 0 0 0
+mode_nll_forward forward
+shape_nll_forward 2 3
+in_nll_forward 0.5 -1.2 2 1.5 0.3 -0.7
+loss_nll_forward 0.099999994

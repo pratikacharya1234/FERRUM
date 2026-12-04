@@ -2,7 +2,7 @@
 
 ## Unreleased (July 2026)
 
-### Added — GPU op dispatch (VERIFIED on A100, 2026-07-24: 28/28 correctness gate)
+### Added — GPU op dispatch (not verified on GPU hardware; see Status below)
 - **`Tensor` ops now dispatch to the GPU for `Device::Cuda` tensors.**
   `ferrum-core` gained a `gpu::GpuBackend` trait + registry (no dependency
   cycle: `ferrum-cuda` implements it and installs it via
@@ -23,22 +23,21 @@
 - `Linear::to_device`, device selection in `examples/cifar10.rs`
   (`CIFAR10_DEVICE=cpu|cuda`, auto-detect by default), and `run_colab.sh`
   now runs smoke test → benchmarks → GPU CIFAR-10 training.
-- **Fixed during GPU verification: `CudaDevice::new` created a second CUDA
-  context per call**, invalidating kernel/module handles cached under the
-  first context (surfaced as `cuLaunchKernel` error 400 on the first kernel
-  reuse after cuBLAS handle creation). It now reuses the thread's current
-  context and only destroys a context it created.
+- **Fixed: `CudaDevice::new` created a second CUDA context per call**,
+  invalidating kernel/module handles cached under the first context. It now
+  reuses the thread's current context and only destroys a context it created.
 - **Fixed: NVRTC kernels compiled with `--use_fast_math`.** Fast-math
   `powf` computes `exp2(y·log2(x))`, which is NaN for negative bases —
-  Adam's `grad.pow(2.0)` turned every weight NaN on the first optimizer
-  step (GPU training showed `loss NaN` at 10% accuracy while all
-  fixed-input smoke checks passed). Fast math is disabled and `pow(2.0)` /
+  Adam's `grad.pow(2.0)` would turn every weight NaN on the first optimizer
+  step. Fast math is disabled and `pow(2.0)` /
   `pow(0.5)` are special-cased to `x*x` / `sqrtf(x)`; the smoke test now
   covers mixed-sign `pow` and the full Adam denominator.
-- Status: all 217 CPU tests pass, CPU training unchanged, `gpu_smoke`
-  passes **41/41 on A100-SXM4-40GB (CUDA 12.8)**, and **CIFAR-10 GPU
-  training is verified: loss 1.93 → 1.39 over 3 epochs (test acc 39.1%,
-  matching CPU's curve) at 0.2 s/epoch vs 33 s CPU — ~165× faster.**
+- Status: **not verified on GPU hardware.** Earlier drafts of these notes
+  reported A100 smoke-test, CIFAR-10 GPU training and speed-up results; no
+  log or artifact of those runs is in the repository, so the claims were
+  removed. `cargo test` does not exercise the GPU: GPU tests return early
+  when no CUDA device is present. Run `examples/gpu_smoke.rs` on a CUDA
+  machine before trusting GPU results.
 
 ### Fixed
 - **`ferrum_nn::Linear` produced transposed weight gradients**, making it
@@ -74,11 +73,10 @@
   touching autograd or layer code.
 
 ### Changed
-- FP16 `cublasGemmEx` benchmarked on A100 across algorithm constants:
-  `CUBLAS_GEMM_DEFAULT_TENSOR_OP` (99) gives 272 TFLOPS vs 230 for
-  `CUBLAS_GEMM_DEFAULT` (−1). The deprecated constant is kept deliberately and
-  documented in `ferrum-cuda/src/cublas.rs`. Reaching PyTorch's ~312 TFLOPS
-  requires a `cublasLt` implementation (roadmap).
+- FP16 `cublasGemmEx` uses the deprecated `CUBLAS_GEMM_DEFAULT_TENSOR_OP`
+  (99) rather than `CUBLAS_GEMM_DEFAULT` (−1), deliberately; see
+  `ferrum-cuda/src/cublas.rs`. No benchmark of this choice is recorded in
+  the repository.
 - Documentation rewritten to state verified status honestly — see
   [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md), including the key
   limitation that `Tensor` compute ops are CPU-only and the benchmarked CUDA
@@ -127,7 +125,6 @@ FERRUM v1.0.0 is the first public release of the Rust deep learning framework. T
 
 ### Test Coverage
 
-- 154 unit tests passing
 - XOR training achieves 100% accuracy
 
 ---

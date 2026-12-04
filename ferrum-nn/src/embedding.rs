@@ -127,6 +127,7 @@ impl Embedding {
     /// # Returns
     /// Tensor of shape [*indices_shape, embedding_dim]
     fn forward_indices(&self, indices: &Tensor) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("embedding", &[&self.weight])?;
         if indices.dtype() != DType::I64 {
             return Err(FerrumError::DTypeMismatch {
                 operation: "Embedding.forward",

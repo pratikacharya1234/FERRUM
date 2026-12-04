@@ -10,3 +10,6 @@ rust-version.workspace = true
 
 [dependencies]
 ferrum-core.workspace = true
+
+[dev-dependencies.ferrum-autograd]
+workspace = true

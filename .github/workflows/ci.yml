@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build-and-test:
+    name: Build and test (CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (all targets, locked)
+        run: cargo build --workspace --all-targets --locked
+
+      - name: Test (workspace)
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: XOR training (autograd, must converge)
+        run: cargo test --locked -p ferrum-examples --test xor_train
+
+  reference-fixtures:
+    name: PyTorch reference fixtures reproduce
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyTorch (CPU)
+        run: pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Regenerate every reference fixture and compare
+        run: |
+          status=0
+          for gen in $(git ls-files '*/fixtures/gen_*_reference.py'); do
+            fixture="$(dirname "$gen")/$(basename "$gen" .py | sed 's/^gen_//').txt"
+            python "$gen" 2>/dev/null | diff -u "$fixture" - || status=1
+          done
+          exit $status
+
+  cifar10-smoke:
+    name: CIFAR-10 smoke (small subset, CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache CIFAR-10 binary
+        id: cifar-cache
+        uses: actions/cache@v4
+        with:
+          path: data/cifar-10-batches-bin
+          key: cifar-10-binary-v1
+
+      - name: Download CIFAR-10 binary
+        if: steps.cifar-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p data
+          curl -sSfL -o data/cifar-10-binary.tar.gz https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz
+          tar xzf data/cifar-10-binary.tar.gz -C data
+
+      - name: Train on a small subset (fails if loss does not drop or accuracy is below floor)
+        env:
+          CIFAR10_DEVICE: cpu
+          CIFAR10_DIR: data/cifar-10-batches-bin
+          CIFAR10_TRAIN: "2000"
+          CIFAR10_TEST: "1000"
+          CIFAR10_EPOCHS: "2"
+          CIFAR10_MIN_ACC: "0.25"
+        run: cargo run --locked --release -p ferrum-examples --example cifar10

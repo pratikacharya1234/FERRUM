@@ -17,9 +17,9 @@ ferrum-ops.workspace = true
 ferrum-nn.workspace = true
 ferrum-optim.workspace = true
 ferrum-serialize.workspace = true
-ferrum-cuda = { path = "../ferrum-cuda", version = "1.0.0" }
-ferrum-data = { path = "../ferrum-data", version = "1.0.0" }
-ferrum-distributed = { path = "../ferrum-distributed", version = "1.0.0" }
+ferrum-cuda = { path = "../ferrum-cuda", version = "0.3.0" }
+ferrum-data = { path = "../ferrum-data", version = "0.3.0" }
+ferrum-distributed = { path = "../ferrum-distributed", version = "0.3.0" }
 
 [features]
 default = []

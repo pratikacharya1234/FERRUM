@@ -1,6 +1,6 @@
 [package]
 name = "ferrum-cuda"
-version = "1.0.0"
+version.workspace = true
 edition = "2021"
 authors = ["Pratik Acharya <pratik@ferrum.ai>"]
 description = "CUDA GPU backend for FERRUM deep learning framework"
@@ -10,7 +10,7 @@ keywords = ["deep-learning", "cuda", "gpu", "machine-learning"]
 categories = ["science", "mathematics"]
 
 [dependencies]
-ferrum-core = { path = "../ferrum-core", version = "1.0.0" }
+ferrum-core = { path = "../ferrum-core", version = "0.3.0" }
 thiserror = "1.0"
 parking_lot = "0.12"
 once_cell = "1.19"

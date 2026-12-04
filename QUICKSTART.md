@@ -15,7 +15,7 @@ benchmarked but not yet reachable from the Tensor API.**
 git clone https://github.com/pratikacharya1234/FERRUM.git
 cd FERRUM
 cargo build --release
-cargo test --workspace   # 217 tests, 0 failures as of 2026-07-24
+cargo test --workspace   # current counts: see README
 ```
 
 No CUDA toolkit is needed to build — CUDA libraries are loaded at runtime via
@@ -60,7 +60,8 @@ fn main() -> Result<()> {
 ### The Device note (important)
 
 `Device::default()` returns `Cuda(0)` when a GPU is detected. GPU compute
-works (verified 28/28 on A100), but needs two things:
+is implemented but **unverified on GPU hardware** (no GPU run is recorded in
+the repository; pass `Device::Cpu` to be safe). It needs two things:
 
 1. **Register the backend once at startup** — without it, CUDA tensors
    error loudly on compute:
@@ -251,9 +252,8 @@ cargo run --release --example bench
 ```
 
 This exercises the raw `ferrum-cuda` layer (cuBLAS, NVRTC fusion, memory
-pool). Verified A100 results and their PyTorch references are tabulated in
-[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md). Remember: these numbers
-are not yet reachable through the `Tensor` API.
+pool). No benchmark results are recorded in the repository; run it yourself
+on a CUDA machine and keep the log.
 
 ---
 

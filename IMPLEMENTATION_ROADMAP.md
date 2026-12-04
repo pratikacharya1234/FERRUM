@@ -1,7 +1,7 @@
 # FERRUM Implementation Roadmap
 
 **Status**: Experimental
-**Last Updated**: July 24, 2026
+**Last Updated**: December 4, 2026
 
 Companion to [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md), which
 defines what "done" claims below actually mean (verified vs merely existing).
@@ -15,6 +15,9 @@ defines what "done" claims below actually mean (verified vs merely existing).
 - [x] DTypes: F32, F64, I32, I64, F16, Bool
 - [x] Tape-based autograd: `add/sub/mul/div` (broadcast-aware), `matmul`,
       `sum/mean/sum_dim`, `cat`, `pow/exp/log`, `relu/sigmoid/tanh/neg`
+- [x] Backward for `gelu` (exact erf), `softmax`, `log_softmax`, dropout
+      (reusing the forward mask), `l1_loss`, `smooth_l1_loss`, checked against
+      PyTorch; a GELU + dropout MLP trains (`gelu_dropout_train` test)
 - [x] Gradient accumulation, `no_grad`, gradient checking
 - [x] SGD (momentum/Nesterov/weight decay) and Adam, updating parameters
       in place through shared storage
@@ -23,12 +26,14 @@ defines what "done" claims below actually mean (verified vs merely existing).
 - [x] `Linear` transposed-gradient bug found and fixed (July 2026)
 - [x] Gradient sanity probe (`examples/grad_probe.rs`)
 
-### Raw CUDA layer (`ferrum-cuda`, all via dlopen — no compile-time toolkit)
+### Raw CUDA layer (`ferrum-cuda`, all via dlopen) — implemented, **unverified on GPU hardware**
+No GPU run or benchmark result is recorded in the repository, so none of
+this is verified; it is listed here because the code exists.
 - [x] CUDA Driver API: init, contexts, alloc, memcpy, memset, sync
-- [x] cuBLAS `cublasGemmEx`: TF32 144–162 TFLOPS, FP16 272 TFLOPS on A100
-- [x] NVRTC-compiled fused element-wise kernels (~30 µs for a 1M-element chain)
-- [x] GPU memory pool (~2850 GB/s alloc+fill on A100)
-- [x] Benchmark suite (`examples/bench`) with PyTorch reference comparisons
+- [x] cuBLAS `cublasGemmEx` (TF32, FP16)
+- [x] NVRTC-compiled fused element-wise kernels
+- [x] GPU memory pool
+- [x] Benchmark suite (`examples/bench`)
 
 ### Infrastructure that exists (unit-tested, not battle-tested)
 - [x] Layers: Conv1d/2d, pooling, RNN/LSTM/GRU cells and stacks,
@@ -41,7 +46,7 @@ defines what "done" claims below actually mean (verified vs merely existing).
 
 ---
 
-## Phase 1: Connect the two halves — GPU op dispatch — **DONE, A100-verified 2026-07-24**
+## Phase 1: Connect the two halves — GPU op dispatch — **implemented, not verified on GPU hardware**
 
 Implemented via a backend registration hook (`ferrum_core::gpu::GpuBackend`
 trait + `ferrum_cuda::register_gpu_backend()`), avoiding the
@@ -53,24 +58,24 @@ trait + `ferrum_cuda::register_gpu_backend()`), avoiding the
 - [x] Dispatch element-wise ops to NVRTC kernels (strided broadcast binary,
       unary, scalar; in-place optimizer updates)
 - [x] Reductions (`sum`, `mean`, `sum_dim`) on GPU (global + axis kernels)
-- [x] Autograd backward on GPU tensors — verified gradient parity with CPU
+- [x] Autograd backward on GPU tensors
 - [x] Real `to_device` (HtoD/DtoH; it previously only relabeled the device
       field), DtoH `item()`/`to_vec()`, host-generate+upload constructors
-- [x] `examples/gpu_smoke.rs` correctness gate: **28/28 on A100** (also
-      caught and led to the fix of a double-context bug in `CudaDevice::new`)
-- [x] GPU CIFAR-10 training verified (2026-07-25): loss curve matches CPU
-      (1.93 → 1.39; test acc 39.1% vs 39.8%), **0.2 s/epoch vs 33 s CPU
-      (~165×)**. Found+fixed en route: `--use_fast_math` powf NaN on
-      negative bases (Adam grad²)
+- [x] `examples/gpu_smoke.rs` correctness gate (compares GPU ops and an
+      autograd step against CPU)
+- [x] Fixed: double CUDA context in `CudaDevice::new`; `--use_fast_math`
+      `powf` NaN on negative bases (Adam grad²)
+- [ ] Run `gpu_smoke` on a CUDA machine and commit the log
+- [ ] GPU CIFAR-10 training run compared with CPU, log committed
 
 Remaining polish (not blockers): F16/F64 dtypes on GPU, multi-GPU context
 handling, fusing the loss chain to cut small-kernel launch overhead.
 
 ## Phase 2: `cublasLt` FP16 matmul
 
-`cublasGemmEx` measures 272 TFLOPS on A100 4096³; PyTorch's ~312 comes from
-`cublasLt` (workspace + heuristic algorithm search). Estimated 2–3 h of
-careful FFI.
+PyTorch's FP16 matmul uses `cublasLt` (workspace + heuristic algorithm
+search) rather than `cublasGemmEx`. Measure both on hardware, with the log
+committed, before claiming a gain.
 
 - [ ] dlopen `libcublasLt.so`, matmul descriptors, workspace alloc
 - [ ] `cublasLtMatmulAlgoGetHeuristic` + algo cache keyed by shape/dtype
@@ -84,8 +89,8 @@ careful FFI.
 ## Phase 4: Make the remaining layers trainable
 
 - [ ] Backward coverage (with `grad_probe`-style checks) for conv, pooling,
-      recurrent, attention — including the ops they need (`softmax` backward,
-      `transpose` as a tracked op, `expand` tracking or removal)
+      recurrent, attention — including the ops they need (`transpose` as a
+      tracked op, `expand` tracking or removal; `softmax` backward is done)
 - [ ] CIFAR-10 with a small CNN as the acceptance test
 
 ## Phase 5: Trust the periphery
