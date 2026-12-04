@@ -1267,6 +1267,11 @@ impl Tensor {
     }
 
     fn copy_to_contiguous_typed<T: Copy + bytemuck::Pod>(&self, dst: &mut Tensor) -> Result<()> {
+        if self.storage.same_buffer(&dst.storage) {
+            return Err(FerrumError::InternalError {
+                message: "copy_to_contiguous: destination shares a buffer with the source".to_string(),
+            });
+        }
         let src_data = self.storage.read_as::<T>();
         let mut dst_data = dst.storage.write_as::<T>();
 
@@ -1872,6 +1877,108 @@ impl Tensor {
     // IN-PLACE OPERATIONS (for optimizer updates, no autograd)
     // ========================================================================
 
+    /// Contiguous view of `other` that does not share a buffer with `self`.
+    ///
+    /// In-place ops take a write lock on `self` and a read lock on `other`. If both
+    /// tensors share one buffer those locks are on the same `RwLock`, which deadlocks,
+    /// so the aliased case copies `other` into its own buffer first.
+    fn unaliased_contiguous(&self, other: &Tensor) -> Result<Tensor> {
+        let c = other.contiguous()?;
+        if !self.storage.same_buffer(&c.storage) {
+            return Ok(c);
+        }
+        match c.dtype {
+            DType::F32 => Tensor::from_slice(&c.to_vec::<f32>()?, c.shape().to_vec(), c.device()),
+            DType::F64 => Tensor::from_slice(&c.to_vec::<f64>()?, c.shape().to_vec(), c.device()),
+            DType::I32 => Tensor::from_slice(&c.to_vec::<i32>()?, c.shape().to_vec(), c.device()),
+            DType::I64 => Tensor::from_slice(&c.to_vec::<i64>()?, c.shape().to_vec(), c.device()),
+            dtype => Err(FerrumError::UnsupportedDType { operation: "in-place op on aliased tensors", dtype }),
+        }
+    }
+
+    /// Storage index of every element of `self`, in row-major (logical) order.
+    fn storage_indices(&self) -> Vec<usize> {
+        let shape = self.shape();
+        let ndim = shape.len();
+        let numel = self.numel();
+        let mut out = Vec::with_capacity(numel);
+        let mut coords = vec![0usize; ndim];
+        for _ in 0..numel {
+            let mut idx = self.offset;
+            for d in 0..ndim {
+                idx += coords[d] * self.strides[d];
+            }
+            out.push(idx);
+            for d in (0..ndim).rev() {
+                coords[d] += 1;
+                if coords[d] < shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+        out
+    }
+
+    /// An in-place target must not map two elements to one storage slot. A stride
+    /// of 0 on a dimension longer than 1 (as `expand` makes) would do that, and the
+    /// result would depend on iteration order, so such targets are rejected.
+    fn check_inplace_target(&self, operation: &'static str) -> Result<()> {
+        let overlapping = self
+            .shape()
+            .iter()
+            .zip(self.strides.iter())
+            .any(|(&size, &stride)| size > 1 && stride == 0);
+        if overlapping {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "{operation}: target has overlapping elements (stride 0, e.g. from expand); \
+                     call contiguous() first"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// CPU body of `self op= other` for one element type. Honours the offset and
+    /// strides of both tensors, copies `other` first when it shares `self`'s buffer,
+    /// and takes the two locks in a fixed global order.
+    fn binary_inplace_cpu<T: Copy + bytemuck::Pod>(
+        &self,
+        other: &Tensor,
+        f: impl Fn(&mut T, T),
+    ) -> Result<()> {
+        let src = self.unaliased_contiguous(other)?;
+        let n = self.numel();
+        let (mut dst_guard, src_guard) = Storage::lock_write_read::<T>(&self.storage, &src.storage);
+        let src_vals = &src_guard.as_slice()[src.offset..src.offset + n];
+        let dst = dst_guard.as_mut_slice();
+        if self.is_contiguous() {
+            for (d, &s) in dst[self.offset..self.offset + n].iter_mut().zip(src_vals) {
+                f(d, s);
+            }
+        } else {
+            for (i, &s) in self.storage_indices().into_iter().zip(src_vals) {
+                f(&mut dst[i], s);
+            }
+        }
+        Ok(())
+    }
+
+    /// CPU body of a scalar in-place op; touches only the elements of `self`.
+    fn scalar_inplace_cpu<T: Copy + bytemuck::Pod>(&self, f: impl Fn(&mut T)) {
+        let n = self.numel();
+        let mut guard = self.storage.write_as::<T>();
+        let data = guard.as_mut_slice();
+        if self.is_contiguous() {
+            data[self.offset..self.offset + n].iter_mut().for_each(f);
+        } else {
+            for i in self.storage_indices() {
+                f(&mut data[i]);
+            }
+        }
+    }
+
     /// In-place subtraction: self = self - other
     ///
     /// This operation does NOT record to autograd and should only be used
@@ -1900,25 +2007,10 @@ impl Tensor {
             return self.cuda_binary_inplace(other, crate::gpu::GpuBinaryOp::Sub);
         }
 
-        let other_contiguous = other.contiguous()?;
-
+        self.check_inplace_target("sub_inplace")?;
         match self.dtype {
-            DType::F32 => {
-                let mut self_data = self.storage.write_as::<f32>();
-                let other_data = other_contiguous.storage.read_as::<f32>();
-
-                for (s, o) in self_data.as_mut_slice().iter_mut().zip(other_data.as_slice().iter()) {
-                    *s -= *o;
-                }
-            }
-            DType::F64 => {
-                let mut self_data = self.storage.write_as::<f64>();
-                let other_data = other_contiguous.storage.read_as::<f64>();
-                
-                for (s, o) in self_data.as_mut_slice().iter_mut().zip(other_data.as_slice().iter()) {
-                    *s -= *o;
-                }
-            }
+            DType::F32 => self.binary_inplace_cpu::<f32>(other, |s, o| *s -= o)?,
+            DType::F64 => self.binary_inplace_cpu::<f64>(other, |s, o| *s -= o)?,
             _ => {
                 return Err(FerrumError::UnsupportedDType {
                     operation: "sub_inplace",
@@ -1956,25 +2048,10 @@ impl Tensor {
             return self.cuda_binary_inplace(other, crate::gpu::GpuBinaryOp::Add);
         }
 
-        let other_contiguous = other.contiguous()?;
-
+        self.check_inplace_target("add_inplace")?;
         match self.dtype {
-            DType::F32 => {
-                let mut self_data = self.storage.write_as::<f32>();
-                let other_data = other_contiguous.storage.read_as::<f32>();
-
-                for (s, o) in self_data.as_mut_slice().iter_mut().zip(other_data.as_slice().iter()) {
-                    *s += *o;
-                }
-            }
-            DType::F64 => {
-                let mut self_data = self.storage.write_as::<f64>();
-                let other_data = other_contiguous.storage.read_as::<f64>();
-                
-                for (s, o) in self_data.as_mut_slice().iter_mut().zip(other_data.as_slice().iter()) {
-                    *s += *o;
-                }
-            }
+            DType::F32 => self.binary_inplace_cpu::<f32>(other, |s, o| *s += o)?,
+            DType::F64 => self.binary_inplace_cpu::<f64>(other, |s, o| *s += o)?,
             _ => {
                 return Err(FerrumError::UnsupportedDType {
                     operation: "add_inplace",
@@ -2011,20 +2088,13 @@ impl Tensor {
                 });
         }
 
+        self.check_inplace_target("mul_scalar_inplace")?;
         match self.dtype {
             DType::F32 => {
-                let mut self_data = self.storage.write_as::<f32>();
                 let s = scalar as f32;
-                for v in self_data.as_mut_slice().iter_mut() {
-                    *v *= s;
-                }
+                self.scalar_inplace_cpu::<f32>(|v| *v *= s);
             }
-            DType::F64 => {
-                let mut self_data = self.storage.write_as::<f64>();
-                for v in self_data.as_mut_slice().iter_mut() {
-                    *v *= scalar;
-                }
-            }
+            DType::F64 => self.scalar_inplace_cpu::<f64>(|v| *v *= scalar),
             _ => {
                 return Err(FerrumError::UnsupportedDType {
                     operation: "mul_scalar_inplace",
