@@ -755,8 +755,11 @@ fn reduce_to_shape(grad: &Tensor, target_shape: &Shape) -> Result<Tensor> {
     
     // Sum over extra leading dimensions one at a time
     for _ in 0..offset {
-        // Sum along axis 0 repeatedly
+        // Sum over the leading axis, then drop it: sum_along_axis keeps the
+        // dimension, so without dropping it the next pass would sum a size-1 axis.
         result = sum_along_axis(&result, 0)?;
+        let rest: Vec<usize> = result.shape()[1..].to_vec();
+        result = result.reshape(rest)?;
     }
     
     // Now handle dimensions that were broadcast (size 1 in target)

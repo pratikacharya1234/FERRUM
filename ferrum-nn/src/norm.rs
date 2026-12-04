@@ -253,13 +253,41 @@ impl Module for Dropout {
 /// `[last_dim]`. Uses implicit broadcasting rather than `expand`, because
 /// `expand` is invisible to autograd and gives gradients the wrong shape.
 // shortcut: normalizes over the last dimension only; multi-dim normalized_shape is not supported
+///
+/// `weight` and `bias` have the normalized shape, which must be the trailing
+/// dims of `input`. Each row (one element of the leading dims) is normalized
+/// over all of those trailing dims, so for a 1-D weight this is per-row over
+/// the last dim.
 pub fn layer_norm(input: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
-    let mean = input.mean_dim(-1, true)?;
-    let centered = input.sub(&mean)?;
+    let norm_shape = weight.shape().to_vec();
+    let in_shape = input.shape().to_vec();
+    let k = norm_shape.len();
+    if bias.shape() != norm_shape.as_slice()
+        || k == 0
+        || in_shape.len() < k
+        || in_shape[in_shape.len() - k..] != norm_shape[..]
+    {
+        return Err(ferrum_core::FerrumError::InvalidShape {
+            message: format!(
+                "layer_norm: input {:?} must end with weight {:?} (bias must match)",
+                in_shape, norm_shape
+            ),
+        });
+    }
+    let row: usize = norm_shape.iter().product();
+    let rows = input.numel() / row;
+
+    // One row per leading position: [rows, row], normalized over the last dim.
+    let x2 = input.reshape([rows, row])?;
+    let mean = x2.mean_dim(-1, true)?;
+    let centered = x2.sub(&mean)?;
     let var = centered.pow(2.0)?.mean_dim(-1, true)?;
     let std = var.add_scalar(eps)?.sqrt()?;
     let normalized = centered.div(&std)?;
-    normalized.mul(weight)?.add(bias)
+
+    let w = weight.reshape([row])?;
+    let b = bias.reshape([row])?;
+    normalized.mul(&w)?.add(&b)?.reshape(in_shape)
 }
 
 /// Apply batch normalization.
