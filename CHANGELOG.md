@@ -34,8 +34,10 @@ while the version is 0.x, a minor release may break the API.
   CONTRIBUTING and docs/API_REFERENCE no longer claim A100 results (smoke
   tests, benchmarks, CIFAR-10 GPU training, speed-up): nothing in the
   repository backs them. Old test counts are removed.
-- CI regenerates every PyTorch reference fixture and diffs it, instead of two
-  of the eight.
+- CI regenerates all eight PyTorch reference fixtures, not two, and compares
+  them within the tests' 1e-5 tolerance instead of byte for byte
+  (`.github/scripts/check_fixtures.py`): PyTorch's CPU kernels can round the
+  last printed digit differently on another machine.
 - The L1, smooth-L1, softmax and log_softmax forward-only cases left
   `op_reference`; `backward_reference` checks them with their gradients.
 
