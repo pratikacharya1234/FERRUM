@@ -270,7 +270,13 @@ impl RNN {
     /// input: [seq_len, batch, input_size]
     /// Returns: (output, h_n)
     pub fn forward_seq(&self, input: &Tensor, h_0: Option<&Tensor>) -> Result<(Tensor, Tensor)> {
-        ferrum_core::autograd_ops::require_backward("lstm_or_rnn_seq", &[input])?;
+        let mut params: Vec<&Tensor> = vec![input];
+        params.extend(h_0);
+        for cell in &self.cells {
+            params.extend([&cell.weight_ih, &cell.weight_hh]);
+            params.extend([cell.bias_ih.as_ref(), cell.bias_hh.as_ref()].into_iter().flatten());
+        }
+        ferrum_core::autograd_ops::require_backward("rnn_seq", &params)?;
         let input_shape = input.shape();
         let seq_len = input_shape[0];
         let batch = input_shape[1];
@@ -763,5 +769,29 @@ mod pytorch_cell_tests {
             gru.forward(&x, &h).map(|_| ())
         });
         assert!(err.unwrap_err().to_string().contains("no backward"), "gru");
+    }
+
+    #[test]
+    fn rnn_sequence_errors_when_parameter_or_initial_state_gradient_is_needed() {
+        let rnn = RNN::new(IN, H, 1);
+        let x = cpu(&[0.1; B * IN], &[1, B, IN]);
+
+        let err = GradientTape::with_tape(|_| rnn.forward_seq(&x, None));
+        assert!(err.unwrap_err().to_string().contains("no backward"), "parameter");
+
+        let mut rnn_without_trainable_params = RNN::new(IN, H, 1);
+        for cell in &mut rnn_without_trainable_params.cells {
+            cell.weight_ih.set_requires_grad(false);
+            cell.weight_hh.set_requires_grad(false);
+            if let Some(bias) = &mut cell.bias_ih {
+                bias.set_requires_grad(false);
+            }
+            if let Some(bias) = &mut cell.bias_hh {
+                bias.set_requires_grad(false);
+            }
+        }
+        let h0 = cpu(&[0.1; B * H], &[1, B, H]).with_requires_grad(true);
+        let err = GradientTape::with_tape(|_| rnn_without_trainable_params.forward_seq(&x, Some(&h0)));
+        assert!(err.unwrap_err().to_string().contains("no backward"), "initial state");
     }
 }
