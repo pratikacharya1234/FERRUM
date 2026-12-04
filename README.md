@@ -55,8 +55,10 @@ What changed in 0.3.0, including breaking changes and changed values, is in
   `SGD`/`Adam`. Optimizer steps update parameters in place
   through shared storage.
 - **Forward values matching PyTorch** (no backward yet) for conv, pooling,
-  embedding, attention, RNN/LSTM/GRU cells, SiLU, LeakyReLU, ELU, NLL loss,
-  and FP16/bfloat16 conversion.
+  embedding, attention, LSTM/GRU cells, SiLU, LeakyReLU, ELU, NLL loss,
+  and FP16/bfloat16 conversion. `RNNCell` is built from differentiable ops:
+  its output and input gradient match PyTorch; its weight gradients are not
+  checked.
 - **CUDA via dlopen**: driver API (`libcuda.so.1`), cuBLAS (`libcublas.so`),
   NVRTC-compiled kernels, a GPU memory pool. Not run for 0.3.0.
 - **Data utilities**: `Dataset`, `DataLoader`, samplers, transforms.
@@ -92,8 +94,9 @@ Read this before choosing FERRUM for anything real:
    features, so `cargo build --workspace --no-default-features` compiles and
    passes its tests, but there is no build without the `cuda` code.
 4. **Only MLP-style models train.** Conv, pooling, embedding, attention,
-   RNN/LSTM/GRU, SiLU, LeakyReLU, ELU, NLL loss, `narrow`, `max_dim`/`min_dim`,
-   `to_dtype`, quantization and FP16/bfloat16 conversion have no backward. They
+   LSTM/GRU cells, the sequence RNN/LSTM/GRU layers, SiLU, LeakyReLU, ELU, NLL
+   loss, `narrow`, `max_dim`/`min_dim`, `to_dtype`, quantization and
+   FP16/bfloat16 conversion have no backward. They
    return an error when autograd is recording and an input requires a gradient;
    outside training they work. For a classifier, use `log_softmax` with
    `cross_entropy_loss` and one-hot targets. `log_softmax` is computed as
