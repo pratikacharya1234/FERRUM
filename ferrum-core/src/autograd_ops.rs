@@ -415,6 +415,51 @@ impl BackwardFn for ReshapeBackward {
     }
 }
 
+/// Backward of a broadcast: sums the gradient over the broadcast dimensions
+/// (leading dims added by expand, and size-1 input dims that were expanded).
+#[derive(Clone)]
+pub struct ExpandBackward {
+    pub input_shape: Vec<usize>,
+}
+
+impl BackwardFn for ExpandBackward {
+    fn name(&self) -> &'static str { "expand_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        let mut g = grad_output.clone();
+        let extra = g.ndim() - self.input_shape.len();
+        for _ in 0..extra {
+            g = g.sum_dim(0, false)?;
+        }
+        for (d, &size) in self.input_shape.iter().enumerate() {
+            if size == 1 && g.shape()[d] != 1 {
+                g = g.sum_dim(d as i64, true)?;
+            }
+        }
+        Ok(vec![Some(g)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Backward of an op that returns its input's values unchanged (e.g. contiguous copy).
+#[derive(Clone)]
+pub struct IdentityBackward;
+
+impl BackwardFn for IdentityBackward {
+    fn name(&self) -> &'static str { "identity_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.clone())])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
 /// Fail loudly when an op with no backward would silently drop gradients.
 ///
 /// Call this at the top of any op that builds its output without recording it

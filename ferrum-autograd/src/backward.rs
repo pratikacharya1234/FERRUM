@@ -60,10 +60,21 @@ pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
     // Maps node ID -> accumulated gradient
     let mut grad_table: HashMap<NodeId, Tensor> = HashMap::new();
 
-    // Seed with output gradient = 1
-    if let Some(last_node) = sorted_nodes.last() {
-        let seed = Tensor::ones(output.shape_obj().clone(), output.dtype(), output.device());
-        grad_table.insert(last_node.id, seed);
+    // Seed the node that produced `output` with gradient 1. Do not use "the
+    // last sorted node": `graph.nodes()` iterates a HashMap, so that node is
+    // arbitrary and the seed would land on an intermediate op.
+    let seed = Tensor::ones(output.shape_obj().clone(), output.dtype(), output.device());
+    match graph.get_node_for_tensor(output.autograd_id()) {
+        Some(root) => {
+            grad_table.insert(root, seed);
+        }
+        None => {
+            // `output` was not produced by a recorded op (e.g. it is a leaf).
+            if output.requires_grad() {
+                output.set_grad(Some(seed));
+            }
+            return Ok(());
+        }
     }
 
     // Traverse in reverse order

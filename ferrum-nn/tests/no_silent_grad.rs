@@ -1,7 +1,7 @@
 //! Ops with no backward must fail loudly on the tape, not drop gradients silently.
 
 use ferrum_autograd::tape::GradientTape;
-use ferrum_core::{Device, Result, Tensor};
+use ferrum_core::{DType, Device, Result, Tensor};
 use ferrum_nn::module::Module;
 use ferrum_nn::{activation, conv, embedding, loss, norm};
 
@@ -38,6 +38,12 @@ fn silent_ops() -> Vec<OpCase> {
         ("narrow", || leaf(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).narrow(0, 0, 1)),
         ("max_dim", || leaf(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).max_dim(0, false).map(|(v, _)| v)),
         ("min_dim", || leaf(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).min_dim(0, false).map(|(v, _)| v)),
+        ("to_dtype", || leaf(&[1.0, 2.0], &[2]).to_dtype(DType::F64)),
+        ("mul_scalar_inplace", || {
+            let t = leaf(&[1.0, 2.0], &[2]);
+            t.mul_scalar_inplace(2.0)?;
+            Ok(t)
+        }),
     ]
 }
 

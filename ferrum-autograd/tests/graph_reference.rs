@@ -62,6 +62,17 @@ fn loss(name: &str, x: &Tensor) -> Result<Tensor> {
             .mul(&cpu(&W23, &[2, 3]))?
             .sum(),
         "permute_3d" => x.permute(&[2, 0, 1])?.mul(&cpu(&W26, &[2, 2, 3]))?.sum(),
+        "unsqueeze" => x.unsqueeze(1)?.mul(&cpu(&W23, &[2, 1, 3]))?.sum(),
+        "squeeze" => x.squeeze(Some(1))?.mul(&cpu(&W23, &[2, 3]))?.sum(),
+        "expand_col" => x.expand([2, 3])?.mul(&cpu(&W23, &[2, 3]))?.sum(),
+        "expand_leading" => x.expand([2, 3])?.mul(&cpu(&W23, &[2, 3]))?.sum(),
+        "contiguous_transpose" => x
+            .transpose(0, 1)?
+            .contiguous()?
+            .mul(&cpu(&W32, &[3, 2]))?
+            .sum(),
+        "contiguous_leaf" => x.contiguous()?.mul(&cpu(&W23, &[2, 3]))?.sum(),
+        "mean_dim" => x.mean_dim(1, false)?.mul(&cpu(&[1.0, -3.0], &[2]))?.sum(),
         "intermediate_chain" => x
             .mul_scalar(0.5)?
             .add_scalar(0.1)?
@@ -76,6 +87,9 @@ fn input_for(name: &str) -> (Vec<f32>, Vec<usize>) {
     match name {
         "square_plus_sum" => (vec![1.0, 2.0], vec![2]),
         "permute_3d" => (W26.to_vec(), vec![2, 3, 2]),
+        "squeeze" => (X23.to_vec(), vec![2, 1, 3]),
+        "expand_col" => (vec![0.5, -1.2], vec![2, 1]),
+        "expand_leading" => (vec![0.5, -1.2, 2.0], vec![3]),
         _ => (X23.to_vec(), vec![2, 3]),
     }
 }
@@ -90,7 +104,7 @@ fn run(name: &str) -> (f64, Vec<f32>) {
         let g = x.grad().expect("leaf input must receive a gradient").to_vec::<f32>()?;
         Ok((l.item()?, g))
     })
-    .unwrap()
+    .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 #[test]
@@ -116,5 +130,5 @@ fn matches_pytorch_reference() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 20, "every reference case must be checked");
+    assert_eq!(checked, 27, "every reference case must be checked");
 }

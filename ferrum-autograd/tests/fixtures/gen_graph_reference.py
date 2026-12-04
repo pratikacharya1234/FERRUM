@@ -56,6 +56,16 @@ CASES = {
     "reshape_leaf": (X23, [2, 3], lambda x: (x.reshape(3, 2) * w(W26[:6], [3, 2])).sum()),
     "reshape_transpose": (X23, [2, 3], lambda x: (x.reshape(3, 2).transpose(0, 1) * w(W23, [2, 3])).sum()),
     "permute_3d": (W26, [2, 3, 2], lambda x: (x.permute(2, 0, 1) * w(W26, [2, 2, 3])).sum()),
+    # Shape-only views: gradients must come back in the input shape.
+    "unsqueeze": (X23, [2, 3], lambda x: (x.unsqueeze(1) * w(W23, [2, 1, 3])).sum()),
+    "squeeze": (X23, [2, 1, 3], lambda x: (x.squeeze(1) * w(W23, [2, 3])).sum()),
+    # Broadcast expand: gradient must be summed over broadcast dims.
+    "expand_col": ([0.5, -1.2], [2, 1], lambda x: (x.expand(2, 3) * w(W23, [2, 3])).sum()),
+    "expand_leading": ([0.5, -1.2, 2.0], [3], lambda x: (x.expand(2, 3) * w(W23, [2, 3])).sum()),
+    # contiguous of a non-contiguous view, and of an already-contiguous tensor.
+    "contiguous_transpose": (X23, [2, 3], lambda x: (x.transpose(0, 1).contiguous() * w(W26[:6], [3, 2])).sum()),
+    "contiguous_leaf": (X23, [2, 3], lambda x: (x.contiguous() * w(W23, [2, 3])).sum()),
+    "mean_dim": (X23, [2, 3], lambda x: (x.mean(1) * torch.tensor([1.0, -3.0])).sum()),
 }
 
 if __name__ == "__main__":

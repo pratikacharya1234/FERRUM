@@ -807,7 +807,7 @@ impl Tensor {
     }
 
     /// Unique autograd id of this tensor (used by the graph to link ops).
-    pub(crate) fn autograd_id(&self) -> u64 {
+    pub fn autograd_id(&self) -> u64 {
         self.tensor_id
     }
 
@@ -908,22 +908,42 @@ impl Tensor {
         }
 
         #[cfg(feature = "cuda")]
-        if self.device.is_cuda() {
-            let mut new_tensor = self.cuda_materialize_contiguous()?;
-            new_tensor.requires_grad = self.requires_grad;
-            new_tensor.grad = self.grad.clone();
-            return Ok(new_tensor);
-        }
+        let new_tensor = if self.device.is_cuda() {
+            self.cuda_materialize_contiguous()?
+        } else {
+            self.copy_contiguous_cpu()?
+        };
+        #[cfg(not(feature = "cuda"))]
+        let new_tensor = self.copy_contiguous_cpu()?;
 
+        // A copy is a new value: its own identity and gradient slot. Its
+        // backward is the identity (the gradient is already in input layout).
+        let mut out = new_tensor;
+        out.tensor_id = autograd_ops::new_tensor_id();
+        out.requires_grad = self.requires_grad;
+        out.grad = if self.requires_grad {
+            Some(Arc::new(RwLock::new(None)))
+        } else {
+            None
+        };
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::IdentityBackward),
+                &[self],
+                out.autograd_id(),
+                vec![],
+            );
+        }
+        Ok(out)
+    }
+
+    /// Copy a non-contiguous tensor into fresh contiguous CPU storage.
+    fn copy_contiguous_cpu(&self) -> Result<Self> {
         // Need to copy data to new contiguous storage
         let mut new_tensor = unsafe { Self::uninit(self.shape.clone(), self.dtype, self.device) };
 
         // Copy data element by element respecting strides
         self.copy_to_contiguous(&mut new_tensor)?;
-
-        new_tensor.requires_grad = self.requires_grad;
-        new_tensor.grad = self.grad.clone();
-
         Ok(new_tensor)
     }
 
@@ -1370,17 +1390,16 @@ impl Tensor {
         };
         new_strides.insert(actual_dim, new_stride);
 
-        Ok(Self {
-            storage: self.storage.clone(),
-            shape: new_shape,
-            strides: new_strides,
-            offset: self.offset,
-            dtype: self.dtype,
-            device: self.device,
-            requires_grad: self.requires_grad,
-            grad: self.grad.clone(),
-            tensor_id: self.tensor_id,
-        })
+        let out = self.new_view(new_shape, new_strides, self.offset);
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::ReshapeBackward { input_shape: self.shape().to_vec() }),
+                &[self],
+                out.autograd_id(),
+                vec![],
+            );
+        }
+        Ok(out)
     }
 
     /// Remove dimensions of size 1.
@@ -1405,17 +1424,16 @@ impl Tensor {
             }
         };
 
-        Ok(Self {
-            storage: self.storage.clone(),
-            shape: new_shape,
-            strides: new_strides,
-            offset: self.offset,
-            dtype: self.dtype,
-            device: self.device,
-            requires_grad: self.requires_grad,
-            grad: self.grad.clone(),
-            tensor_id: self.tensor_id,
-        })
+        let out = self.new_view(new_shape, new_strides, self.offset);
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::ReshapeBackward { input_shape: self.shape().to_vec() }),
+                &[self],
+                out.autograd_id(),
+                vec![],
+            );
+        }
+        Ok(out)
     }
 
     /// Expand tensor to a larger size (broadcasting).
@@ -1428,17 +1446,16 @@ impl Tensor {
         // here produces strides that index past the underlying storage.
         let new_strides = self.broadcast_view_strides(new_shape.dims())?;
 
-        Ok(Self {
-            storage: self.storage.clone(),
-            shape: new_shape,
-            strides: new_strides,
-            offset: self.offset,
-            dtype: self.dtype,
-            device: self.device,
-            requires_grad: self.requires_grad,
-            grad: self.grad.clone(),
-            tensor_id: self.tensor_id,
-        })
+        let out = self.new_view(new_shape, new_strides, self.offset);
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::ExpandBackward { input_shape: self.shape().to_vec() }),
+                &[self],
+                out.autograd_id(),
+                vec![],
+            );
+        }
+        Ok(out)
     }
 
     /// Returns a new tensor that is a narrowed version of this tensor.
@@ -1629,6 +1646,7 @@ impl Tensor {
         if self.dtype == dtype {
             return Ok(self.clone());
         }
+        autograd_ops::require_backward("to_dtype", &[self])?;
 
         let contiguous = self.contiguous()?;
         let mut new_tensor = Self::zeros(self.shape.clone(), dtype, self.device);
@@ -1680,6 +1698,7 @@ impl Tensor {
         if self.device == device {
             return Ok(self.clone());
         }
+        autograd_ops::require_backward("to_device", &[self])?;
 
         // CPU to CPU is a no-op
         if self.device.is_cpu() && device.is_cpu() {
@@ -1969,6 +1988,7 @@ impl Tensor {
 
     /// In-place scalar multiplication: self = self * scalar
     pub fn mul_scalar_inplace(&self, scalar: f64) -> Result<()> {
+        autograd_ops::require_backward("mul_scalar_inplace", &[self])?;
         #[cfg(feature = "cuda")]
         if self.device.is_cuda() {
             self.cuda_f32_only("mul_scalar_inplace")?;
