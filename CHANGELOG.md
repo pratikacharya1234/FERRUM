@@ -3,57 +3,6 @@
 All notable changes to FERRUM. Versions follow [SemVer](https://semver.org/);
 while the version is 0.x, a minor release may break the API.
 
-## Unreleased
-
-### Added
-
-- **Backward for `gelu`, `softmax`, `log_softmax`, dropout, `l1_loss` and
-  `smooth_l1_loss`.** These no longer error on the tape. Forward values and
-  input gradients match PyTorch float32 (`ferrum-nn/tests/backward_reference.rs`,
-  fixture from `gen_backward_reference.py`), with the op's input as a leaf, an
-  intermediate and reused.
-  - `gelu` is the exact erf form; its gradient is `Φ(x) + x·φ(x)`.
-  - `softmax` / `log_softmax` work along any `dim`. `log_softmax` is
-    `log(softmax(x))`, so log-probabilities below about −103 become `-inf`.
-  - Dropout's backward reuses the mask drawn in the forward pass.
-  - The L1 losses pass gradients to both arguments; the subgradient at 0 is 0,
-    as in PyTorch.
-- `ferrum_nn::dropout_mask` and `ferrum_nn::dropout_with_mask(input, mask, p)`,
-  for dropout with a caller-supplied mask. `Dropout::forward` uses them.
-- A training test (`ferrum-examples/tests/gelu_dropout_train.rs`): a
-  4 → 16 → 1 MLP with GELU and dropout must cut its loss by at least half.
-
-### Changed
-
-- `gelu` computes `Φ(x)` with `libm::erfc` (new dependency of `ferrum-nn`)
-  instead of a polynomial `erf` approximation with absolute error up to
-  1.5e-7; `erfc` also keeps its precision for large negative inputs.
-- `softmax` returns `InvalidAxis` for an out-of-range `dim`; it panicked.
-- `loss::softmax` is now the same function as `activation::softmax`.
-- RELEASE_NOTES, IMPLEMENTATION_STATUS, IMPLEMENTATION_ROADMAP, QUICKSTART,
-  CONTRIBUTING and docs/API_REFERENCE no longer claim A100 results (smoke
-  tests, benchmarks, CIFAR-10 GPU training, speed-up): nothing in the
-  repository backs them. Old test counts are removed.
-- CI regenerates every PyTorch reference fixture and diffs it, instead of two
-  of the eight.
-- The L1, smooth-L1, softmax and log_softmax forward-only cases left
-  `op_reference`; `backward_reference` checks them with their gradients.
-
-### Fixed
-
-- `Dropout` dropped every element whenever its clock-based seed was 0
-  (xorshift stays at 0). The seed is now never 0, and a per-call counter keeps
-  calls in the same nanosecond from drawing the same mask.
-
-### Tests
-
-Clean clone, `cargo test --workspace --locked --no-fail-fast`, Linux x86_64,
-no GPU: **257 passed, 0 failed, 28 ignored, 19 GPU-skipped.** The ignored tests
-are doc examples marked `ignore`. The GPU-skipped tests are `ferrum-cuda` unit
-tests that return early without a CUDA device; libtest counts them as passed
-(276 in its own total). The CIFAR-10 example (CPU, 5000 train / 1000 test
-images, 3 epochs) trained from loss 1.92 to 1.38, test accuracy 39.5%.
-
 ## 0.3.0 — 2026-12-04
 
 This release makes FERRUM's results match PyTorch where it claims to, and makes
@@ -93,29 +42,33 @@ result with no gradient attached, so training through them silently left
 earlier parameters unchanged, or computed a gradient of the wrong function.
 
 - Layers: `Conv1d`, `Conv2d`, max / avg / adaptive-avg pooling, `Embedding`,
-  `MultiHeadAttention` and positional encoding, `RNNCell`, `LSTMCell`,
-  `GRUCell` and the sequence RNN / LSTM / GRU layers, `Dropout` (training mode
-  with `p > 0` only).
-- Activations: `gelu`, `silu`, `LeakyReLU`, `ELU`, `softmax`, `log_softmax`.
-- Losses: `l1_loss`, `smooth_l1_loss`, `nll_loss`.
+  `MultiHeadAttention` and positional encoding, `LSTMCell`, `GRUCell` and the
+  sequence RNN / LSTM / GRU layers.
+- Activations: `silu`, `LeakyReLU`, `ELU`.
+- Losses: `nll_loss`.
 - Tensor ops: `narrow`, `max_dim`, `min_dim`, `to_dtype`, `to_device` (between
   devices; same-device is a no-op), `mul_scalar_inplace`.
 - Raw kernels: `matmul_tiled`, `matmul_parallel`, `matmul_blas` in `ferrum-ops`.
 - Quantization and mixed precision: `QuantizedLinear`, `QuantizedConv2d`,
   `quantize_tensor`, `to_half`, `to_bfloat16`.
 
-Several of these, notably `gelu`, `LeakyReLU`, `ELU`, `softmax` and the L1
-losses, were built from differentiable tensor ops in 0.2.0, so a gradient did
-flow through them. The 0.2.0 versions computed something different from
-PyTorch (tanh-approximate GELU, softmax over the whole tensor regardless of
-`dim`, `nll_loss` as soft-target cross-entropy, L1 via `sqrt(x²)`). 0.3.0
+`LeakyReLU`, `ELU` and `nll_loss` were built from differentiable tensor ops in
+0.2.0, so a gradient did flow through them, but 0.2.0 computed something
+different from PyTorch (`nll_loss` was soft-target cross-entropy). 0.3.0
 computes the PyTorch values but has no backward for them yet. For a trainable
-classifier, build log-softmax from tensor ops as `examples/cifar10.rs` does,
-and use `cross_entropy_loss`, `mse_loss` or `bce_loss`.
+classifier, use `log_softmax` with `cross_entropy_loss` and one-hot targets.
+
+Not guarded, because they have a backward: `gelu`, `softmax`, `log_softmax`,
+`Dropout`, `l1_loss` and `smooth_l1_loss` (see **Added**; their 0.2.0 versions
+were tanh-approximate GELU, softmax over the whole tensor regardless of `dim`,
+and L1 via `sqrt(x²)`), and `RNNCell`, which is built from differentiable ops.
+`RNNCell`'s input gradient matches PyTorch; its weight gradients are not
+checked against PyTorch.
 
 ### Changed values
 
-- **GELU is exact.** `gelu` uses `0.5·x·(1 + erf(x/√2))`, PyTorch's default.
+- **GELU is exact.** `gelu` uses `0.5·x·(1 + erf(x/√2))`, PyTorch's default,
+  computed as `0.5·x·erfc(−x/√2)` with `libm` (new dependency of `ferrum-nn`).
   0.2.0 used the tanh approximation; outputs differ by up to 4.7e-4 (largest
   near x = −2.7).
 - **Adaptive average pooling matches PyTorch.** Each bin ends at
@@ -136,6 +89,15 @@ and use `cross_entropy_loss`, `mse_loss` or `bce_loss`.
   by the constant factor. (The CIFAR-10 and MNIST examples define their own
   cross-entropy and are unchanged.)
 
+### Changed
+
+- `softmax` returns `InvalidAxis` for an out-of-range `dim`; it panicked.
+- `loss::softmax` is now the same function as `activation::softmax`.
+- RELEASE_NOTES, IMPLEMENTATION_STATUS, IMPLEMENTATION_ROADMAP, QUICKSTART,
+  CONTRIBUTING and docs/API_REFERENCE no longer claim A100 results (smoke
+  tests, benchmarks, CIFAR-10 GPU training, speed-up): nothing in the
+  repository backs them. Old test counts are removed.
+
 ### Added
 
 - **`Linear` accepts input with any number of leading dimensions**, for example
@@ -150,7 +112,25 @@ and use `cross_entropy_loss`, `mse_loss` or `bce_loss`.
   ops, guarded layers, and dtype conversions; a gradient-guard test for every op
   listed above; and an XOR convergence test.
 - CI (`.github/workflows/ci.yml`): locked build and test, XOR convergence,
-  fixture regeneration diff, and a CIFAR-10 subset smoke run.
+  a CIFAR-10 subset smoke run, and a check that every PyTorch reference
+  fixture regenerates within the tests' 1e-5 tolerance
+  (`.github/scripts/check_fixtures.py`; not byte for byte, because PyTorch's
+  CPU kernels can round the last printed digit differently on another machine).
+- **Backward for `gelu`, `softmax`, `log_softmax`, dropout, `l1_loss` and
+  `smooth_l1_loss`.** These no longer error on the tape. Forward values and
+  input gradients match PyTorch float32 (`ferrum-nn/tests/backward_reference.rs`,
+  fixture from `gen_backward_reference.py`), with the op's input as a leaf, an
+  intermediate and reused.
+  - `gelu` is the exact erf form; its gradient is `Φ(x) + x·φ(x)`.
+  - `softmax` / `log_softmax` work along any `dim`. `log_softmax` is
+    `log(softmax(x))`, so log-probabilities below about −103 become `-inf`.
+  - Dropout's backward reuses the mask drawn in the forward pass.
+  - The L1 losses pass gradients to both arguments; the subgradient at 0 is 0,
+    as in PyTorch.
+- `ferrum_nn::dropout_mask` and `ferrum_nn::dropout_with_mask(input, mask, p)`,
+  for dropout with a caller-supplied mask. `Dropout::forward` uses them.
+- A training test (`ferrum-examples/tests/gelu_dropout_train.rs`): a
+  4 → 16 → 1 MLP with GELU and dropout must cut its loss by at least half.
 
 ### Fixed
 
@@ -179,6 +159,18 @@ and use `cross_entropy_loss`, `mse_loss` or `bce_loss`.
   with a shape error on every call.
 - The CIFAR-10 example exits with status 1 when training does not reduce the
   loss or test accuracy is below `CIFAR10_MIN_ACC`; it always exited 0 before.
+- `Dropout` dropped every element whenever its clock-based seed was 0
+  (xorshift stays at 0). The seed is now never 0, and a per-call counter keeps
+  calls in the same nanosecond from drawing the same mask.
+
+### Tests
+
+Clean clone, `cargo test --workspace --locked --no-fail-fast`, Linux x86_64,
+no GPU: **257 passed, 0 failed, 28 ignored, 19 GPU-skipped.** The ignored tests
+are doc examples marked `ignore`. The GPU-skipped tests are `ferrum-cuda` unit
+tests that return early without a CUDA device; libtest counts them as passed
+(276 in its own total). The CIFAR-10 example (CPU, 5000 train / 1000 test
+images, 3 epochs) trained from loss 1.92 to 1.38, test accuracy 39.5%.
 
 ### Known limits
 

@@ -39,14 +39,8 @@ jobs:
           python-version: "3.12"
       - name: Install PyTorch (CPU)
         run: pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
-      - name: Regenerate every reference fixture and compare
-        run: |
-          status=0
-          for gen in $(git ls-files '*/fixtures/gen_*_reference.py'); do
-            fixture="$(dirname "$gen")/$(basename "$gen" .py | sed 's/^gen_//').txt"
-            python "$gen" 2>/dev/null | diff -u "$fixture" - || status=1
-          done
-          exit $status
+      - name: Regenerate every reference fixture and compare (1e-5 tolerance)
+        run: python .github/scripts/check_fixtures.py
 
   cifar10-smoke:
     name: CIFAR-10 smoke (small subset, CPU)
