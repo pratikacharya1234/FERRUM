@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use ferrum_autograd::tape::GradientTape;
 use ferrum_core::AutogradTensor;
 use ferrum_core::{DType, Device, Result, Tensor};
-use ferrum_nn::activation::{log_softmax, softmax};
 use ferrum_nn::loss;
 use ferrum_nn::transformer::PositionalEncoding;
 use ferrum_nn::activation::{gelu, silu, ELU, LeakyReLU};
@@ -183,6 +182,8 @@ fn attention_forward_matches_pytorch() {
 }
 
 // ---------- each guarded op errors when a gradient is needed ----------
+// GELU, dropout, softmax, log_softmax and the L1 losses have a backward since
+// 0.3.0's follow-up; their gradients are checked in backward_reference.rs.
 
 #[test]
 fn guarded_ops_error_when_gradient_needed() {
@@ -203,15 +204,11 @@ fn guarded_ops_error_when_gradient_needed() {
     let mha = MultiHeadAttention::new(4, 2);
     expect_grad_error("attention", &fx["x_attention"], &[1, 3, 4], |x| mha.forward_attn(x, x, x, None));
 
-    expect_grad_error("gelu", x23, &[2, 3], gelu);
     expect_grad_error("silu", x23, &[2, 3], silu);
     let leaky = LeakyReLU::new(0.1);
     expect_grad_error("leaky", x23, &[2, 3], |x| leaky.forward(x));
     let elu = ELU::new(1.0);
     expect_grad_error("elu", x23, &[2, 3], |x| elu.forward(x));
-    let mut train_drop = Dropout::new(0.5);
-    train_drop.train();
-    expect_grad_error("dropout_train", x23, &[2, 3], |x| train_drop.forward(x));
 
     expect_grad_error("narrow", x12, &[3, 4], |x| x.narrow(1, 1, 2));
     expect_grad_error("max_dim", x12, &[3, 4], |x| x.max_dim(1, false));
@@ -233,15 +230,8 @@ fn guarded_ops_error_when_gradient_needed() {
     let pe = PositionalEncoding::new(4, 5);
     expect_grad_error("posenc", &fx["x_posenc"], &[2, 3, 4], |x| pe.forward(x));
 
-    let target = cpu(&fx["x_gelu"], &[2, 3]); // any target of the same shape
-    expect_grad_error("l1_loss", x23, &[2, 3], |x| loss::l1_loss(x, &target));
-    expect_grad_error("smooth_l1_loss", x23, &[2, 3], |x| loss::smooth_l1_loss(x, &target));
     let labels = Tensor::from_slice(&[2i64, 0], vec![2], Device::Cpu).unwrap();
     expect_grad_error("nll_loss", x23, &[2, 3], |x| loss::nll_loss(x, &labels));
-    expect_grad_error("activation::softmax", x23, &[2, 3], |x| softmax(x, -1));
-    expect_grad_error("loss::softmax", x23, &[2, 3], |x| loss::softmax(x, -1));
-    expect_grad_error("activation::log_softmax", x23, &[2, 3], |x| log_softmax(x, -1));
-    expect_grad_error("loss::log_softmax", x23, &[2, 3], |x| loss::log_softmax(x, -1));
 
     // Embedding's guard is on its weight: a weight that needs a gradient must error.
     let table = fx["p0_embedding"].clone();

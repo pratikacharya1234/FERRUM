@@ -213,35 +213,8 @@ impl Default for Dropout {
 impl Module for Dropout {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         if self.training && self.p > 0.0 {
-            ferrum_core::autograd_ops::require_backward("dropout", &[input])?;
-            // Generate random mask: keep with probability (1-p), scale by 1/(1-p)
-            let data = input.to_vec::<f32>()?;
-            let shape = input.shape();
-            let n = data.len();
-            
-            // Use a simple PRNG (xorshift32) seeded from current time
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos();
-            let mut rng_state = seed;
-            
-            let mut output = vec![0.0f32; n];
-            let scale = 1.0 / (1.0 - self.p as f32);
-            
-            for i in 0..n {
-                // xorshift32 PRNG
-                rng_state ^= rng_state << 13;
-                rng_state ^= rng_state >> 17;
-                rng_state ^= rng_state << 5;
-                let rand_val = (rng_state as f32) / (u32::MAX as f32);
-                
-                if rand_val >= self.p as f32 {
-                    output[i] = data[i] * scale;
-                }
-            }
-            
-            Tensor::from_slice(&output, shape.to_vec(), input.device())
+            let mask = dropout_mask(input.numel(), self.p);
+            dropout_with_mask(input, &mask, self.p)
         } else {
             Ok(input.clone())
         }
@@ -267,6 +240,57 @@ impl Module for Dropout {
 // ============================================================================
 // Functional API
 // ============================================================================
+
+/// Random keep-mask for dropout: each entry is `true` (kept) with probability `1 - p`.
+///
+/// xorshift32 seeded from the clock and a per-process counter, so two calls in
+/// the same nanosecond still get different masks. The seed is never 0, which
+/// would make xorshift emit only zeros and drop every element.
+pub fn dropout_mask(n: usize, p: f64) -> Vec<bool> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let mut state = (nanos ^ call.wrapping_mul(0x9E37_79B9)) | 1;
+    (0..n)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as f64) / (u32::MAX as f64) >= p
+        })
+        .collect()
+}
+
+/// Dropout with a given keep-mask (row-major, one entry per element):
+/// kept elements are scaled by `1 / (1 - p)`, dropped ones are zero.
+///
+/// The backward reuses the same mask: the gradient is `grad * mask / (1 - p)`.
+pub fn dropout_with_mask(input: &Tensor, mask: &[bool], p: f64) -> Result<Tensor> {
+    if !(0.0..1.0).contains(&p) {
+        return Err(ferrum_core::FerrumError::ArithmeticError {
+            operation: "dropout",
+            message: format!("probability must be in [0, 1), got {p}"),
+        });
+    }
+    if mask.len() != input.numel() {
+        return Err(ferrum_core::FerrumError::InvalidShape {
+            message: format!(
+                "dropout mask has {} entries for an input of {} elements",
+                mask.len(),
+                input.numel()
+            ),
+        });
+    }
+    let scale = (1.0 / (1.0 - p)) as f32;
+    let factor: Vec<f32> = mask.iter().map(|&keep| if keep { scale } else { 0.0 }).collect();
+    let data = input.to_vec::<f32>()?;
+    let output: Vec<f32> = data.iter().zip(&factor).map(|(x, f)| x * f).collect();
+    ferrum_core::autograd_ops::elementwise_f32("dropout_backward", input, output, || factor)
+}
 
 /// Apply layer normalization.
 ///

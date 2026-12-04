@@ -720,6 +720,96 @@ impl BackwardFn for NegBackward {
     }
 }
 
+/// Backward of an elementwise op whose local derivative was computed during the
+/// forward pass and saved as `saved[0]` (same shape as the input):
+/// `grad_input = grad_output * derivative`.
+///
+/// Used by ops whose forward is a host loop (GELU, dropout, |x|, smooth-L1):
+/// computing the derivative next to the value keeps the two consistent, and
+/// for dropout it is how the forward mask is reused.
+#[derive(Clone)]
+pub struct ElementwiseBackward {
+    pub op: &'static str,
+}
+
+impl BackwardFn for ElementwiseBackward {
+    fn name(&self) -> &'static str { self.op }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.mul(&saved[0])?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Build the output of a host-computed elementwise op and, when a gradient is
+/// needed, record it with [`ElementwiseBackward`].
+///
+/// `derivative` is only called when the op is recorded, so inference pays
+/// nothing for it. It must return one value per element, in the same
+/// (row-major) order as `values`.
+pub fn elementwise_f32(
+    op: &'static str,
+    input: &Tensor,
+    values: Vec<f32>,
+    derivative: impl FnOnce() -> Vec<f32>,
+) -> Result<Tensor> {
+    let shape = input.shape().to_vec();
+    let out = Tensor::from_slice(&values, shape.clone(), input.device())?;
+    if !(is_autograd_enabled() && input.requires_grad()) {
+        return Ok(out);
+    }
+    let deriv = Tensor::from_slice(&derivative(), shape, input.device())?;
+    let out = out.with_requires_grad(true);
+    record_operation(
+        Box::new(ElementwiseBackward { op }),
+        &[input],
+        out.autograd_id(),
+        vec![deriv],
+    );
+    Ok(out)
+}
+
+/// Softmax backward along `dim`, from the saved output `y = softmax(x)`:
+/// `grad_x = y * (grad_y - sum(grad_y * y, dim))`.
+#[derive(Clone)]
+pub struct SoftmaxBackward {
+    pub dim: i64,
+}
+
+impl BackwardFn for SoftmaxBackward {
+    fn name(&self) -> &'static str { "softmax_backward" }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        let y = &saved[0];
+        let dot = grad_output.mul(y)?.sum_dim(self.dim, true)?;
+        let grad = grad_output.sub(&dot)?.mul(y)?;
+        Ok(vec![Some(grad)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record a softmax along `dim` whose output `out` was computed on the host.
+/// Returns `out` unchanged when no gradient is needed.
+pub fn record_softmax(input: &Tensor, out: Tensor, dim: i64) -> Result<Tensor> {
+    if !(is_autograd_enabled() && input.requires_grad()) {
+        return Ok(out);
+    }
+    let out = out.with_requires_grad(true);
+    record_operation(
+        Box::new(SoftmaxBackward { dim }),
+        &[input],
+        out.autograd_id(),
+        vec![out.detach()],
+    );
+    Ok(out)
+}
+
 // ============================================================================
 // HELPER FUNCTIONS
 // ============================================================================

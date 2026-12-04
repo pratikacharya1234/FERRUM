@@ -176,13 +176,9 @@ impl Module for GELU {
     }
 }
 
-/// Error function, Abramowitz & Stegun 7.1.26 (absolute error below 1.5e-7).
+/// Error function, correctly rounded to within 1 ulp (`libm`).
 fn erf(x: f64) -> f64 {
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-    sign * (1.0 - poly * (-x * x).exp())
+    libm::erf(x)
 }
 
 /// SiLU (Swish) activation: x * sigmoid(x)
@@ -246,7 +242,14 @@ impl Module for ELU {
 /// Softmax function along specified dimension.
 /// Numerically stable: subtracts max before exp.
 pub fn softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
-    ferrum_core::autograd_ops::require_backward("softmax", &[input])?;
+    let out = softmax_values(input, dim)?;
+    let ndim = input.shape().len() as i64;
+    let dim = if dim < 0 { ndim + dim } else { dim };
+    ferrum_core::autograd_ops::record_softmax(input, out, dim)
+}
+
+/// Softmax values only, with no tape recording.
+fn softmax_values(input: &Tensor, dim: i64) -> Result<Tensor> {
     let shape = input.shape();
     let ndim = shape.len() as i64;
     let dim = if dim < 0 { ndim + dim } else { dim } as usize;
@@ -320,17 +323,25 @@ pub fn log_softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
 }
 
 /// GELU activation function.
+///
+/// Exact (erf) form, PyTorch's default: `x * Φ(x) = 0.5 * x * (1 + erf(x / √2))`.
+/// The gradient is `Φ(x) + x * φ(x)`, with `φ` the standard normal density.
 pub fn gelu(input: &Tensor) -> Result<Tensor> {
-    ferrum_core::autograd_ops::require_backward("gelu", &[input])?;
-    // Exact GELU (PyTorch default): x * Φ(x) = 0.5 * x * (1 + erf(x / sqrt(2)))
     let data = input.to_vec::<f32>()?;
+    let cdf = |x: f64| 0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2));
     let output: Vec<f32> = data.iter()
-        .map(|&x| {
-            let x = x as f64;
-            (0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2))) as f32
-        })
+        .map(|&x| (x as f64 * cdf(x as f64)) as f32)
         .collect();
-    Tensor::from_slice(&output, input.shape().to_vec(), input.device())
+    ferrum_core::autograd_ops::elementwise_f32("gelu_backward", input, output, || {
+        let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
+        data.iter()
+            .map(|&x| {
+                let x = x as f64;
+                let pdf = inv_sqrt_2pi * (-0.5 * x * x).exp();
+                (cdf(x) + x * pdf) as f32
+            })
+            .collect()
+    })
 }
 
 /// SiLU (Swish) activation: x * sigmoid(x)

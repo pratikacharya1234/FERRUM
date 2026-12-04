@@ -4,7 +4,7 @@ Run from the repo root:
     python ferrum-nn/tests/fixtures/gen_op_reference.py > ferrum-nn/tests/fixtures/op_reference.txt
 
 Each case writes:
-    mode_<c>   grad (gradient checked) or forward (guarded op: value only, no tape)
+    mode_<c>   grad (gradient checked) or forward (value only, no tape)
     shape_<c>  input shape
     in_<c>     the leaf input values
     loss_<c>   the scalar loss
@@ -103,7 +103,8 @@ GRAD_CASES = {
 }
 
 FORWARD_CASES = {
-    # Guarded ops: value only. With a gradient needed they must error (see no_silent_grad.rs).
+    # Value only. nll_loss still errors with a gradient needed (see no_silent_grad.rs); the
+    # others have a backward, checked against PyTorch in backward_reference.rs.
     "l1_forward": (X23, [2, 3], lambda x: F.l1_loss(x, t(T23, [2, 3]))),
     "smooth_l1_forward": (X23, [2, 3], lambda x: F.smooth_l1_loss(x, t(T23, [2, 3]))),
     "nll_forward": (X23, [2, 3], lambda x: F.nll_loss(x, torch.tensor([0, 2]))),

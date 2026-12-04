@@ -464,6 +464,7 @@ version = "0.3.0"
 dependencies = [
  "ferrum-autograd",
  "ferrum-core",
+ "libm",
  "parking_lot",
  "rand 0.8.5",
  "rand_distr 0.4.3",
