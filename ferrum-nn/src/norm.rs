@@ -1,6 +1,6 @@
 //! Normalization layers.
 
-use ferrum_core::{DType, Device, Result, Tensor};
+use ferrum_core::{DType, Device, FerrumError, Result, Tensor};
 use crate::module::Module;
 
 /// Layer Normalization.
@@ -111,6 +111,39 @@ impl BatchNorm1d {
         }
     }
 
+    /// Create a layer with given affine parameters (shape [C] each).
+    pub fn from_params(weight: Tensor, bias: Tensor, eps: f64, momentum: f64) -> Result<Self> {
+        if weight.shape().len() != 1 || bias.shape() != weight.shape() {
+            return Err(FerrumError::shape_mismatch(
+                "BatchNorm1d::from_params",
+                format!("{:?}", weight.shape()),
+                format!("{:?}", bias.shape()),
+            ));
+        }
+        let num_features = weight.shape()[0];
+        let device = weight.device();
+        Ok(Self {
+            num_features,
+            running_mean: Tensor::zeros([num_features], DType::F32, device),
+            running_var: Tensor::ones([num_features], DType::F32, device),
+            weight,
+            bias,
+            momentum,
+            eps,
+            training: true,
+        })
+    }
+
+    /// Running mean (shares storage with the layer).
+    pub fn running_mean(&self) -> Tensor {
+        self.running_mean.clone()
+    }
+
+    /// Running variance (shares storage with the layer).
+    pub fn running_var(&self) -> Tensor {
+        self.running_var.clone()
+    }
+
     /// Set training mode.
     pub fn set_training(&mut self, mode: bool) {
         self.training = mode;
@@ -119,28 +152,16 @@ impl BatchNorm1d {
 
 impl Module for BatchNorm1d {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        if self.training {
-            // During training, compute batch statistics
-            let mean = input.mean()?;
-            let centered = input.sub(&mean.expand(input.shape_obj().clone())?)?;
-            let var = centered.pow(2.0)?.mean()?;
-            
-            // Normalize
-            let std = var.add_scalar(self.eps)?.sqrt()?;
-            let normalized = centered.div(&std.expand(input.shape_obj().clone())?)?;
-            
-            // Scale and shift
-            let scaled = normalized.mul(&self.weight.expand(input.shape_obj().clone())?)?;
-            scaled.add(&self.bias.expand(input.shape_obj().clone())?)
-        } else {
-            // During inference, use running statistics
-            let centered = input.sub(&self.running_mean.expand(input.shape_obj().clone())?)?;
-            let std = self.running_var.add_scalar(self.eps)?.sqrt()?;
-            let normalized = centered.div(&std.expand(input.shape_obj().clone())?)?;
-            
-            let scaled = normalized.mul(&self.weight.expand(input.shape_obj().clone())?)?;
-            scaled.add(&self.bias.expand(input.shape_obj().clone())?)
-        }
+        batch_norm(
+            input,
+            Some(&self.running_mean),
+            Some(&self.running_var),
+            Some(&self.weight),
+            Some(&self.bias),
+            self.training,
+            self.momentum,
+            self.eps,
+        )
     }
 
     fn parameters(&self) -> Vec<Tensor> {
@@ -290,7 +311,18 @@ pub fn layer_norm(input: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> R
     normalized.mul(&w)?.add(&b)?.reshape(in_shape)
 }
 
-/// Apply batch normalization.
+/// Batch normalization over an `[N, C]` input, normalizing each feature `c`
+/// across the batch `N` (PyTorch `BatchNorm1d` semantics).
+///
+/// * `training = true`: normalize with the batch mean and the biased batch
+///   variance, then update `running_mean` and `running_var` in place:
+///   `running = (1 - momentum) * running + momentum * stat`, where the stored
+///   variance is unbiased (`N / (N - 1)` times the biased one). Needs `N >= 2`.
+/// * `training = false`: normalize with `running_mean` / `running_var`, which
+///   must both be given. Nothing is updated.
+///
+/// The batch statistics are differentiable, so gradients flow through them in
+/// training mode. The running-stat update does not record on the tape.
 pub fn batch_norm(
     input: &Tensor,
     running_mean: Option<&Tensor>,
@@ -298,38 +330,68 @@ pub fn batch_norm(
     weight: Option<&Tensor>,
     bias: Option<&Tensor>,
     training: bool,
+    momentum: f64,
     eps: f64,
 ) -> Result<Tensor> {
+    let dims = input.shape().to_vec();
+    if dims.len() != 2 {
+        return Err(FerrumError::InvalidShape {
+            message: format!("batch_norm expects an [N, C] input, got {:?}", dims),
+        });
+    }
+    let (n, c) = (dims[0], dims[1]);
+    for (name, t) in [
+        ("weight", weight),
+        ("bias", bias),
+        ("running_mean", running_mean),
+        ("running_var", running_var),
+    ] {
+        if let Some(t) = t {
+            if t.shape() != [c] {
+                return Err(FerrumError::InvalidShape {
+                    message: format!("batch_norm {name} must have shape [{c}], got {:?}", t.shape()),
+                });
+            }
+        }
+    }
+    let row_shape = || input.shape_obj().clone();
+
     let (mean, var) = if training {
-        // Compute batch statistics
-        let mean = input.mean()?;
-        let centered = input.sub(&mean.expand(input.shape_obj().clone())?)?;
-        let var = centered.pow(2.0)?.mean()?;
+        if n < 2 {
+            return Err(FerrumError::InvalidShape {
+                message: "batch_norm training needs more than one value per feature".to_string(),
+            });
+        }
+        let mean = input.mean_dim(0, false)?;
+        let centered = input.sub(&mean.expand(row_shape())?)?;
+        let var = centered.pow(2.0)?.mean_dim(0, false)?;
+        if let (Some(rm), Some(rv)) = (running_mean, running_var) {
+            let unbiased = var.detach().mul_scalar(n as f64 / (n as f64 - 1.0))?;
+            rm.mul_scalar_inplace(1.0 - momentum)?;
+            rm.add_inplace(&mean.detach().mul_scalar(momentum)?)?;
+            rv.mul_scalar_inplace(1.0 - momentum)?;
+            rv.add_inplace(&unbiased.mul_scalar(momentum)?)?;
+        }
         (mean, var)
     } else {
-        // Use running statistics
-        let mean = running_mean
-            .cloned()
-            .unwrap_or_else(|| Tensor::zeros(input.shape(), input.dtype(), input.device()));
-        let var = running_var
-            .cloned()
-            .unwrap_or_else(|| Tensor::ones(input.shape(), input.dtype(), input.device()));
-        (mean, var)
+        match (running_mean, running_var) {
+            (Some(rm), Some(rv)) => (rm.clone(), rv.clone()),
+            _ => {
+                return Err(FerrumError::InvalidShape {
+                    message: "batch_norm in eval mode needs running_mean and running_var".to_string(),
+                })
+            }
+        }
     };
 
-    // Normalize
-    let centered = input.sub(&mean.expand(input.shape_obj().clone())?)?;
+    let centered = input.sub(&mean.expand(row_shape())?)?;
     let std = var.add_scalar(eps)?.sqrt()?;
-    let normalized = centered.div(&std.expand(input.shape_obj().clone())?)?;
+    let normalized = centered.div(&std.expand(row_shape())?)?;
 
-    // Scale and shift
     match (weight, bias) {
-        (Some(w), Some(b)) => {
-            let scaled = normalized.mul(&w.expand(input.shape_obj().clone())?)?;
-            scaled.add(&b.expand(input.shape_obj().clone())?)
-        }
-        (Some(w), None) => normalized.mul(&w.expand(input.shape_obj().clone())?),
-        (None, Some(b)) => normalized.add(&b.expand(input.shape_obj().clone())?),
+        (Some(w), Some(b)) => normalized.mul(&w.expand(row_shape())?)?.add(&b.expand(row_shape())?),
+        (Some(w), None) => normalized.mul(&w.expand(row_shape())?),
+        (None, Some(b)) => normalized.add(&b.expand(row_shape())?),
         (None, None) => Ok(normalized),
     }
 }
