@@ -11,7 +11,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.75%2B-orange.svg" alt="Rust"></a>
-  <img src="https://img.shields.io/badge/tests-256%20passed%20%7C%2019%20GPU--skipped-brightgreen.svg" alt="Tests: 256 passed, 19 GPU-skipped">
+  <img src="https://img.shields.io/badge/tests-257%20passed%20%7C%2019%20GPU--skipped-brightgreen.svg" alt="Tests: 257 passed, 19 GPU-skipped">
 </p>
 
 ---
@@ -20,10 +20,11 @@ FERRUM is an **experimental** deep learning framework written entirely in Rust:
 
 1. **A training stack** — tensors, tape-based autograd, `ferrum-nn` layers,
    SGD/Adam — that trains MLP-style models end to end on CPU (XOR at 100%
-   accuracy, checked by a test; a CIFAR-10 MLP on real data reaches 39.5% test
-   accuracy after 3 epochs on a 5000-image subset, vs 10% random baseline;
-   weights are randomly initialised, so this varies by about a point between runs). Results are checked against
-   PyTorch float32 references.
+   accuracy, checked by a test; a CIFAR-10 MLP on real data reached 39.5% test
+   accuracy after 3 epochs on a 5000-image subset in the latest run, 40.7% in
+   the one before, vs a 10% random baseline; weights are randomly initialised,
+   so it varies between runs). Results are checked against PyTorch float32
+   references.
 2. **A CUDA compute layer** — the CUDA Driver API, cuBLAS, and NVRTC loaded
    at runtime via `dlopen`, so no CUDA toolkit is needed at compile time.
    **No CUDA code path has been run for 0.3.0.** It compiles; whether it works
@@ -45,9 +46,8 @@ What changed in 0.3.0, including breaking changes and changed values, is in
   `reshape`, `squeeze`, `unsqueeze`, `expand`, `contiguous`, and `layer_norm`,
   `batch_norm`, `gelu` (exact erf), `softmax`, `log_softmax`, dropout (the
   backward reuses the forward mask), `mse_loss`, `bce_loss`,
-  `cross_entropy_loss`, `l1_loss`, `smooth_l1_loss`. Checked with the op's
-  input as a leaf, an intermediate and reused. Gradient accumulation and
-  `no_grad`.
+  `cross_entropy_loss`, `l1_loss`, `smooth_l1_loss`. Gradients from an input
+  used more than once are summed; `no_grad` stops recording.
 - **No silent gradient loss**: ops with no backward return an error when a
   gradient is needed, instead of returning a detached result.
 - **End-to-end training (CPU)**: `Linear` (any number of leading dims) + the
@@ -61,10 +61,10 @@ What changed in 0.3.0, including breaking changes and changed values, is in
   NVRTC-compiled kernels, a GPU memory pool. Not run for 0.3.0.
 - **Data utilities**: `Dataset`, `DataLoader`, samplers, transforms.
 - **Tests** (clean clone, `cargo test --workspace --locked --no-fail-fast`,
-  Linux x86_64, no GPU): **256 passed, 0 failed, 28 ignored, 19 GPU-skipped.**
+  Linux x86_64, no GPU): **257 passed, 0 failed, 28 ignored, 19 GPU-skipped.**
   The 28 ignored are doc examples marked `ignore`. The 19 GPU-skipped are
   `ferrum-cuda` unit tests that return early when no CUDA device is found:
-  libtest reports them as `ok`, so its own total is 275 passed, but they test
+  libtest reports them as `ok`, so its own total is 276 passed, but they test
   nothing without a GPU.
 
 ## Known Limitations

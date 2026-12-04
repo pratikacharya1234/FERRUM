@@ -25,12 +25,19 @@ while the version is 0.x, a minor release may break the API.
 
 ### Changed
 
-- `gelu` uses `libm::erf` (new dependency of `ferrum-nn`) instead of a
-  polynomial approximation with absolute error up to 1.5e-7.
+- `gelu` computes `Φ(x)` with `libm::erfc` (new dependency of `ferrum-nn`)
+  instead of a polynomial `erf` approximation with absolute error up to
+  1.5e-7; `erfc` also keeps its precision for large negative inputs.
+- `softmax` returns `InvalidAxis` for an out-of-range `dim`; it panicked.
 - `loss::softmax` is now the same function as `activation::softmax`.
-- RELEASE_NOTES, IMPLEMENTATION_STATUS and IMPLEMENTATION_ROADMAP no longer
-  claim A100 results (smoke tests, benchmarks, CIFAR-10 GPU training, speed-up):
-  nothing in the repository backs them. Their old test counts are removed.
+- RELEASE_NOTES, IMPLEMENTATION_STATUS, IMPLEMENTATION_ROADMAP, QUICKSTART,
+  CONTRIBUTING and docs/API_REFERENCE no longer claim A100 results (smoke
+  tests, benchmarks, CIFAR-10 GPU training, speed-up): nothing in the
+  repository backs them. Old test counts are removed.
+- CI regenerates every PyTorch reference fixture and diffs it, instead of two
+  of the eight.
+- The L1, smooth-L1, softmax and log_softmax forward-only cases left
+  `op_reference`; `backward_reference` checks them with their gradients.
 
 ### Fixed
 
@@ -41,11 +48,11 @@ while the version is 0.x, a minor release may break the API.
 ### Tests
 
 Clean clone, `cargo test --workspace --locked --no-fail-fast`, Linux x86_64,
-no GPU: **256 passed, 0 failed, 28 ignored, 19 GPU-skipped.** The ignored tests
+no GPU: **257 passed, 0 failed, 28 ignored, 19 GPU-skipped.** The ignored tests
 are doc examples marked `ignore`. The GPU-skipped tests are `ferrum-cuda` unit
 tests that return early without a CUDA device; libtest counts them as passed
-(275 in its own total). The CIFAR-10 example (CPU, 5000 train / 1000 test
-images, 3 epochs) trained from loss 1.91 to 1.39, test accuracy 39.5%.
+(276 in its own total). The CIFAR-10 example (CPU, 5000 train / 1000 test
+images, 3 epochs) trained from loss 1.92 to 1.38, test accuracy 39.5%.
 
 ## 0.3.0 — 2026-12-04
 
