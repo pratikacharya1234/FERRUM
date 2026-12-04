@@ -93,25 +93,24 @@ result with no gradient attached, so training through them silently left
 earlier parameters unchanged, or computed a gradient of the wrong function.
 
 - Layers: `Conv1d`, `Conv2d`, max / avg / adaptive-avg pooling, `Embedding`,
-  `MultiHeadAttention` and positional encoding, `RNNCell`, `LSTMCell`,
+  `MultiHeadAttention` and positional encoding, `LSTMCell`,
   `GRUCell` and the sequence RNN / LSTM / GRU layers, `Dropout` (training mode
   with `p > 0` only).
-- Activations: `gelu`, `silu`, `LeakyReLU`, `ELU`, `softmax`, `log_softmax`.
-- Losses: `l1_loss`, `smooth_l1_loss`, `nll_loss`.
+- Activations: `silu`, `LeakyReLU`, `ELU`.
+- Losses: `nll_loss`.
 - Tensor ops: `narrow`, `max_dim`, `min_dim`, `to_dtype`, `to_device` (between
   devices; same-device is a no-op), `mul_scalar_inplace`.
 - Raw kernels: `matmul_tiled`, `matmul_parallel`, `matmul_blas` in `ferrum-ops`.
 - Quantization and mixed precision: `QuantizedLinear`, `QuantizedConv2d`,
   `quantize_tensor`, `to_half`, `to_bfloat16`.
 
-Several of these, notably `gelu`, `LeakyReLU`, `ELU`, `softmax` and the L1
-losses, were built from differentiable tensor ops in 0.2.0, so a gradient did
-flow through them. The 0.2.0 versions computed something different from
-PyTorch (tanh-approximate GELU, softmax over the whole tensor regardless of
-`dim`, `nll_loss` as soft-target cross-entropy, L1 via `sqrt(x²)`). 0.3.0
-computes the PyTorch values but has no backward for them yet. For a trainable
-classifier, build log-softmax from tensor ops as `examples/cifar10.rs` does,
-and use `cross_entropy_loss`, `mse_loss` or `bce_loss`.
+Backward support is now implemented for `gelu`, `softmax`, `log_softmax`,
+`l1_loss` and `smooth_l1_loss`; they remain differentiable. `silu`,
+`LeakyReLU` and `ELU` were built from differentiable tensor ops in 0.2.0, so a
+gradient did flow through them, but their 0.3.0 implementations have no
+backward yet. The 0.2.0 versions also computed different values from PyTorch:
+tanh-approximate GELU, softmax over the whole tensor regardless of `dim`,
+`nll_loss` as soft-target cross-entropy, and L1 via `sqrt(x²)`.
 
 ### Changed values
 
