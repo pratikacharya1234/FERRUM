@@ -368,7 +368,7 @@ checksum = "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be"
 
 [[package]]
 name = "ferrum"
-version = "1.0.0"
+version = "0.2.0"
 dependencies = [
  "ferrum-autograd",
  "ferrum-core",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-autograd"
-version = "1.0.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "ferrum-core",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-core"
-version = "1.0.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-cuda"
-version = "1.0.0"
+version = "0.2.0"
 dependencies = [
  "cudarc",
  "ferrum-core",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-data"
-version = "1.0.0"
+version = "0.2.0"
 dependencies = [
  "ferrum-core",
  "parking_lot",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-distributed"
-version = "1.0.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "ferrum-core",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-examples"
-version = "1.0.0"
+version = "0.2.0"
 dependencies = [
  "ferrum",
  "ferrum-autograd",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-nn"
-version = "1.0.0"
+version = "0.2.0"
 dependencies = [
  "ferrum-autograd",
  "ferrum-core",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum-ops"
-version = "1.0.0"
+version = "0.2.0"
 dependencies = [
  "blas",
  "blas-src",
@@ -484,14 +484,14 @@ dependencies = [
 
 [[package]]
 name = "ferrum-optim"
-version = "1.0.0"
+version = "0.2.0"
 dependencies = [
  "ferrum-core",
 ]
 
 [[package]]
 name = "ferrum-serialize"
-version = "1.0.0"
+version = "0.2.0"
 dependencies = [
  "bincode",
  "bytemuck",
