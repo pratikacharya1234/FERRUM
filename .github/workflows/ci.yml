@@ -39,14 +39,14 @@ jobs:
           python-version: "3.12"
       - name: Install PyTorch (CPU)
         run: pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
-      - name: Regenerate graph reference and compare
+      - name: Regenerate every reference fixture and compare
         run: |
-          python ferrum-autograd/tests/fixtures/gen_graph_reference.py 2>/dev/null > /tmp/graph_reference.txt
-          diff -u ferrum-autograd/tests/fixtures/graph_reference.txt /tmp/graph_reference.txt
-      - name: Regenerate LayerNorm reference and compare
-        run: |
-          python ferrum-nn/tests/fixtures/gen_layer_norm_reference.py 2>/dev/null > /tmp/layer_norm_reference.txt
-          diff -u ferrum-nn/tests/fixtures/layer_norm_reference.txt /tmp/layer_norm_reference.txt
+          status=0
+          for gen in $(git ls-files '*/fixtures/gen_*_reference.py'); do
+            fixture="$(dirname "$gen")/$(basename "$gen" .py | sed 's/^gen_//').txt"
+            python "$gen" 2>/dev/null | diff -u "$fixture" - || status=1
+          done
+          exit $status
 
   cifar10-smoke:
     name: CIFAR-10 smoke (small subset, CPU)

@@ -73,14 +73,14 @@ fn expect_grad_error<T>(name: &str, x_vals: &[f64], shape: &[usize], op: impl Fn
 #[test]
 fn conv_forward_matches_pytorch() {
     let fx = parse();
-    let mut c1 = Conv1d::new(2, 3, 3).padding(1);
+    let c1 = Conv1d::new(2, 3, 3).padding(1);
     for (i, p) in c1.parameters().iter().enumerate() {
         set(p, &fx[&format!("p{i}_conv1d")]);
     }
     let x = cpu(&fx["x_conv1d"], &[2, 2, 5]);
     check("conv1d", &c1.forward(&x).unwrap().to_vec::<f32>().unwrap(), &fx);
 
-    let mut c2 = Conv2d::new(2, 2, 3).padding(1);
+    let c2 = Conv2d::new(2, 2, 3).padding(1);
     for (i, p) in c2.parameters().iter().enumerate() {
         set(p, &fx[&format!("p{i}_conv2d")]);
     }
@@ -182,8 +182,8 @@ fn attention_forward_matches_pytorch() {
 }
 
 // ---------- each guarded op errors when a gradient is needed ----------
-// GELU, dropout, softmax, log_softmax and the L1 losses have a backward since
-// 0.3.0's follow-up; their gradients are checked in backward_reference.rs.
+// GELU, dropout, softmax, log_softmax and the L1 losses have a backward; their
+// gradients are checked in backward_reference.rs.
 
 #[test]
 fn guarded_ops_error_when_gradient_needed() {
@@ -191,9 +191,9 @@ fn guarded_ops_error_when_gradient_needed() {
     let x12 = &fx["x_narrow"]; // [3, 4]
     let x23 = &fx["x_gelu"]; // [2, 3]
 
-    let mut c1 = Conv1d::new(2, 3, 3).padding(1);
+    let c1 = Conv1d::new(2, 3, 3).padding(1);
     expect_grad_error("conv1d", &fx["x_conv1d"], &[2, 2, 5], |x| c1.forward(x));
-    let mut c2 = Conv2d::new(2, 2, 3).padding(1);
+    let c2 = Conv2d::new(2, 2, 3).padding(1);
     expect_grad_error("conv2d", &fx["x_conv2d"], &[1, 2, 4, 4], |x| c2.forward(x));
     let mp = MaxPool2d::with_stride(3, 1);
     expect_grad_error("maxpool", &fx["x_maxpool"], &[1, 2, 4, 4], |x| mp.forward(x));

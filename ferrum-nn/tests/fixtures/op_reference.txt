@@ -143,23 +143,7 @@ shape_cross_entropy_reused 2 3
 in_cross_entropy_reused 0.5 -1.2 2 1.5 0.3 -0.7
 loss_cross_entropy_reused 0
 dx_cross_entropy_reused 0 0 0 0 0 0
-mode_l1_forward forward
-shape_l1_forward 2 3
-in_l1_forward 0.5 -1.2 2 1.5 0.3 -0.7
-loss_l1_forward 1.06666672
-mode_smooth_l1_forward forward
-shape_smooth_l1_forward 2 3
-in_smooth_l1_forward 0.5 -1.2 2 1.5 0.3 -0.7
-loss_smooth_l1_forward 0.701666653
 mode_nll_forward forward
 shape_nll_forward 2 3
 in_nll_forward 0.5 -1.2 2 1.5 0.3 -0.7
 loss_nll_forward 0.099999994
-mode_softmax_forward forward
-shape_softmax_forward 2 3
-in_softmax_forward 0.5 -1.2 2 1.5 0.3 -0.7
-loss_softmax_forward 2.56791139
-mode_log_softmax_forward forward
-shape_log_softmax_forward 2 3
-in_log_softmax_forward 0.5 -1.2 2 1.5 0.3 -0.7
-loss_log_softmax_forward 7.41333914

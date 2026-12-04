@@ -103,13 +103,10 @@ GRAD_CASES = {
 }
 
 FORWARD_CASES = {
-    # Value only. nll_loss still errors with a gradient needed (see no_silent_grad.rs); the
-    # others have a backward, checked against PyTorch in backward_reference.rs.
-    "l1_forward": (X23, [2, 3], lambda x: F.l1_loss(x, t(T23, [2, 3]))),
-    "smooth_l1_forward": (X23, [2, 3], lambda x: F.smooth_l1_loss(x, t(T23, [2, 3]))),
+    # Value only: nll_loss has no backward and errors with a gradient needed (see
+    # no_silent_grad.rs). L1, smooth-L1, softmax and log_softmax are checked with their
+    # gradients in backward_reference.rs.
     "nll_forward": (X23, [2, 3], lambda x: F.nll_loss(x, torch.tensor([0, 2]))),
-    "softmax_forward": (X23, [2, 3], lambda x: (torch.softmax(x, dim=-1) * w(W23, [2, 3])).sum()),
-    "log_softmax_forward": (X23, [2, 3], lambda x: (torch.log_softmax(x, dim=-1) * w(W23, [2, 3])).sum()),
 }
 
 if __name__ == "__main__":

@@ -806,6 +806,14 @@ impl Tensor {
         self
     }
 
+    /// Mark a freshly built op output as part of the autograd graph. Like
+    /// every other op output it requires a gradient but has no gradient slot:
+    /// only leaves keep `.grad()`.
+    pub(crate) fn into_op_output(mut self) -> Self {
+        self.requires_grad = true;
+        self
+    }
+
     /// Unique autograd id of this tensor (used by the graph to link ops).
     pub fn autograd_id(&self) -> u64 {
         self.tensor_id

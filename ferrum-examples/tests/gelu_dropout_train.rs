@@ -78,7 +78,6 @@ fn mlp_with_gelu_and_dropout_loss_falls() -> Result<()> {
     drop.eval();
     let eval_after = forward(&x, &params, &drop)?.sub(&y)?.pow(2.0)?.mean()?.item()?;
 
-    eprintln!("train loss {first:.4} -> {last:.4}, eval loss {eval_before:.4} -> {eval_after:.4}");
     assert!(last < first * 0.5, "training loss did not fall: {first:.4} -> {last:.4}");
     assert!(
         eval_after < eval_before * 0.5,

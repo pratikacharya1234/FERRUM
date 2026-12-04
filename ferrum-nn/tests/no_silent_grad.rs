@@ -9,10 +9,6 @@ fn leaf(v: &[f32], s: &[usize]) -> Tensor {
     Tensor::from_slice(v, s.to_vec(), Device::Cpu).unwrap().with_requires_grad(true)
 }
 
-fn plain(v: &[f32], s: &[usize]) -> Tensor {
-    Tensor::from_slice(v, s.to_vec(), Device::Cpu).unwrap()
-}
-
 fn ids(v: &[i64], s: &[usize]) -> Tensor {
     Tensor::from_slice(v, s.to_vec(), Device::Cpu).unwrap()
 }

@@ -762,7 +762,7 @@ pub fn elementwise_f32(
         return Ok(out);
     }
     let deriv = Tensor::from_slice(&derivative(), shape, input.device())?;
-    let out = out.with_requires_grad(true);
+    let out = out.into_op_output();
     record_operation(
         Box::new(ElementwiseBackward { op }),
         &[input],
@@ -794,15 +794,15 @@ impl BackwardFn for SoftmaxBackward {
     }
 }
 
-/// Record a softmax along `dim` whose output `out` was computed on the host.
-/// Returns `out` unchanged when no gradient is needed.
-pub fn record_softmax(input: &Tensor, out: Tensor, dim: i64) -> Result<Tensor> {
+/// Record a softmax along `dim` (non-negative) whose output `out` was computed
+/// on the host. Returns `out` unchanged when no gradient is needed.
+pub fn record_softmax(input: &Tensor, out: Tensor, dim: usize) -> Result<Tensor> {
     if !(is_autograd_enabled() && input.requires_grad()) {
         return Ok(out);
     }
-    let out = out.with_requires_grad(true);
+    let out = out.into_op_output();
     record_operation(
-        Box::new(SoftmaxBackward { dim }),
+        Box::new(SoftmaxBackward { dim: dim as i64 }),
         &[input],
         out.autograd_id(),
         vec![out.detach()],

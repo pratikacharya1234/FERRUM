@@ -1,33 +1,34 @@
 //! Backward of GELU (exact erf), softmax (last dim and dim 0), log_softmax,
 //! dropout and the L1 losses, against PyTorch float32
-//! (`tests/fixtures/gen_backward_reference.py`). Each op's forward output is
-//! compared element by element, then the gradient of a scalar loss w.r.t. the
+//! (`tests/fixtures/gen_backward_reference.py`). For each op the forward output
+//! is compared element by element, then the gradient of a scalar loss w.r.t. the
 //! leaf, with the op's input as a leaf, an intermediate, and reused.
 
 use std::collections::BTreeMap;
 
 use ferrum_autograd::tape::GradientTape;
 use ferrum_core::{AutogradTensor, Device, Result, Tensor};
-use ferrum_nn::norm::{dropout_with_mask, Dropout};
+use ferrum_nn::norm::{dropout_mask, dropout_with_mask, Dropout};
 use ferrum_nn::{activation, loss, Module};
 
 const REFERENCE: &str = include_str!("fixtures/backward_reference.txt");
 
 // Constants: must match the Python generator exactly.
+const X23: [f32; 6] = [0.5, -1.2, 2.0, 1.5, 0.3, -0.7];
 const W23: [f32; 6] = [1.0, -2.0, 0.5, 3.0, 0.25, -1.5];
 const T23: [f32; 6] = [0.5, 1.1, -0.5, 0.5, 0.4, -1.3];
 const M23: [bool; 6] = [true, false, true, true, false, true];
 const P_DROP: f64 = 0.4;
 
-const OPS: [&str; 7] =
-    ["gelu", "softmax_last", "softmax_dim0", "log_softmax", "dropout", "l1", "smooth_l1"];
+const ELEMENTWISE: [&str; 5] = ["gelu", "softmax_last", "softmax_dim0", "log_softmax", "dropout"];
+const LOSSES: [&str; 2] = ["l1", "smooth_l1"];
 const VARIANTS: [&str; 3] = ["leaf", "intermediate", "reused"];
 
-fn cpu(v: &[f32], shape: &[usize]) -> Tensor {
-    Tensor::from_slice(v, shape.to_vec(), Device::Cpu).unwrap()
+fn t23(v: &[f32]) -> Tensor {
+    Tensor::from_slice(v, vec![2, 3], Device::Cpu).unwrap()
 }
 
-fn op(name: &str, x: &Tensor) -> Result<Tensor> {
+fn elementwise(name: &str, x: &Tensor) -> Result<Tensor> {
     match name {
         "gelu" => activation::gelu(x),
         "softmax_last" => activation::softmax(x, -1),
@@ -38,40 +39,22 @@ fn op(name: &str, x: &Tensor) -> Result<Tensor> {
     }
 }
 
-/// (op output, scalar loss) for case `op_name` / `variant` from leaf `x`.
+/// (op output, scalar loss) for one case, built from leaf `x`; mirrors the generator.
 fn case(op_name: &str, variant: &str, x: &Tensor) -> Result<(Tensor, Tensor)> {
-    let w = cpu(&W23, &[2, 3]);
-    let t = cpu(&T23, &[2, 3]);
-    let mid = |x: &Tensor| x.mul_scalar(0.5)?.add_scalar(0.1);
-    let loss_fn: Option<fn(&Tensor, &Tensor) -> Result<Tensor>> = match op_name {
-        "l1" => Some(loss::l1_loss),
-        "smooth_l1" => Some(loss::smooth_l1_loss),
-        _ => None,
-    };
-    if let Some(f) = loss_fn {
+    if LOSSES.contains(&op_name) {
+        let f = if op_name == "l1" { loss::l1_loss } else { loss::smooth_l1_loss };
         let l = match variant {
-            "leaf" => f(x, &t)?,
-            "intermediate" => f(&x.mul_scalar(0.5)?, &t)?,
-            "reused" => f(x, &x.mul_scalar(0.5)?)?,
-            v => panic!("variant {v}"),
+            "leaf" => f(x, &t23(&T23))?,
+            "intermediate" => f(&x.mul_scalar(0.5)?, &t23(&T23))?,
+            _ => f(x, &x.mul_scalar(0.5)?)?,
         };
         return Ok((l.clone(), l));
     }
-    Ok(match variant {
-        "leaf" => {
-            let y = op(op_name, x)?;
-            (y.clone(), y.mul(&w)?.sum()?)
-        }
-        "intermediate" => {
-            let y = op(op_name, &mid(x)?)?;
-            (y.clone(), y.mul(&w)?.sum()?)
-        }
-        "reused" => {
-            let y = op(op_name, x)?;
-            (y.clone(), y.mul(x)?.mul(&w)?.sum()?)
-        }
-        v => panic!("variant {v}"),
-    })
+    let input = if variant == "intermediate" { x.mul_scalar(0.5)?.add_scalar(0.1)? } else { x.clone() };
+    let y = elementwise(op_name, &input)?;
+    let weighted = if variant == "reused" { y.mul(x)? } else { y.clone() };
+    let l = weighted.mul(&t23(&W23))?.sum()?;
+    Ok((y, l))
 }
 
 fn parse() -> BTreeMap<String, Vec<f64>> {
@@ -101,10 +84,8 @@ fn close_all(got: &[f32], want: &[f64], what: &str) -> std::result::Result<(), S
 
 fn check(fx: &BTreeMap<String, Vec<f64>>, op_name: &str, variant: &str) -> std::result::Result<(), String> {
     let name = format!("{op_name}_{variant}");
-    let input: Vec<f32> = fx[&format!("in_{name}")].iter().map(|&v| v as f32).collect();
-    let shape: Vec<usize> = fx[&format!("shape_{name}")].iter().map(|&d| d as usize).collect();
     let (out, l, dx) = GradientTape::with_tape(|_| -> Result<(Vec<f32>, f32, Vec<f32>)> {
-        let leaf = cpu(&input, &shape).with_requires_grad(true);
+        let leaf = t23(&X23).with_requires_grad(true);
         let (out, l) = case(op_name, variant, &leaf)?;
         l.backward()?;
         let dx = leaf.grad().map(|g| g.to_vec::<f32>()).transpose()?.unwrap_or_default();
@@ -119,17 +100,13 @@ fn check(fx: &BTreeMap<String, Vec<f64>>, op_name: &str, variant: &str) -> std::
 #[test]
 fn backward_matches_pytorch() {
     let fx = parse();
-    let mut failures = Vec::new();
-    let mut checked = 0;
-    for op_name in OPS {
-        for variant in VARIANTS {
-            checked += 1;
-            if let Err(e) = check(&fx, op_name, variant) {
-                failures.push(e);
-            }
-        }
-    }
-    assert_eq!(checked * 5, fx.len(), "fixture and test cover different cases");
+    let names: Vec<&str> = ELEMENTWISE.iter().chain(&LOSSES).copied().collect();
+    assert_eq!(names.len() * VARIANTS.len() * 3, fx.len(), "fixture and test cover different cases");
+    let failures: Vec<String> = names
+        .iter()
+        .flat_map(|op| VARIANTS.iter().map(move |v| (*op, *v)))
+        .filter_map(|(op, v)| check(&fx, op, v).err())
+        .collect();
     assert!(failures.is_empty(), "{} failing cases:\n{}", failures.len(), failures.join("\n"));
 }
 
@@ -137,12 +114,17 @@ fn backward_matches_pytorch() {
 #[test]
 fn forward_off_tape_matches_pytorch() {
     let fx = parse();
-    for op_name in ["gelu", "softmax_last", "softmax_dim0", "log_softmax", "dropout"] {
-        let x = cpu(&fx[&format!("in_{op_name}_leaf")].iter().map(|&v| v as f32).collect::<Vec<_>>(), &[2, 3]);
-        let y = op(op_name, &x).unwrap();
-        assert!(!y.requires_grad(), "{op_name}: off-tape output must not require grad");
-        close_all(&y.to_vec::<f32>().unwrap(), &fx[&format!("out_{op_name}_leaf")], op_name).unwrap();
+    for name in ELEMENTWISE {
+        let y = elementwise(name, &t23(&X23)).unwrap();
+        assert!(!y.requires_grad(), "{name}: off-tape output must not require grad");
+        close_all(&y.to_vec::<f32>().unwrap(), &fx[&format!("out_{name}_leaf")], name).unwrap();
     }
+}
+
+#[test]
+fn softmax_rejects_out_of_range_dim() {
+    assert!(activation::softmax(&t23(&X23), 2).is_err());
+    assert!(activation::softmax(&t23(&X23), -3).is_err());
 }
 
 /// The `Dropout` layer's backward uses the mask its forward drew: the gradient
@@ -154,11 +136,10 @@ fn dropout_layer_backward_reuses_forward_mask() {
     let x_vals: Vec<f32> = (0..n).map(|i| 1.0 + (i % 7) as f32).collect(); // all nonzero
     let w_vals: Vec<f32> = (0..n).map(|i| 0.5 + (i % 5) as f32).collect();
     let (y, dx) = GradientTape::with_tape(|_| -> Result<(Vec<f32>, Vec<f32>)> {
-        let x = cpu(&x_vals, &[64, 64]).with_requires_grad(true);
-        let mut layer = Dropout::new(p);
-        layer.train();
-        let y = layer.forward(&x)?;
-        y.mul(&cpu(&w_vals, &[64, 64]))?.sum()?.backward()?;
+        let x = Tensor::from_slice(&x_vals, vec![64, 64], Device::Cpu)?.with_requires_grad(true);
+        let w = Tensor::from_slice(&w_vals, vec![64, 64], Device::Cpu)?;
+        let y = Dropout::new(p).forward(&x)?;
+        y.mul(&w)?.sum()?.backward()?;
         Ok((y.to_vec::<f32>()?, x.grad().expect("dx").to_vec::<f32>()?))
     })
     .unwrap();
@@ -174,10 +155,8 @@ fn dropout_layer_backward_reuses_forward_mask() {
     }
 }
 
-/// Two dropout calls draw different masks (the old clock-only seed could repeat).
+/// Two dropout calls draw different masks, even back to back.
 #[test]
 fn dropout_masks_differ_between_calls() {
-    let a = ferrum_nn::norm::dropout_mask(256, 0.5);
-    let b = ferrum_nn::norm::dropout_mask(256, 0.5);
-    assert_ne!(a, b);
+    assert_ne!(dropout_mask(256, 0.5), dropout_mask(256, 0.5));
 }
