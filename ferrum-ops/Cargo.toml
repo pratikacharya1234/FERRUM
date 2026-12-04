@@ -27,3 +27,6 @@ default = []
 simd = []
 # Enable OpenBLAS for fast matrix operations
 openblas = ["blas", "blas-src", "openblas-src"]
+
+[dev-dependencies.ferrum-autograd]
+workspace = true

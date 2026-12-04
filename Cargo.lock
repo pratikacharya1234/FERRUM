@@ -476,6 +476,7 @@ dependencies = [
  "blas",
  "blas-src",
  "criterion",
+ "ferrum-autograd",
  "ferrum-core",
  "num-traits",
  "openblas-src",
@@ -486,6 +487,7 @@ dependencies = [
 name = "ferrum-optim"
 version = "0.2.0"
 dependencies = [
+ "ferrum-autograd",
  "ferrum-core",
 ]
 
