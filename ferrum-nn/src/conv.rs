@@ -478,10 +478,11 @@ fn adaptive_avg_pool2d_forward(input: &Tensor, output_size: (usize, usize)) -> R
         for c in 0..channels {
             for oh in 0..out_h {
                 for ow in 0..out_w {
+                    // PyTorch bins: start = floor(o * in / out), end = ceil((o + 1) * in / out)
                     let ih_start = (oh * in_h) / out_h;
-                    let ih_end = ((oh + 1) * in_h) / out_h;
+                    let ih_end = ((oh + 1) * in_h).div_ceil(out_h);
                     let iw_start = (ow * in_w) / out_w;
-                    let iw_end = ((ow + 1) * in_w) / out_w;
+                    let iw_end = ((ow + 1) * in_w).div_ceil(out_w);
 
                     let mut sum = 0.0f32;
                     let mut count = 0;

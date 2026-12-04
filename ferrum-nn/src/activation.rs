@@ -176,6 +176,15 @@ impl Module for GELU {
     }
 }
 
+/// Error function, Abramowitz & Stegun 7.1.26 (absolute error below 1.5e-7).
+fn erf(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    sign * (1.0 - poly * (-x * x).exp())
+}
+
 /// SiLU (Swish) activation: x * sigmoid(x)
 #[derive(Debug, Clone, Default)]
 pub struct SiLU;
@@ -313,14 +322,12 @@ pub fn log_softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
 /// GELU activation function.
 pub fn gelu(input: &Tensor) -> Result<Tensor> {
     ferrum_core::autograd_ops::require_backward("gelu", &[input])?;
-    // GELU: x * Φ(x) where Φ is the standard Gaussian CDF
-    // Approximate: 0.5 * x * (1 + tanh(sqrt(2/π) * (x + 0.044715 * x^3)))
+    // Exact GELU (PyTorch default): x * Φ(x) = 0.5 * x * (1 + erf(x / sqrt(2)))
     let data = input.to_vec::<f32>()?;
-    let sqrt_2_over_pi = 0.7978845608028654f32;
     let output: Vec<f32> = data.iter()
         .map(|&x| {
-            let inner = sqrt_2_over_pi * (x + 0.044715 * x * x * x);
-            0.5 * x * (1.0 + inner.tanh())
+            let x = x as f64;
+            (0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2))) as f32
         })
         .collect();
     Tensor::from_slice(&output, input.shape().to_vec(), input.device())
