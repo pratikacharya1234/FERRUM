@@ -10,6 +10,7 @@ const REFERENCE: &str = include_str!("fixtures/graph_reference.txt");
 const X23: [f32; 6] = [0.5, -1.2, 2.0, 1.5, 0.3, -0.7];
 const W23: [f32; 6] = [1.0, -2.0, 0.5, 3.0, 0.25, -1.5];
 const W26: [f32; 12] = [0.5, -1.0, 2.0, -0.25, 1.5, 0.75, -2.5, 1.0, 0.1, 3.0, -0.6, 0.9];
+const W32: [f32; 6] = [0.5, -1.0, 2.0, -0.25, 1.5, 0.75];
 
 fn cpu(v: &[f32], shape: &[usize]) -> Tensor {
     Tensor::from_slice(v, shape.to_vec(), Device::Cpu).unwrap()
@@ -37,6 +38,30 @@ fn loss(name: &str, x: &Tensor) -> Result<Tensor> {
             let b = x.tanh()?.mul(&cpu(&W23, &[2, 3]))?.sum()?;
             a.add(&b)
         }
+        "transpose_leaf" => x.transpose(0, 1)?.mul(&cpu(&W32, &[3, 2]))?.sum(),
+        "transpose_intermediate" => x
+            .mul_scalar(0.5)?
+            .transpose(0, 1)?
+            .mul(&cpu(&W32, &[3, 2]))?
+            .sum(),
+        "transpose_reused" => {
+            let t = x.transpose(0, 1)?;
+            let a = t.mul(&cpu(&W32, &[3, 2]))?.sum()?;
+            let b = t.tanh()?.mul(&cpu(&W32, &[3, 2]))?.sum()?;
+            a.add(&b)
+        }
+        "view_and_base" => {
+            let a = x.mul(&cpu(&W23, &[2, 3]))?.sum()?;
+            let b = x.transpose(0, 1)?.mul(&cpu(&W32, &[3, 2]))?.sum()?;
+            a.add(&b)
+        }
+        "reshape_leaf" => x.reshape([3, 2])?.mul(&cpu(&W32, &[3, 2]))?.sum(),
+        "reshape_transpose" => x
+            .reshape([3, 2])?
+            .transpose(0, 1)?
+            .mul(&cpu(&W23, &[2, 3]))?
+            .sum(),
+        "permute_3d" => x.permute(&[2, 0, 1])?.mul(&cpu(&W26, &[2, 2, 3]))?.sum(),
         "intermediate_chain" => x
             .mul_scalar(0.5)?
             .add_scalar(0.1)?
@@ -50,6 +75,7 @@ fn loss(name: &str, x: &Tensor) -> Result<Tensor> {
 fn input_for(name: &str) -> (Vec<f32>, Vec<usize>) {
     match name {
         "square_plus_sum" => (vec![1.0, 2.0], vec![2]),
+        "permute_3d" => (W26.to_vec(), vec![2, 3, 2]),
         _ => (X23.to_vec(), vec![2, 3]),
     }
 }
@@ -90,5 +116,5 @@ fn matches_pytorch_reference() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 13, "every reference case must be checked");
+    assert_eq!(checked, 20, "every reference case must be checked");
 }

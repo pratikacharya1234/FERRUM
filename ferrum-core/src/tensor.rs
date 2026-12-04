@@ -864,7 +864,6 @@ impl Tensor {
 
     /// Reshape the tensor to a new shape (view if possible).
     pub fn reshape(&self, new_shape: impl Into<Shape>) -> Result<Self> {
-        autograd_ops::require_backward("reshape", &[self])?;
         let new_shape = new_shape.into();
 
         if !self.shape.can_reshape_to(&new_shape) {
@@ -878,17 +877,18 @@ impl Tensor {
         // If contiguous, we can create a view
         if self.is_contiguous() {
             let new_strides = new_shape.strides_contiguous();
-            return Ok(Self {
-                storage: self.storage.clone(),
-                shape: new_shape,
-                strides: new_strides,
-                offset: self.offset,
-                dtype: self.dtype,
-                device: self.device,
-                requires_grad: self.requires_grad,
-                grad: self.grad.clone(),
-                tensor_id: self.tensor_id, // Keep same ID for views
-            });
+            let out = self.new_view(new_shape.clone(), new_strides, self.offset);
+            if self.requires_grad && autograd_ops::is_autograd_enabled() {
+                autograd_ops::record_operation(
+                    Box::new(autograd_ops::ReshapeBackward {
+                        input_shape: self.shape().to_vec(),
+                    }),
+                    &[self],
+                    out.autograd_id(),
+                    vec![],
+                );
+            }
+            return Ok(out);
         }
 
         // Non-contiguous: need to make contiguous first
@@ -1289,23 +1289,7 @@ impl Tensor {
 
         let mut perm: Vec<usize> = (0..ndim).collect();
         perm.swap(d0, d1);
-
-        let new_shape = self.shape.transpose(&perm)?;
-
-        let mut new_strides = self.strides.clone();
-        new_strides.swap(d0, d1);
-
-        Ok(Self {
-            storage: self.storage.clone(),
-            shape: new_shape,
-            strides: new_strides,
-            offset: self.offset,
-            dtype: self.dtype,
-            device: self.device,
-            requires_grad: self.requires_grad,
-            grad: self.grad.clone(),
-            tensor_id: self.tensor_id,
-        })
+        self.permute(&perm)
     }
 
     /// Transpose (for 2D tensors, swaps dimensions).
@@ -1324,17 +1308,48 @@ impl Tensor {
         let new_strides: SmallVec<[usize; MAX_INLINE_DIMS]> =
             dims.iter().map(|&d| self.strides[d]).collect();
 
-        Ok(Self {
+        let out = self.new_view(new_shape, new_strides, self.offset);
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            // inverse[dims[i]] = i: the gradient of output dim i maps back to input dim dims[i].
+            let mut inverse_perm = vec![0usize; dims.len()];
+            for (i, &d) in dims.iter().enumerate() {
+                inverse_perm[d] = i;
+            }
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::PermuteBackward { inverse_perm }),
+                &[self],
+                out.autograd_id(),
+                vec![],
+            );
+        }
+        Ok(out)
+    }
+
+    /// A view of `self` with its own autograd identity and gradient slot.
+    ///
+    /// Sharing `tensor_id` or the gradient cell with the source would make the
+    /// view's gradient land on the base tensor, untransposed.
+    fn new_view(
+        &self,
+        shape: Shape,
+        strides: SmallVec<[usize; MAX_INLINE_DIMS]>,
+        offset: usize,
+    ) -> Self {
+        Self {
             storage: self.storage.clone(),
-            shape: new_shape,
-            strides: new_strides,
-            offset: self.offset,
+            shape,
+            strides,
+            offset,
             dtype: self.dtype,
             device: self.device,
             requires_grad: self.requires_grad,
-            grad: self.grad.clone(),
-            tensor_id: self.tensor_id,
-        })
+            grad: if self.requires_grad {
+                Some(Arc::new(RwLock::new(None)))
+            } else {
+                None
+            },
+            tensor_id: autograd_ops::new_tensor_id(),
+        }
     }
 
     /// Add a dimension of size 1.

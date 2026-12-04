@@ -35,7 +35,6 @@ fn silent_ops() -> Vec<OpCase> {
         ("dropout", || norm::Dropout::new(0.5).forward(&leaf(&[1.0, 2.0, 3.0, 4.0], &[4]))),
         ("conv2d", || conv::Conv2d::new(1, 1, 2).forward(&leaf(&[0.0; 9], &[1, 1, 3, 3]))),
         ("max_pool2d", || conv::MaxPool2d::new(2).forward(&leaf(&[0.0; 16], &[1, 1, 4, 4]))),
-        ("reshape", || leaf(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]).reshape([3, 2])),
         ("narrow", || leaf(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).narrow(0, 0, 1)),
         ("max_dim", || leaf(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).max_dim(0, false).map(|(v, _)| v)),
         ("min_dim", || leaf(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).min_dim(0, false).map(|(v, _)| v)),

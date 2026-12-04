@@ -379,6 +379,42 @@ impl BackwardFn for SumBackward {
     }
 }
 
+/// Backward of a permutation view: the gradient is permuted back by the inverse.
+#[derive(Clone)]
+pub struct PermuteBackward {
+    pub inverse_perm: Vec<usize>,
+}
+
+impl BackwardFn for PermuteBackward {
+    fn name(&self) -> &'static str { "permute_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.permute(&self.inverse_perm)?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Backward of a reshape: the gradient is reshaped back to the input shape.
+#[derive(Clone)]
+pub struct ReshapeBackward {
+    pub input_shape: Vec<usize>,
+}
+
+impl BackwardFn for ReshapeBackward {
+    fn name(&self) -> &'static str { "reshape_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.reshape(self.input_shape.clone())?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
 /// Fail loudly when an op with no backward would silently drop gradients.
 ///
 /// Call this at the top of any op that builds its output without recording it

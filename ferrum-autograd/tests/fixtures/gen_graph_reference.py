@@ -46,6 +46,16 @@ CASES = {
                      + (torch.tanh(x) * w(W23, [2, 3])).sum()),
     # Intermediate result (x*0.5+0.1 feeds tanh) with chained ops.
     "intermediate_chain": (X23, [2, 3], lambda x: (torch.tanh(x * 0.5 + 0.1) * w(W23, [2, 3])).sum()),
+    # Views: each view must route its gradient back through the view.
+    "transpose_leaf": (X23, [2, 3], lambda x: (x.transpose(0, 1) * w(W26[:6], [3, 2])).sum()),
+    "transpose_intermediate": (X23, [2, 3], lambda x: (x.mul(0.5).transpose(0, 1) * w(W26[:6], [3, 2])).sum()),
+    "transpose_reused": (X23, [2, 3], lambda x: (x.transpose(0, 1) * w(W26[:6], [3, 2])).sum()
+                         + (torch.tanh(x.transpose(0, 1)) * w(W26[:6], [3, 2])).sum()),
+    "view_and_base": (X23, [2, 3], lambda x: (x * w(W23, [2, 3])).sum()
+                      + (x.transpose(0, 1) * w(W26[:6], [3, 2])).sum()),
+    "reshape_leaf": (X23, [2, 3], lambda x: (x.reshape(3, 2) * w(W26[:6], [3, 2])).sum()),
+    "reshape_transpose": (X23, [2, 3], lambda x: (x.reshape(3, 2).transpose(0, 1) * w(W23, [2, 3])).sum()),
+    "permute_3d": (W26, [2, 3, 2], lambda x: (x.permute(2, 0, 1) * w(W26, [2, 2, 3])).sum()),
 }
 
 if __name__ == "__main__":
