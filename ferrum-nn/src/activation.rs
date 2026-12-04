@@ -86,6 +86,7 @@ impl Default for LeakyReLU {
 
 impl Module for LeakyReLU {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("leaky_relu", &[input])?;
         // LeakyReLU: x if x > 0 else negative_slope * x
         let data = input.to_vec::<f32>()?;
         let output: Vec<f32> = data.iter()
@@ -215,6 +216,7 @@ impl Default for ELU {
 
 impl Module for ELU {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("elu", &[input])?;
         // ELU: x if x > 0 else alpha * (exp(x) - 1)
         let data = input.to_vec::<f32>()?;
         let output: Vec<f32> = data.iter()
@@ -235,6 +237,7 @@ impl Module for ELU {
 /// Softmax function along specified dimension.
 /// Numerically stable: subtracts max before exp.
 pub fn softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("softmax", &[input])?;
     let shape = input.shape();
     let ndim = shape.len() as i64;
     let dim = if dim < 0 { ndim + dim } else { dim } as usize;
@@ -309,6 +312,7 @@ pub fn log_softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
 
 /// GELU activation function.
 pub fn gelu(input: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("gelu", &[input])?;
     // GELU: x * Φ(x) where Φ is the standard Gaussian CDF
     // Approximate: 0.5 * x * (1 + tanh(sqrt(2/π) * (x + 0.044715 * x^3)))
     let data = input.to_vec::<f32>()?;
@@ -324,6 +328,7 @@ pub fn gelu(input: &Tensor) -> Result<Tensor> {
 
 /// SiLU (Swish) activation: x * sigmoid(x)
 pub fn silu(input: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("silu", &[input])?;
     let data = input.to_vec::<f32>()?;
     let output: Vec<f32> = data.iter()
         .map(|&x| x * (1.0 / (1.0 + (-x).exp())))

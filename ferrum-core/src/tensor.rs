@@ -860,6 +860,7 @@ impl Tensor {
 
     /// Reshape the tensor to a new shape (view if possible).
     pub fn reshape(&self, new_shape: impl Into<Shape>) -> Result<Self> {
+        autograd_ops::require_backward("reshape", &[self])?;
         let new_shape = new_shape.into();
 
         if !self.shape.can_reshape_to(&new_shape) {
@@ -1430,6 +1431,7 @@ impl Tensor {
     /// * `start` - The starting index
     /// * `length` - The length of the narrowed dimension
     pub fn narrow(&self, dim: usize, start: usize, length: usize) -> Result<Self> {
+        autograd_ops::require_backward("narrow", &[self])?;
         let shape = self.shape();
         
         if dim >= shape.len() {
@@ -1800,12 +1802,32 @@ impl Tensor {
 
     /// Add a scalar.
     pub fn add_scalar(&self, scalar: f64) -> Result<Self> {
-        self.scalar_op(scalar, "add_scalar", |a, s| a + s, |a, s| a + s)
+        let mut result = self.scalar_op(scalar, "add_scalar", |a, s| a + s, |a, s| a + s)?;
+        result.requires_grad = self.requires_grad;
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::AddScalarBackward),
+                &[self.tensor_id],
+                result.tensor_id,
+                vec![],
+            );
+        }
+        Ok(result)
     }
 
     /// Multiply by a scalar.
     pub fn mul_scalar(&self, scalar: f64) -> Result<Self> {
-        self.scalar_op(scalar, "mul_scalar", |a, s| a * s, |a, s| a * s)
+        let mut result = self.scalar_op(scalar, "mul_scalar", |a, s| a * s, |a, s| a * s)?;
+        result.requires_grad = self.requires_grad;
+        if self.requires_grad && autograd_ops::is_autograd_enabled() {
+            autograd_ops::record_operation(
+                Box::new(autograd_ops::ScaleBackward { scalar }),
+                &[self.tensor_id],
+                result.tensor_id,
+                vec![],
+            );
+        }
+        Ok(result)
     }
 
     // ========================================================================
@@ -2628,6 +2650,7 @@ impl Tensor {
     /// # Returns
     /// Tuple of (max_values, indices)
     pub fn max_dim(&self, dim: i64, keepdim: bool) -> Result<(Self, Self)> {
+        autograd_ops::require_backward("max_dim", &[self])?;
         let ndim = self.shape.ndim();
         let axis = if dim < 0 {
             (ndim as i64 + dim) as usize
@@ -2735,6 +2758,7 @@ impl Tensor {
     /// # Returns
     /// Tuple of (min_values, indices)
     pub fn min_dim(&self, dim: i64, keepdim: bool) -> Result<(Self, Self)> {
+        autograd_ops::require_backward("min_dim", &[self])?;
         let ndim = self.shape.ndim();
         let axis = if dim < 0 {
             (ndim as i64 + dim) as usize

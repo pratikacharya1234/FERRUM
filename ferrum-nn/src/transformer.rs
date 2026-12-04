@@ -84,6 +84,7 @@ impl MultiHeadAttention {
     }
 
     fn reshape_for_attention(&self, x: &Tensor, batch: usize, seq_len: usize) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("reshape_for_attention", &[x])?;
         // [batch, seq, embed] -> [batch, seq, heads, head_dim] -> [batch, heads, seq, head_dim]
         let data = x.to_vec::<f32>()?;
         let mut reshaped = vec![0.0f32; batch * self.num_heads * seq_len * self.head_dim];
@@ -105,6 +106,7 @@ impl MultiHeadAttention {
     }
 
     fn reshape_from_attention(&self, x: &Tensor, batch: usize, seq_len: usize) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("reshape_from_attention", &[x])?;
         let data = x.to_vec::<f32>()?;
         let mut reshaped = vec![0.0f32; batch * seq_len * self.embed_dim];
 
@@ -125,6 +127,7 @@ impl MultiHeadAttention {
     }
 
     fn compute_attention_scores(&self, q: &Tensor, k: &Tensor) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("compute_attention_scores", &[q, k])?;
         let q_data = q.to_vec::<f32>()?;
         let k_data = k.to_vec::<f32>()?;
         let shape = q.shape();
@@ -153,6 +156,7 @@ impl MultiHeadAttention {
     }
 
     fn apply_mask(&self, scores: &Tensor, mask: &Tensor) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("apply_mask", &[scores, mask])?;
         let s_data = scores.to_vec::<f32>()?;
         let m_data = mask.to_vec::<f32>()?;
         let mut result = s_data.clone();
@@ -168,6 +172,7 @@ impl MultiHeadAttention {
     }
 
     fn softmax_last_dim(&self, x: &Tensor) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("softmax_last_dim", &[x])?;
         let data = x.to_vec::<f32>()?;
         let shape = x.shape();
         let last_dim = shape[shape.len() - 1];
@@ -192,6 +197,7 @@ impl MultiHeadAttention {
     }
 
     fn apply_attention(&self, weights: &Tensor, v: &Tensor) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("apply_attention", &[weights, v])?;
         let w_data = weights.to_vec::<f32>()?;
         let v_data = v.to_vec::<f32>()?;
         let shape = v.shape();
@@ -315,30 +321,8 @@ impl LayerNorm {
 
 impl Module for LayerNorm {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        let data = input.to_vec::<f32>()?;
-        let shape = input.shape();
-        let last_dim = self.normalized_shape;
-        let outer = data.len() / last_dim;
-
-        let weight_data = self.weight.to_vec::<f32>()?;
-        let bias_data = self.bias.to_vec::<f32>()?;
-
-        let mut result = vec![0.0f32; data.len()];
-
-        for i in 0..outer {
-            let start = i * last_dim;
-            let slice = &data[start..start + last_dim];
-
-            let mean: f32 = slice.iter().sum::<f32>() / last_dim as f32;
-            let variance: f32 = slice.iter().map(|&x| (x - mean).powi(2)).sum::<f32>() / last_dim as f32;
-            let std = (variance + self.eps).sqrt();
-
-            for j in 0..last_dim {
-                result[start + j] = (slice[j] - mean) / std * weight_data[j] + bias_data[j];
-            }
-        }
-
-        Tensor::from_slice(&result, shape.to_vec(), input.device())
+        // Per-row normalization lives in the functional API, which is differentiable.
+        crate::norm::layer_norm(input, &self.weight, &self.bias, self.eps as f64)
     }
 
     fn parameters(&self) -> Vec<Tensor> {
@@ -378,6 +362,7 @@ impl Module for PositionalEncoding {
         let shape = input.shape();
         let seq_len = shape[1];
         
+        ferrum_core::autograd_ops::require_backward("positional_encoding", &[input])?;
         // Add positional encoding
         let pe_data = self.encoding.to_vec::<f32>()?;
         let input_data = input.to_vec::<f32>()?;
@@ -412,5 +397,22 @@ mod tests {
         let input = Tensor::randn((2, 64), DType::F32, Device::Cpu);
         let output = ln.forward(&input).unwrap();
         assert_eq!(output.shape(), &[2, 64]);
+    }
+}
+
+#[cfg(test)]
+mod silent_grad_tests {
+    use super::*;
+    use ferrum_autograd::tape::GradientTape;
+
+    #[test]
+    fn attention_helpers_error_on_tape() {
+        let mha = MultiHeadAttention::new(4, 1);
+        let x = Tensor::from_slice(&[0.0f32; 8], [2, 4], Device::Cpu)
+            .unwrap()
+            .with_requires_grad(true);
+        let err = GradientTape::with_tape(|_| mha.softmax_last_dim(&x))
+            .expect_err("softmax_last_dim must not drop gradients silently");
+        assert!(err.to_string().contains("softmax_last_dim"), "{err}");
     }
 }

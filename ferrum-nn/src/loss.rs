@@ -41,6 +41,7 @@ pub fn bce_loss(predictions: &Tensor, targets: &Tensor) -> Result<Tensor> {
 /// L1 = (1/n) Σ |pred - target|
 /// ```
 pub fn l1_loss(predictions: &Tensor, targets: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("l1_loss", &[predictions, targets])?;
     let diff = predictions.sub(targets)?;
     let data = diff.to_vec::<f32>()?;
     let abs_data: Vec<f32> = data.iter().map(|&x| x.abs()).collect();
@@ -59,6 +60,7 @@ pub fn l1_loss(predictions: &Tensor, targets: &Tensor) -> Result<Tensor> {
 ///             = |x| - 0.5 otherwise
 /// ```
 pub fn smooth_l1_loss(predictions: &Tensor, targets: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("smooth_l1_loss", &[predictions, targets])?;
     let diff = predictions.sub(targets)?;
     let data = diff.to_vec::<f32>()?;
     let smooth_data: Vec<f32> = data.iter().map(|&x| {
@@ -98,6 +100,7 @@ pub fn cross_entropy_loss(log_probs: &Tensor, targets: &Tensor) -> Result<Tensor
 /// * `log_probs` - Log probabilities from log_softmax, shape [batch, classes]
 /// * `targets` - Class indices, shape [batch]
 pub fn nll_loss(log_probs: &Tensor, targets: &Tensor) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("nll_loss", &[log_probs, targets])?;
     let log_probs_data = log_probs.to_vec::<f32>()?;
     let targets_data = targets.to_vec::<i64>()?;
     let batch_size = targets_data.len();
@@ -119,6 +122,7 @@ pub fn nll_loss(log_probs: &Tensor, targets: &Tensor) -> Result<Tensor> {
 ///
 /// Numerically stable: subtracts max before exp.
 pub fn softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("softmax", &[input])?;
     let shape = input.shape();
     let ndim = shape.len() as i64;
     let dim = if dim < 0 { ndim + dim } else { dim } as usize;

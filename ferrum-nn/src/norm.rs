@@ -192,6 +192,7 @@ impl Default for Dropout {
 impl Module for Dropout {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         if self.training && self.p > 0.0 {
+            ferrum_core::autograd_ops::require_backward("dropout", &[input])?;
             // Generate random mask: keep with probability (1-p), scale by 1/(1-p)
             let data = input.to_vec::<f32>()?;
             let shape = input.shape();
@@ -247,19 +248,18 @@ impl Module for Dropout {
 // ============================================================================
 
 /// Apply layer normalization.
+///
+/// Normalizes each row over the last dimension. `weight` and `bias` have shape
+/// `[last_dim]`. Uses implicit broadcasting rather than `expand`, because
+/// `expand` is invisible to autograd and gives gradients the wrong shape.
+// shortcut: normalizes over the last dimension only; multi-dim normalized_shape is not supported
 pub fn layer_norm(input: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
-    // Compute mean and variance over last dimension(s)
-    let mean = input.mean()?;
-    let centered = input.sub(&mean.expand(input.shape_obj().clone())?)?;
-    let var = centered.pow(2.0)?.mean()?;
-    
-    // Normalize
+    let mean = input.mean_dim(-1, true)?;
+    let centered = input.sub(&mean)?;
+    let var = centered.pow(2.0)?.mean_dim(-1, true)?;
     let std = var.add_scalar(eps)?.sqrt()?;
-    let normalized = centered.div(&std.expand(input.shape_obj().clone())?)?;
-    
-    // Scale and shift
-    let scaled = normalized.mul(&weight.expand(input.shape_obj().clone())?)?;
-    scaled.add(&bias.expand(input.shape_obj().clone())?)
+    let normalized = centered.div(&std)?;
+    normalized.mul(weight)?.add(bias)
 }
 
 /// Apply batch normalization.

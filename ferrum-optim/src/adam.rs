@@ -89,6 +89,20 @@ impl Adam {
 
 impl Optimizer for Adam {
     fn step(&mut self) -> Result<()> {
+        // A trainable parameter with no gradient means backward never reached it.
+        // Fail instead of skipping it silently. Frozen parameters are opted out by
+        // setting requires_grad(false).
+        for (i, param) in self.params.iter().enumerate() {
+            if param.requires_grad() && param.grad().is_none() {
+                return Err(ferrum_core::FerrumError::not_implemented(format!(
+                    "Adam: parameter {i} (shape {:?}) requires grad but has no gradient. \
+                     Backward did not reach it, or an op on its path has no backward. \
+                     Freeze it with set_requires_grad(false) if that is intended.",
+                    param.shape()
+                )));
+            }
+        }
+
         self.step_count += 1;
         let t = self.step_count as f64;
 

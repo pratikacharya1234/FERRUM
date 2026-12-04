@@ -110,6 +110,9 @@ impl LSTMCell {
     /// Forward pass for single timestep.
     /// Returns (h', c')
     pub fn forward(&self, input: &Tensor, hx: (&Tensor, &Tensor)) -> Result<(Tensor, Tensor)> {
+        let mut params: Vec<&Tensor> = vec![input, hx.0, hx.1, &self.weight_ih, &self.weight_hh];
+        params.extend([self.bias_ih.as_ref(), self.bias_hh.as_ref()].into_iter().flatten());
+        ferrum_core::autograd_ops::require_backward("lstm_cell", &params)?;
         let (h, c) = hx;
         
         // gates = W_ih @ x + b_ih + W_hh @ h + b_hh
@@ -194,6 +197,9 @@ impl GRUCell {
 
     /// Forward pass for single timestep.
     pub fn forward(&self, input: &Tensor, hidden: &Tensor) -> Result<Tensor> {
+        let mut params: Vec<&Tensor> = vec![input, hidden, &self.weight_ih, &self.weight_hh];
+        params.extend([self.bias_ih.as_ref(), self.bias_hh.as_ref()].into_iter().flatten());
+        ferrum_core::autograd_ops::require_backward("gru_cell", &params)?;
         let hs = self.hidden_size;
         let batch = input.shape()[0];
 
@@ -264,6 +270,7 @@ impl RNN {
     /// input: [seq_len, batch, input_size]
     /// Returns: (output, h_n)
     pub fn forward_seq(&self, input: &Tensor, h_0: Option<&Tensor>) -> Result<(Tensor, Tensor)> {
+        ferrum_core::autograd_ops::require_backward("lstm_or_rnn_seq", &[input])?;
         let input_shape = input.shape();
         let seq_len = input_shape[0];
         let batch = input_shape[1];
@@ -310,6 +317,7 @@ impl RNN {
     }
 
     fn get_timestep(&self, input: &Tensor, t: usize) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("get_timestep", &[input])?;
         let shape = input.shape();
         let batch = shape[1];
         let feat = shape[2];
@@ -320,6 +328,7 @@ impl RNN {
     }
 
     fn get_layer_hidden(&self, h: &Tensor, layer: usize) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("get_layer_hidden", &[h])?;
         let shape = h.shape();
         let batch = shape[1];
         let hs = shape[2];
@@ -330,6 +339,7 @@ impl RNN {
     }
 
     fn stack_outputs(&self, outputs: &[Tensor], seq_len: usize, batch: usize) -> Result<Tensor> {
+        ferrum_core::autograd_ops::require_backward("stack_outputs", &outputs.iter().collect::<Vec<_>>())?;
         let mut all_data = Vec::new();
         for out in outputs {
             all_data.extend(out.to_vec::<f32>()?);
@@ -555,6 +565,7 @@ impl Module for GRU {
 fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
 
 fn get_timestep(input: &Tensor, t: usize) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("get_timestep", &[input])?;
     let shape = input.shape();
     let batch = shape[1];
     let feat = shape[2];
@@ -565,6 +576,7 @@ fn get_timestep(input: &Tensor, t: usize) -> Result<Tensor> {
 }
 
 fn stack_outputs(outputs: &[Tensor], seq_len: usize, batch: usize, hidden_size: usize, device: Device) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("stack_outputs", &outputs.iter().collect::<Vec<_>>())?;
     let mut all_data = Vec::new();
     for out in outputs {
         all_data.extend(out.to_vec::<f32>()?);

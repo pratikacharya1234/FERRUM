@@ -371,6 +371,56 @@ impl BackwardFn for SumBackward {
     }
 }
 
+/// Fail loudly when an op with no backward would silently drop gradients.
+///
+/// Call this at the top of any op that builds its output without recording it
+/// on the tape. It only fires while autograd is recording and an input needs a
+/// gradient, so inference is unaffected.
+pub fn require_backward(op: &str, inputs: &[&Tensor]) -> Result<()> {
+    if is_autograd_enabled() && inputs.iter().any(|t| t.requires_grad()) {
+        return Err(crate::FerrumError::not_implemented(format!(
+            "autograd: `{op}` has no backward implemented, so its gradient would be \
+             silently dropped. Run it outside the gradient tape, or do not require \
+             gradients on its inputs."
+        )));
+    }
+    Ok(())
+}
+
+/// Scalar multiply backward: gradient is scaled by the same scalar.
+#[derive(Clone)]
+pub struct ScaleBackward {
+    pub scalar: f64,
+}
+
+impl BackwardFn for ScaleBackward {
+    fn name(&self) -> &'static str { "scale_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.mul_scalar(self.scalar)?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Scalar add backward: the gradient passes through unchanged.
+#[derive(Clone)]
+pub struct AddScalarBackward;
+
+impl BackwardFn for AddScalarBackward {
+    fn name(&self) -> &'static str { "add_scalar_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(grad_output.clone())])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
 /// Mean backward: gradient is 1/n expanded to input shape.
 #[derive(Clone)]
 pub struct MeanBackward {
