@@ -76,6 +76,7 @@ impl CalibrationStats {
 /// # Formula
 /// `q = clamp(round(x / scale) + zero_point, 0, 255)`
 pub fn quantize_tensor(t: &Tensor, stats: &CalibrationStats) -> Result<Tensor> {
+    ferrum_core::autograd_ops::require_backward("quantize_tensor", &[t])?;
     let data = t.to_vec::<f32>()?;
     let quantized: Vec<u8> = data
         .iter()
