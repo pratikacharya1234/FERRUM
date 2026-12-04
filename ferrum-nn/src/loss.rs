@@ -75,16 +75,18 @@ pub fn smooth_l1_loss(predictions: &Tensor, targets: &Tensor) -> Result<Tensor> 
     smooth_tensor.mean()
 }
 
-/// Cross Entropy Loss (without softmax).
+/// Cross Entropy Loss with soft targets (without softmax).
 ///
-/// Expects log probabilities as input (use with log_softmax).
+/// Expects log probabilities as input (use with log_softmax). Matches PyTorch's
+/// soft-target cross entropy with mean reduction: sum over classes, then mean
+/// over the batch (the leading dimension).
 ///
 /// ```text
-/// CE = -(1/n) Σ targets * log(predictions)
+/// CE = -(1/N) Σ_n Σ_c targets[n,c] * log_probs[n,c]
 /// ```
 pub fn cross_entropy_loss(log_probs: &Tensor, targets: &Tensor) -> Result<Tensor> {
     let product = targets.mul(log_probs)?;
-    product.mean()?.neg()
+    product.sum_dim(-1, false)?.mean()?.neg()
 }
 
 /// Negative Log Likelihood loss.
