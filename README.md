@@ -11,7 +11,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.75%2B-orange.svg" alt="Rust"></a>
-  <img src="https://img.shields.io/badge/tests-270%20passing-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-256%20passed%20%7C%2019%20GPU--skipped-brightgreen.svg" alt="Tests: 256 passed, 19 GPU-skipped">
 </p>
 
 ---
@@ -20,8 +20,9 @@ FERRUM is an **experimental** deep learning framework written entirely in Rust:
 
 1. **A training stack** — tensors, tape-based autograd, `ferrum-nn` layers,
    SGD/Adam — that trains MLP-style models end to end on CPU (XOR at 100%
-   accuracy, checked by a test; a CIFAR-10 MLP on real data reaches 40.7% test
-   accuracy after 3 epochs on a 5000-image subset, vs 10% random baseline). Results are checked against
+   accuracy, checked by a test; a CIFAR-10 MLP on real data reaches 39.5% test
+   accuracy after 3 epochs on a 5000-image subset, vs 10% random baseline;
+   weights are randomly initialised, so this varies by about a point between runs). Results are checked against
    PyTorch float32 references.
 2. **A CUDA compute layer** — the CUDA Driver API, cuBLAS, and NVRTC loaded
    at runtime via `dlopen`, so no CUDA toolkit is needed at compile time.
@@ -42,22 +43,29 @@ What changed in 0.3.0, including breaking changes and changed values, is in
   `matmul`, `sum`, `mean`, `sum_dim`, `cat`, `pow`, `sqrt`, `exp`, `log`,
   `relu`, `sigmoid`, `tanh`, `neg`, the views `transpose`, `permute`,
   `reshape`, `squeeze`, `unsqueeze`, `expand`, `contiguous`, and `layer_norm`,
-  `batch_norm`, `mse_loss`, `bce_loss`, `cross_entropy_loss`. Gradient
-  accumulation and `no_grad`.
+  `batch_norm`, `gelu` (exact erf), `softmax`, `log_softmax`, dropout (the
+  backward reuses the forward mask), `mse_loss`, `bce_loss`,
+  `cross_entropy_loss`, `l1_loss`, `smooth_l1_loss`. Checked with the op's
+  input as a leaf, an intermediate and reused. Gradient accumulation and
+  `no_grad`.
 - **No silent gradient loss**: ops with no backward return an error when a
   gradient is needed, instead of returning a detached result.
 - **End-to-end training (CPU)**: `Linear` (any number of leading dims) + the
-  activations above + `SGD`/`Adam`. Optimizer steps update parameters in place
+  activations above (including GELU and dropout, checked by a test) +
+  `SGD`/`Adam`. Optimizer steps update parameters in place
   through shared storage.
 - **Forward values matching PyTorch** (no backward yet) for conv, pooling,
-  embedding, attention, RNN/LSTM/GRU cells, GELU, SiLU, LeakyReLU, ELU,
-  softmax, L1/smooth-L1/NLL losses, and FP16/bfloat16 conversion.
+  embedding, attention, RNN/LSTM/GRU cells, SiLU, LeakyReLU, ELU, NLL loss,
+  and FP16/bfloat16 conversion.
 - **CUDA via dlopen**: driver API (`libcuda.so.1`), cuBLAS (`libcublas.so`),
   NVRTC-compiled kernels, a GPU memory pool. Not run for 0.3.0.
 - **Data utilities**: `Dataset`, `DataLoader`, samplers, transforms.
-- **270 passing tests** across the workspace on CPU (`cargo test --workspace`;
-  28 doc examples are marked `ignore`). On a machine without a GPU, the 12
-  GPU-related unit tests return early and pass without exercising the GPU.
+- **Tests** (clean clone, `cargo test --workspace --locked --no-fail-fast`,
+  Linux x86_64, no GPU): **256 passed, 0 failed, 28 ignored, 19 GPU-skipped.**
+  The 28 ignored are doc examples marked `ignore`. The 19 GPU-skipped are
+  `ferrum-cuda` unit tests that return early when no CUDA device is found:
+  libtest reports them as `ok`, so its own total is 275 passed, but they test
+  nothing without a GPU.
 
 ## Known Limitations
 
@@ -84,12 +92,13 @@ Read this before choosing FERRUM for anything real:
    features, so `cargo build --workspace --no-default-features` compiles and
    passes its tests, but there is no build without the `cuda` code.
 4. **Only MLP-style models train.** Conv, pooling, embedding, attention,
-   RNN/LSTM/GRU, dropout (training), GELU, SiLU, LeakyReLU, ELU, softmax,
-   log_softmax, L1/smooth-L1/NLL loss, `narrow`, `max_dim`/`min_dim`,
+   RNN/LSTM/GRU, SiLU, LeakyReLU, ELU, NLL loss, `narrow`, `max_dim`/`min_dim`,
    `to_dtype`, quantization and FP16/bfloat16 conversion have no backward. They
    return an error when autograd is recording and an input requires a gradient;
-   outside training they work. For a classifier, build log-softmax from tensor
-   ops as `examples/cifar10.rs` does.
+   outside training they work. For a classifier, use `log_softmax` with
+   `cross_entropy_loss` and one-hot targets. `log_softmax` is computed as
+   `log(softmax(x))`, so a log-probability below about −103 (where f32 `exp`
+   underflows to 0) becomes `-inf`; keep logits in a sane range.
 5. **CPU `matmul` is a naive triple loop.** The tiled/parallel/BLAS variants in
    `ferrum-ops` exist but are not wired into `Tensor::matmul`. CPU training is
    correct but slow — fine for examples, not for real workloads.
@@ -206,8 +215,8 @@ Given limitation #1, pass `Device::Cpu` explicitly for training today.
 2. **`cublasLt` matmul** — workspace + heuristic algorithm search for FP16
    matmul (only after item 1 has measured the current path).
 3. **CPU BLAS matmul** — wire `ferrum-ops`' faster matmuls into `Tensor::matmul`.
-4. **Backward coverage for conv/recurrent/attention, softmax, GELU and the
-   other guarded ops** — make them trainable, with gradient checks.
+4. **Backward coverage for conv/recurrent/attention and the other guarded
+   ops** — make them trainable, with gradient checks.
 5. **Serialization tests**, ONNX export, NCCL — after the above.
 
 ---

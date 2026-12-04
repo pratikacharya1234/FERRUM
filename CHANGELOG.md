@@ -3,6 +3,50 @@
 All notable changes to FERRUM. Versions follow [SemVer](https://semver.org/);
 while the version is 0.x, a minor release may break the API.
 
+## Unreleased
+
+### Added
+
+- **Backward for `gelu`, `softmax`, `log_softmax`, dropout, `l1_loss` and
+  `smooth_l1_loss`.** These no longer error on the tape. Forward values and
+  input gradients match PyTorch float32 (`ferrum-nn/tests/backward_reference.rs`,
+  fixture from `gen_backward_reference.py`), with the op's input as a leaf, an
+  intermediate and reused.
+  - `gelu` is the exact erf form; its gradient is `Φ(x) + x·φ(x)`.
+  - `softmax` / `log_softmax` work along any `dim`. `log_softmax` is
+    `log(softmax(x))`, so log-probabilities below about −103 become `-inf`.
+  - Dropout's backward reuses the mask drawn in the forward pass.
+  - The L1 losses pass gradients to both arguments; the subgradient at 0 is 0,
+    as in PyTorch.
+- `ferrum_nn::dropout_mask` and `ferrum_nn::dropout_with_mask(input, mask, p)`,
+  for dropout with a caller-supplied mask. `Dropout::forward` uses them.
+- A training test (`ferrum-examples/tests/gelu_dropout_train.rs`): a
+  4 → 16 → 1 MLP with GELU and dropout must cut its loss by at least half.
+
+### Changed
+
+- `gelu` uses `libm::erf` (new dependency of `ferrum-nn`) instead of a
+  polynomial approximation with absolute error up to 1.5e-7.
+- `loss::softmax` is now the same function as `activation::softmax`.
+- RELEASE_NOTES, IMPLEMENTATION_STATUS and IMPLEMENTATION_ROADMAP no longer
+  claim A100 results (smoke tests, benchmarks, CIFAR-10 GPU training, speed-up):
+  nothing in the repository backs them. Their old test counts are removed.
+
+### Fixed
+
+- `Dropout` dropped every element whenever its clock-based seed was 0
+  (xorshift stays at 0). The seed is now never 0, and a per-call counter keeps
+  calls in the same nanosecond from drawing the same mask.
+
+### Tests
+
+Clean clone, `cargo test --workspace --locked --no-fail-fast`, Linux x86_64,
+no GPU: **256 passed, 0 failed, 28 ignored, 19 GPU-skipped.** The ignored tests
+are doc examples marked `ignore`. The GPU-skipped tests are `ferrum-cuda` unit
+tests that return early without a CUDA device; libtest counts them as passed
+(275 in its own total). The CIFAR-10 example (CPU, 5000 train / 1000 test
+images, 3 epochs) trained from loss 1.91 to 1.39, test accuracy 39.5%.
+
 ## 0.3.0 — 2026-12-04
 
 This release makes FERRUM's results match PyTorch where it claims to, and makes
