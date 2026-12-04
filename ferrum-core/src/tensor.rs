@@ -648,14 +648,13 @@ impl Tensor {
         
         // Record operation for autograd
         if result.requires_grad && autograd_ops::is_autograd_enabled() {
-            let tensor_ids: Vec<u64> = tensors.iter().map(|t| t.tensor_id).collect();
             let sizes: Vec<usize> = tensors.iter().map(|t| t.shape()[axis]).collect();
             autograd_ops::record_operation(
                 Box::new(autograd_ops::CatBackward { 
                     dim: axis,
                     sizes,
                 }),
-                &tensor_ids,
+                tensors,
                 result.tensor_id,
                 vec![],
             );
@@ -805,6 +804,11 @@ impl Tensor {
     pub fn with_requires_grad(mut self, requires_grad: bool) -> Self {
         self.set_requires_grad(requires_grad);
         self
+    }
+
+    /// Unique autograd id of this tensor (used by the graph to link ops).
+    pub(crate) fn autograd_id(&self) -> u64 {
+        self.tensor_id
     }
 
     /// Get the gradient tensor (if computed).
@@ -1736,7 +1740,7 @@ impl Tensor {
             };
             autograd_ops::record_operation(
                 Box::new(backward),
-                &[self.tensor_id, other.tensor_id],
+                &[self, other],
                 result.tensor_id,
                 vec![self.clone(), other.clone()], // Save inputs to set gradients
             );
@@ -1757,7 +1761,7 @@ impl Tensor {
             };
             autograd_ops::record_operation(
                 Box::new(backward),
-                &[self.tensor_id, other.tensor_id],
+                &[self, other],
                 result.tensor_id,
                 vec![self.clone(), other.clone()], // Save inputs to set gradients
             );
@@ -1774,7 +1778,7 @@ impl Tensor {
         if (self.requires_grad || other.requires_grad) && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::MulBackward),
-                &[self.tensor_id, other.tensor_id],
+                &[self, other],
                 result.tensor_id,
                 vec![self.clone(), other.clone()],
             );
@@ -1791,7 +1795,7 @@ impl Tensor {
         if (self.requires_grad || other.requires_grad) && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::DivBackward),
-                &[self.tensor_id, other.tensor_id],
+                &[self, other],
                 result.tensor_id,
                 vec![self.clone(), other.clone()],
             );
@@ -1807,7 +1811,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::AddScalarBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![],
             );
@@ -1822,7 +1826,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::ScaleBackward { scalar }),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![],
             );
@@ -2151,13 +2155,15 @@ impl Tensor {
 
     /// Negate the tensor with automatic differentiation.
     pub fn neg(&self) -> Result<Self> {
-        let result = self.mul_scalar(-1.0)?;
-        
+        // Compute directly (not via mul_scalar) so the op is recorded exactly once.
+        let mut result = self.scalar_op(-1.0, "neg", |a, s| a * s, |a, s| a * s)?;
+        result.requires_grad = self.requires_grad;
+
         // Record operation for autograd
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::NegBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![],
             );
@@ -2177,7 +2183,7 @@ impl Tensor {
                     Box::new(autograd_ops::SumBackward {
                         input_shape: self.shape.clone(),
                     }),
-                    &[self.tensor_id],
+                    &[self],
                     result.tensor_id,
                     vec![],
                 );
@@ -2215,7 +2221,7 @@ impl Tensor {
                 Box::new(autograd_ops::SumBackward {
                     input_shape: self.shape.clone(),
                 }),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![],
             );
@@ -2235,7 +2241,7 @@ impl Tensor {
                     Box::new(autograd_ops::MeanBackward {
                         input_shape: self.shape.clone(),
                     }),
-                    &[self.tensor_id],
+                    &[self],
                     result.tensor_id,
                     vec![],
                 );
@@ -2274,7 +2280,7 @@ impl Tensor {
                 Box::new(autograd_ops::MeanBackward {
                     input_shape: self.shape.clone(),
                 }),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![],
             );
@@ -2337,7 +2343,7 @@ impl Tensor {
                         dim: axis,
                         keepdim,
                     }),
-                    &[self.tensor_id],
+                    &[self],
                     result.tensor_id,
                     vec![],
                 );
@@ -2398,7 +2404,7 @@ impl Tensor {
                     dim: axis,
                     keepdim,
                 }),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![],
             );
@@ -2867,7 +2873,7 @@ impl Tensor {
             if self.requires_grad && autograd_ops::is_autograd_enabled() {
                 autograd_ops::record_operation(
                     Box::new(autograd_ops::PowBackward { exponent }),
-                    &[self.tensor_id],
+                    &[self],
                     result.tensor_id,
                     vec![self.clone()],
                 );
@@ -2908,7 +2914,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::PowBackward { exponent }),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![self.clone()],
             );
@@ -2930,7 +2936,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::ExpBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![result.clone()], // Save exp(x) for backward
             );
@@ -2947,7 +2953,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::LogBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![self.clone()],
             );
@@ -3012,7 +3018,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::ReLUBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![self.clone()],
             );
@@ -3033,7 +3039,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::SigmoidBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![result.clone()], // Save sigmoid(x) for backward
             );
@@ -3050,7 +3056,7 @@ impl Tensor {
         if self.requires_grad && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::TanhBackward),
-                &[self.tensor_id],
+                &[self],
                 result.tensor_id,
                 vec![result.clone()], // Save tanh(x) for backward
             );
@@ -3112,7 +3118,7 @@ impl Tensor {
         if (self.requires_grad || other.requires_grad) && autograd_ops::is_autograd_enabled() {
             autograd_ops::record_operation(
                 Box::new(autograd_ops::MatMulBackward),
-                &[self.tensor_id, other.tensor_id],
+                &[self, other],
                 result.tensor_id,
                 vec![self.clone(), other.clone()],
             );

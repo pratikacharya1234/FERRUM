@@ -102,13 +102,18 @@ impl GradientTape {
         input_tensor_ids: &[u64],
         output_tensor_id: u64,
         saved_tensors: Vec<Tensor>,
+        input_tensors: Vec<Tensor>,
     ) {
         if !self.is_recording() {
             return;
         }
-        self.graph
-            .lock()
-            .record(function, input_tensor_ids, output_tensor_id, saved_tensors);
+        self.graph.lock().record_with_inputs(
+            function,
+            input_tensor_ids,
+            output_tensor_id,
+            saved_tensors,
+            input_tensors,
+        );
     }
 
     /// Compute gradients of a scalar output with respect to inputs.
@@ -183,10 +188,10 @@ impl GradientTape {
         let tape_for_record = tape.clone();
         let tape_for_backward = tape.clone();
         
-        let record_fn: autograd_ops::RecordCallback = Arc::new(move |backward_fn, input_ids, output_id, saved| {
+        let record_fn: autograd_ops::RecordCallback = Arc::new(move |backward_fn, input_ids, output_id, saved, inputs| {
             // Adapt BackwardFn to Function
             let adapted = BackwardFnAdapter(backward_fn);
-            tape_for_record.record(Box::new(adapted), input_ids, output_id, saved);
+            tape_for_record.record(Box::new(adapted), input_ids, output_id, saved, inputs);
         });
         
         let backward_fn: autograd_ops::BackwardCallback = Arc::new(move |tensor| {

@@ -45,8 +45,16 @@ pub struct Node {
     pub inputs: SmallVec<[NodeId; 4]>,
     /// Number of times this node's output is used (for gradient accumulation).
     pub num_outputs: usize,
-    /// Saved tensors needed for backward computation.
+    /// Saved tensors needed for backward computation (values used by the
+    /// backward formula). These do NOT receive gradients.
     pub saved_tensors: Vec<Tensor>,
+    /// The input tensors, positionally aligned with the gradients returned by
+    /// `function.backward`. Gradients are written to these tensors (leaves
+    /// and intermediates that require grad).
+    pub input_tensors: Vec<Tensor>,
+    /// Producer node of each input, positionally aligned with `input_tensors`
+    /// (`None` for inputs with no producer, i.e. leaves).
+    pub input_node_ids: Vec<Option<NodeId>>,
 }
 
 impl Node {
@@ -62,6 +70,8 @@ impl Node {
             inputs,
             num_outputs: 1,
             saved_tensors,
+            input_tensors: Vec::new(),
+            input_node_ids: Vec::new(),
         }
     }
 
@@ -125,17 +135,35 @@ impl ComputationGraph {
         output_tensor_id: u64,
         saved_tensors: Vec<Tensor>,
     ) {
-        // Find node IDs for inputs (if they exist in the graph)
-        let input_nodes: SmallVec<[NodeId; 4]> = {
+        self.record_with_inputs(function, input_tensor_ids, output_tensor_id, saved_tensors, Vec::new());
+    }
+
+    /// Record an operation together with its input tensors.
+    ///
+    /// `input_tensors[i]` is the tensor that receives the i-th gradient returned
+    /// by the backward function; `input_tensor_ids[i]` is its tensor id.
+    pub fn record_with_inputs(
+        &self,
+        function: Box<dyn Function>,
+        input_tensor_ids: &[u64],
+        output_tensor_id: u64,
+        saved_tensors: Vec<Tensor>,
+        input_tensors: Vec<Tensor>,
+    ) {
+        // Producer node of each input, kept positionally aligned with the inputs.
+        let input_node_ids: Vec<Option<NodeId>> = {
             let tensor_to_node = self.tensor_to_node.read();
             input_tensor_ids
                 .iter()
-                .filter_map(|id| tensor_to_node.get(id).copied())
+                .map(|id| tensor_to_node.get(id).copied())
                 .collect()
         };
+        let input_nodes: SmallVec<[NodeId; 4]> = input_node_ids.iter().flatten().copied().collect();
 
         // Create the new node
-        let node = Node::new(function, input_nodes.clone(), saved_tensors);
+        let mut node = Node::new(function, input_nodes.clone(), saved_tensors);
+        node.input_tensors = input_tensors;
+        node.input_node_ids = input_node_ids;
         let node_id = node.id;
 
         // Update output counts for input nodes
@@ -172,6 +200,8 @@ impl ComputationGraph {
             inputs: n.inputs.clone(),
             num_outputs: n.num_outputs,
             saved_tensors: n.saved_tensors.clone(),
+            input_tensors: n.input_tensors.clone(),
+            input_node_ids: n.input_node_ids.clone(),
         })
     }
 
@@ -186,6 +216,8 @@ impl ComputationGraph {
                 inputs: n.inputs.clone(),
                 num_outputs: n.num_outputs,
                 saved_tensors: n.saved_tensors.clone(),
+                input_tensors: n.input_tensors.clone(),
+                input_node_ids: n.input_node_ids.clone(),
             })
             .collect()
     }

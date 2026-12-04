@@ -46,7 +46,8 @@ pub type RecordCallback = Arc<
         Box<dyn BackwardFn>,  // backward function
         &[u64],               // input tensor IDs
         u64,                  // output tensor ID
-        Vec<Tensor>,          // saved tensors for backward
+        Vec<Tensor>,          // saved tensors for backward (values, not routing)
+        Vec<Tensor>,          // input tensors: receive gradients in backward
     )
     + Send
     + Sync,
@@ -137,12 +138,19 @@ pub fn new_tensor_id() -> u64 {
 /// Record an operation to the computation graph.
 ///
 /// The output_tensor_id should be the tensor_id of the result tensor.
+///
+/// `inputs` are the tensors the op consumed, in the same order as the
+/// gradients returned by `backward`. They are stored separately from
+/// `saved_tensors` so that gradients reach the inputs even when the op
+/// saves nothing (e.g. sum, neg, exp).
 pub fn record_operation(
     backward_fn: Box<dyn BackwardFn>,
-    input_tensor_ids: &[u64],
+    inputs: &[&Tensor],
     output_tensor_id: u64,
     saved_tensors: Vec<Tensor>,
 ) {
+    let input_tensor_ids: Vec<u64> = inputs.iter().map(|t| t.autograd_id()).collect();
+    let input_tensors: Vec<Tensor> = inputs.iter().map(|t| (*t).clone()).collect();
     // First, check if enabled and get the callback (if any) without holding borrow
     let record_fn = AUTOGRAD_CTX.with(|ctx| {
         let ctx = ctx.borrow();
@@ -155,7 +163,7 @@ pub fn record_operation(
     
     // Call the callback outside of the borrow
     if let Some(record) = record_fn {
-        record(backward_fn, input_tensor_ids, output_tensor_id, saved_tensors);
+        record(backward_fn, &input_tensor_ids, output_tensor_id, saved_tensors, input_tensors);
     }
 }
 

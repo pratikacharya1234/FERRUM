@@ -77,39 +77,41 @@ pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
         // Compute gradients for inputs
         let input_grads = node.backward(&grad_output)?;
 
-        // Accumulate gradients for each input
+        // Route each input gradient by position: to the input tensor itself
+        // (leaves and intermediates that require grad), and to the producer
+        // node's output gradient for further propagation.
+        if input_grads.len() != node.input_tensors.len() && !node.input_tensors.is_empty() {
+            return Err(ferrum_core::FerrumError::AutogradError {
+                message: format!(
+                    "{}: backward returned {} gradients for {} inputs",
+                    node.function.name(),
+                    input_grads.len(),
+                    node.input_tensors.len()
+                ),
+            });
+        }
         for (i, grad) in input_grads.into_iter().enumerate() {
-            if let Some(grad) = grad {
-                // Set/accumulate gradient on the saved tensor (if it requires grad)
-                if i < node.saved_tensors.len() {
-                    let input_tensor = &node.saved_tensors[i];
-                    
-                    if input_tensor.requires_grad() {
-                        // Accumulate gradient on the tensor itself
-                        if let Some(existing_grad) = input_tensor.grad() {
-                            // Add to existing gradient
-                            if let Ok(sum) = existing_grad.add(&grad) {
-                                input_tensor.set_grad(Some(sum));
-                            }
-                        } else {
-                            // Set initial gradient
-                            input_tensor.set_grad(Some(grad.clone()));
-                        }
-                    }
-                }
+            let Some(grad) = grad else { continue };
 
-                // Also propagate through computation graph for non-leaf tensors
-                if i < node.inputs.len() {
-                    let input_id = node.inputs[i];
-                    grad_table
-                        .entry(input_id)
-                        .and_modify(|existing| {
-                            if let Ok(sum) = existing.add(&grad) {
-                                *existing = sum;
-                            }
-                        })
-                        .or_insert(grad);
+            if let Some(input_tensor) = node.input_tensors.get(i) {
+                if input_tensor.requires_grad() {
+                    let new_grad = match input_tensor.grad() {
+                        Some(existing) => existing.add(&grad)?,
+                        None => grad.clone(),
+                    };
+                    input_tensor.set_grad(Some(new_grad));
                 }
+            }
+
+            if let Some(Some(input_id)) = node.input_node_ids.get(i) {
+                grad_table
+                    .entry(*input_id)
+                    .and_modify(|existing| {
+                        if let Ok(sum) = existing.add(&grad) {
+                            *existing = sum;
+                        }
+                    })
+                    .or_insert(grad);
             }
         }
     }
@@ -159,6 +161,8 @@ fn topological_sort(nodes: &[Node]) -> Result<Vec<Node>> {
                 inputs: node.inputs.clone(),
                 num_outputs: node.num_outputs,
                 saved_tensors: node.saved_tensors.clone(),
+                input_tensors: node.input_tensors.clone(),
+                input_node_ids: node.input_node_ids.clone(),
             });
         }
 
