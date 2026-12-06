@@ -1274,7 +1274,7 @@ impl Tensor {
         }
     }
 
-    fn copy_to_contiguous_typed<T: Copy + bytemuck::Pod>(&self, dst: &mut Tensor) -> Result<()> {
+    fn copy_to_contiguous_typed<T: Copy + bytemuck::Pod + Send + Sync>(&self, dst: &mut Tensor) -> Result<()> {
         if self.storage.same_buffer(&dst.storage) {
             return Err(FerrumError::InternalError {
                 message: "copy_to_contiguous: destination shares a buffer with the source".to_string(),
@@ -1282,35 +1282,24 @@ impl Tensor {
         }
         let src_data = self.storage.read_as::<T>();
         let mut dst_data = dst.storage.write_as::<T>();
-
-        let ndim = self.ndim();
-        let shape = self.shape();
-        let strides = self.strides();
-        let offset = self.offset;
-
-        // Iterate through all elements
-        let mut coords = vec![0usize; ndim];
         let numel = self.numel();
-
-        for dst_idx in 0..numel {
-            // Calculate source index using strides
-            let mut src_idx = offset;
-            for d in 0..ndim {
-                src_idx += coords[d] * strides[d];
-            }
-
-            dst_data[dst_idx] = src_data[src_idx];
-
-            // Increment coordinates
-            for d in (0..ndim).rev() {
-                coords[d] += 1;
-                if coords[d] < shape[d] {
-                    break;
-                }
-                coords[d] = 0;
-            }
+        if numel == 0 {
+            return Ok(());
         }
 
+        // A strided gather is the elementwise kernel with an op that keeps
+        // its first operand: same row merging, row loops and threading.
+        let src = &src_data.as_slice()[self.offset..];
+        let strides = self.strides();
+        broadcast_binary_op(
+            src,
+            src,
+            &mut dst_data.as_mut_slice()[..numel],
+            self.shape(),
+            strides,
+            strides,
+            &|x: T, _: T| x,
+        );
         Ok(())
     }
 
@@ -3693,6 +3682,35 @@ mod tests {
                 "{sa_dims:?} op {sb_dims:?}"
             );
         }
+    }
+
+    /// `contiguous` of permuted, narrowed (offset) and expanded views gathers
+    /// the same elements as indexing the source by hand.
+    #[test]
+    fn test_contiguous_of_views_matches_indexing() {
+        let (n0, n1, n2) = (6, 70, 130); // 54600 elements: threaded path
+        let data: Vec<f32> = (0..n0 * n1 * n2).map(|i| i as f32).collect();
+        let t = Tensor::from_slice(&data, vec![n0, n1, n2], Device::Cpu).unwrap();
+        let at = |i: usize, j: usize, k: usize| data[(i * n1 + j) * n2 + k];
+
+        let p = t.permute(&[2, 0, 1]).unwrap().contiguous().unwrap().to_vec::<f32>().unwrap();
+        let want: Vec<f32> = (0..n2)
+            .flat_map(|k| (0..n0).flat_map(move |i| (0..n1).map(move |j| (i, j, k))))
+            .map(|(i, j, k)| at(i, j, k))
+            .collect();
+        assert_eq!(p, want);
+
+        let v = t.narrow(1, 5, 40).unwrap().narrow(2, 3, 100).unwrap();
+        let got = v.contiguous().unwrap().to_vec::<f32>().unwrap();
+        let want: Vec<f32> = (0..n0)
+            .flat_map(|i| (5..45).flat_map(move |j| (3..103).map(move |k| (i, j, k))))
+            .map(|(i, j, k)| at(i, j, k))
+            .collect();
+        assert_eq!(got, want);
+
+        let row = Tensor::from_slice(&data[..n2], vec![1, n2], Device::Cpu).unwrap();
+        let e = row.expand([300, n2]).unwrap().contiguous().unwrap().to_vec::<f32>().unwrap();
+        assert!(e.chunks(n2).all(|r| r == &data[..n2]));
     }
 
     #[test]
