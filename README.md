@@ -72,12 +72,13 @@ is in [CHANGELOG.md](CHANGELOG.md).
 - **CUDA via dlopen**: driver API (`libcuda.so.1`), cuBLAS (`libcublas.so`),
   NVRTC-compiled kernels, a GPU memory pool. Not run yet.
 - **Data utilities**: `Dataset`, `DataLoader`, samplers, transforms.
-- **Tests** (clean clone of `ferrum-0.5.0` at commit 76afac4, `cargo test
+- **Tests** (clean clone of `ferrum-0.5.0` at commit 179268a, `cargo test
   --workspace --locked --no-fail-fast`, Linux x86_64, no GPU, 2026-12-06):
-  **291 passed, 0 failed, 28 ignored, 19 GPU-skipped.** The 28 ignored are doc
-  examples marked `ignore`. The 19 GPU-skipped are `ferrum-cuda` unit tests
-  that return early when no CUDA device is found: libtest reports them as
-  `ok`, so its own total is 310 passed, but they test nothing without a GPU.
+  **295 passed, 0 failed, 28 ignored, 19 GPU-skipped**, the same with Rust
+  1.100.1 and with the minimum, 1.83.0. The 28 ignored are doc examples
+  marked `ignore`. The 19 GPU-skipped are `ferrum-cuda` unit tests that
+  return early when no CUDA device is found: libtest reports them as `ok`, so
+  its own total is 314 passed, but they test nothing without a GPU.
 
 ## Known Limitations
 
@@ -123,13 +124,16 @@ Read this before choosing FERRUM for anything real:
    bit-exact round trip of f32 and I64 tensors, identical bytes for identical
    contents, and the resume test of the Shakespeare trainer. F64, F16, BF16,
    I32, U8 and Bool tensors are not tested.
-8. **Untested configurations.** The `ferrum-0.4.0` branch was tested with
+8. **Untested configurations.** The `ferrum-0.5.0` branch was tested with
    `cargo test --workspace` (debug profile, default features) on Linux x86_64
    with Rust 1.100.1 and with the minimum, Rust 1.83, and with
-   `cargo test -p ferrum-core --no-default-features`. Not tested:
-   - any GPU, and the `cudarc` feature of `ferrum-cuda`;
-   - the `openblas` and `simd` features of `ferrum-ops`, `metal`, and the
-     `nccl`/`gloo`/`mpi` features of `ferrum-distributed`;
+   `cargo test -p ferrum-core --no-default-features` (82 passed). It was
+   built, all targets, with the `metal`, `simd`, `openblas`, `gloo` and `mpi`
+   features. Not tested:
+   - any GPU, and the `cudarc` feature of `ferrum-cuda` (does not compile, #10);
+   - what the `openblas` and `simd` features of `ferrum-ops`, `metal`, and
+     the `gloo`/`mpi` features of `ferrum-distributed` do (built only), and
+     the `nccl` feature (does not compile, #10);
    - macOS, Windows, and non-x86_64 targets;
    - `cargo test --release`;
    - multi-process distributed training;

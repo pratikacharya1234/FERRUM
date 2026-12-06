@@ -47,6 +47,8 @@ and sees the same batches. It also makes CPU training 3.4× faster.
   elapsed; validation and train-eval loss every 100 steps), checkpoints,
   `--stop-at` / `--resume`, and a text sample at the end. The README gives
   the command, the expected loss and the runtime.
+- The workspace and every crate are at version 0.5.0 (0.4.0 was released
+  with the version still at 0.3.0).
 
 ### Tests
 
@@ -59,10 +61,13 @@ and sees the same batches. It also makes CPU training 3.4× faster.
   identical bytes for identical checkpoints.
 - `ferrum-autograd/tests/deterministic_backward.rs`, and unit tests for the
   tokenizer, split, sampler and the new elementwise kernel.
+- `ferrum-examples/tests/metrics_and_sample.rs`: every `metrics.jsonl` line
+  is one JSON object with exactly the documented fields (non-finite values
+  are written as `null`, so a diverged run still parses), and `sample` gives
+  the same text for the same model and seed.
 - Over a full 2000-step run the FERRUM and PyTorch validation losses differ
-  by at most 0.017 (1.5321 and 1.5412 at the end). The metrics file, the
-  validation loop and the sample are checked by that run, not by an
-  automated test.
+  by at most 0.017 (1.5321 and 1.5412 at the end). The validation loss itself
+  is checked against PyTorch only by that run.
 
 ### Performance
 
