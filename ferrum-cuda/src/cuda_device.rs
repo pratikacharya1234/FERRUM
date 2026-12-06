@@ -687,6 +687,40 @@ impl Default for CudaDeviceManager {
 
 // ── Tests ─────────────────────────────────────────────────────────────
 
+/// Device access for GPU unit tests.
+///
+/// Without a GPU these tests return early, and libtest reports them as `ok`.
+/// Set `FERRUM_REQUIRE_GPU=1` (as `colab_gpu_check.sh` does) to make every
+/// such early return a panic instead, so a GPU run cannot pass by skipping.
+#[cfg(test)]
+pub(crate) mod test_gpu {
+    use super::{init_cuda, CudaDevice};
+    use std::fmt::Display;
+
+    /// True when `FERRUM_REQUIRE_GPU=1`.
+    pub(crate) fn required() -> bool {
+        std::env::var("FERRUM_REQUIRE_GPU").map(|v| v == "1").unwrap_or(false)
+    }
+
+    /// `Ok(v)` gives `Some(v)`. `Err` panics when [`required`], else gives
+    /// `None` so the caller can return early.
+    pub(crate) fn ok_or_skip<T, E: Display>(r: Result<T, E>, what: &str) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) if required() => panic!("FERRUM_REQUIRE_GPU=1 but {what} failed: {e}"),
+            Err(e) => {
+                eprintln!("GPU-SKIP {what}: {e}");
+                None
+            }
+        }
+    }
+
+    /// CUDA device 0, through [`ok_or_skip`].
+    pub(crate) fn device() -> Option<CudaDevice> {
+        ok_or_skip(init_cuda().and_then(|_| CudaDevice::new(0)), "CUDA device 0")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,12 +741,8 @@ mod tests {
 
     #[test]
     fn test_device_creation_when_available() {
-        if let Ok(count) = get_device_count() {
-            if count > 0 {
-                let device = CudaDevice::new(0).unwrap();
-                assert_eq!(device.id(), 0);
-                assert!(!device.name().is_empty());
-            }
-        }
+        let Some(device) = test_gpu::device() else { return };
+        assert_eq!(device.id(), 0);
+        assert!(!device.name().is_empty());
     }
 }

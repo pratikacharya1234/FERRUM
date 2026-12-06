@@ -760,82 +760,79 @@ pub fn kernel_launch_available() -> bool {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use crate::cuda_device::CudaDevice;
     use crate::cuda_memory::CudaBuffer;
 
     #[test]
     fn test_binary_kernel_when_gpu_available() {
-        if let Ok(device) = CudaDevice::new(0) {
-            let device = Arc::new(device);
-            if !kernel_launch_available() {
-                return;
-            }
-            let n = 16u32;
-            let size = (n * 4) as usize;
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        if crate::cuda_device::test_gpu::ok_or_skip(get_kernel(BINARY_KERNEL), "NVRTC kernel compile").is_none() {
+            return;
+        }
+        let n = 16u32;
+        let size = (n * 4) as usize;
 
-            let mut a_buf = CudaBuffer::new(device.clone(), size).unwrap();
-            let mut b_buf = CudaBuffer::new(device.clone(), size).unwrap();
-            let out_buf = CudaBuffer::new(device.clone(), size).unwrap();
+        let mut a_buf = CudaBuffer::new(device.clone(), size).unwrap();
+        let mut b_buf = CudaBuffer::new(device.clone(), size).unwrap();
+        let out_buf = CudaBuffer::new(device.clone(), size).unwrap();
 
-            let a_data: Vec<f32> = (0..n).map(|i| i as f32 * 2.0).collect();
-            let b_data: Vec<f32> = (0..n).map(|i| i as f32 * 3.0).collect();
-            let a_bytes = unsafe {
-                std::slice::from_raw_parts(a_data.as_ptr() as *const u8, size)
-            };
-            let b_bytes = unsafe {
-                std::slice::from_raw_parts(b_data.as_ptr() as *const u8, size)
-            };
-            a_buf.copy_from_host(a_bytes).unwrap();
-            b_buf.copy_from_host(b_bytes).unwrap();
+        let a_data: Vec<f32> = (0..n).map(|i| i as f32 * 2.0).collect();
+        let b_data: Vec<f32> = (0..n).map(|i| i as f32 * 3.0).collect();
+        let a_bytes = unsafe {
+            std::slice::from_raw_parts(a_data.as_ptr() as *const u8, size)
+        };
+        let b_bytes = unsafe {
+            std::slice::from_raw_parts(b_data.as_ptr() as *const u8, size)
+        };
+        a_buf.copy_from_host(a_bytes).unwrap();
+        b_buf.copy_from_host(b_bytes).unwrap();
 
-            launch_binary(a_buf.ptr(), b_buf.ptr(), out_buf.ptr(), 0, n).unwrap();
-            device.synchronize().unwrap();
+        launch_binary(a_buf.ptr(), b_buf.ptr(), out_buf.ptr(), 0, n).unwrap();
+        device.synchronize().unwrap();
 
-            let mut result = vec![0u8; size];
-            out_buf.copy_to_host(&mut result).unwrap();
-            let result_f32 = unsafe {
-                std::slice::from_raw_parts(result.as_ptr() as *const f32, n as usize)
-            };
+        let mut result = vec![0u8; size];
+        out_buf.copy_to_host(&mut result).unwrap();
+        let result_f32 = unsafe {
+            std::slice::from_raw_parts(result.as_ptr() as *const f32, n as usize)
+        };
 
-            for i in 0..n as usize {
-                let expected = a_data[i] + b_data[i];
-                assert!((result_f32[i] - expected).abs() < 0.01,
-                    "Element {i}: expected {expected}, got {}", result_f32[i]);
-            }
+        for i in 0..n as usize {
+            let expected = a_data[i] + b_data[i];
+            assert!((result_f32[i] - expected).abs() < 0.01,
+                "Element {i}: expected {expected}, got {}", result_f32[i]);
         }
     }
 
     #[test]
     fn test_reduce_sum_kernel_when_gpu_available() {
-        if let Ok(device) = CudaDevice::new(0) {
-            let device = Arc::new(device);
-            if !kernel_launch_available() {
-                return;
-            }
-            // Deliberately larger than one block (256) to exercise the
-            // grid-stride accumulation.
-            let n = 1000u32;
-            let size = (n * 4) as usize;
-
-            let mut in_buf = CudaBuffer::new(device.clone(), size).unwrap();
-            let out_buf = CudaBuffer::new(device.clone(), 4).unwrap();
-
-            let data: Vec<f32> = (0..n).map(|i| i as f32).collect();
-            let bytes = unsafe {
-                std::slice::from_raw_parts(data.as_ptr() as *const u8, size)
-            };
-            in_buf.copy_from_host(bytes).unwrap();
-
-            launch_reduce_sum(in_buf.ptr(), out_buf.ptr(), n).unwrap();
-            device.synchronize().unwrap();
-
-            let mut result = vec![0u8; 4];
-            out_buf.copy_to_host(&mut result).unwrap();
-            let sum = f32::from_le_bytes([result[0], result[1], result[2], result[3]]);
-
-            let expected: f32 = data.iter().sum();
-            assert!((sum - expected).abs() / expected < 1e-4,
-                "expected {expected}, got {sum}");
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        if crate::cuda_device::test_gpu::ok_or_skip(get_kernel(BINARY_KERNEL), "NVRTC kernel compile").is_none() {
+            return;
         }
+        // Deliberately larger than one block (256) to exercise the
+        // grid-stride accumulation.
+        let n = 1000u32;
+        let size = (n * 4) as usize;
+
+        let mut in_buf = CudaBuffer::new(device.clone(), size).unwrap();
+        let out_buf = CudaBuffer::new(device.clone(), 4).unwrap();
+
+        let data: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, size)
+        };
+        in_buf.copy_from_host(bytes).unwrap();
+
+        launch_reduce_sum(in_buf.ptr(), out_buf.ptr(), n).unwrap();
+        device.synchronize().unwrap();
+
+        let mut result = vec![0u8; 4];
+        out_buf.copy_to_host(&mut result).unwrap();
+        let sum = f32::from_le_bytes([result[0], result[1], result[2], result[3]]);
+
+        let expected: f32 = data.iter().sum();
+        assert!((sum - expected).abs() / expected < 1e-4,
+            "expected {expected}, got {sum}");
     }
 }

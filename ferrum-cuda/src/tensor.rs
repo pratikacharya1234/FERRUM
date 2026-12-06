@@ -436,25 +436,21 @@ mod tests {
 
     #[test]
     fn test_tensor_creation() {
-        use crate::cuda_device::init_cuda;
-        if init_cuda().is_ok() {
-            let device = Arc::new(CudaDevice::new(0).unwrap());
-            let tensor = CudaTensor::zeros(device, &[2, 3], 4).unwrap();
-            assert_eq!(tensor.shape(), &[2, 3]);
-            assert_eq!(tensor.numel(), 6);
-        }
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let tensor = CudaTensor::zeros(device, &[2, 3], 4).unwrap();
+        assert_eq!(tensor.shape(), &[2, 3]);
+        assert_eq!(tensor.numel(), 6);
     }
 
     #[test]
     fn test_tensor_from_host() {
-        use crate::cuda_device::init_cuda;
-        if init_cuda().is_ok() {
-            let device = Arc::new(CudaDevice::new(0).unwrap());
-            let data = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-            let tensor = CudaTensor::from_f32(device, &[2, 3], &data).unwrap();
-            let result = tensor.to_f32().unwrap();
-            assert_eq!(result, data);
-        }
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let data = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let tensor = CudaTensor::from_f32(device, &[2, 3], &data).unwrap();
+        let result = tensor.to_f32().unwrap();
+        assert_eq!(result, data);
     }
 
     #[test]

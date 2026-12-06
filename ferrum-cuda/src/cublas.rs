@@ -503,67 +503,60 @@ pub fn cublas_matmul_f16(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cuda_device::init_cuda;
     use crate::cuda_memory::CudaBuffer;
     use std::sync::Arc;
 
     #[test]
     fn test_cublas_handle_creation() {
-        if init_cuda().is_ok() {
-            if let Ok(device) = CudaDevice::new(0) {
-                let device = Arc::new(device);
-                let handle = CublasHandle::new(device).unwrap();
-                assert!(!handle.handle().is_null());
-            }
-        }
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let handle = CublasHandle::new(device).unwrap();
+        assert!(!handle.handle().is_null());
     }
 
     #[test]
     fn test_cublas_sgemm_when_gpu_available() {
-        if init_cuda().is_ok() {
-            if let Ok(device) = CudaDevice::new(0) {
-                let device = Arc::new(device);
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
 
-                // A = [1, 2; 3, 4] (2×2)
-                let a_data: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
-                // B = [5, 6; 7, 8] (2×2)
-                let b_data: Vec<f32> = vec![5.0, 6.0, 7.0, 8.0];
-                // Expected C = A*B = [19, 22; 43, 50]
+        // A = [1, 2; 3, 4] (2×2)
+        let a_data: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+        // B = [5, 6; 7, 8] (2×2)
+        let b_data: Vec<f32> = vec![5.0, 6.0, 7.0, 8.0];
+        // Expected C = A*B = [19, 22; 43, 50]
 
-                let mut a_buf = CudaBuffer::new(device.clone(), 4 * 4).unwrap();
-                let mut b_buf = CudaBuffer::new(device.clone(), 4 * 4).unwrap();
-                let mut c_buf = CudaBuffer::new(device.clone(), 4 * 4).unwrap();
+        let mut a_buf = CudaBuffer::new(device.clone(), 4 * 4).unwrap();
+        let mut b_buf = CudaBuffer::new(device.clone(), 4 * 4).unwrap();
+        let mut c_buf = CudaBuffer::new(device.clone(), 4 * 4).unwrap();
 
-                // Convert f32 to bytes for copy
-                let a_bytes: Vec<u8> = a_data.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let b_bytes: Vec<u8> = b_data.iter().flat_map(|x| x.to_le_bytes()).collect();
-                a_buf.copy_from_host(&a_bytes).unwrap();
-                b_buf.copy_from_host(&b_bytes).unwrap();
+        // Convert f32 to bytes for copy
+        let a_bytes: Vec<u8> = a_data.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = b_data.iter().flat_map(|x| x.to_le_bytes()).collect();
+        a_buf.copy_from_host(&a_bytes).unwrap();
+        b_buf.copy_from_host(&b_bytes).unwrap();
 
-                let handle = CublasHandle::new(device.clone()).unwrap();
-                handle.sgemm(
-                    false, false,
-                    2, 2, 2,
-                    1.0,
-                    a_buf.ptr(), 2,
-                    b_buf.ptr(), 2,
-                    0.0,
-                    c_buf.ptr(), 2,
-                ).unwrap();
+        let handle = CublasHandle::new(device.clone()).unwrap();
+        handle.sgemm(
+            false, false,
+            2, 2, 2,
+            1.0,
+            a_buf.ptr(), 2,
+            b_buf.ptr(), 2,
+            0.0,
+            c_buf.ptr(), 2,
+        ).unwrap();
 
-                let mut c_bytes = vec![0u8; 16];
-                c_buf.copy_to_host(&mut c_bytes).unwrap();
-                let mut c_data = Vec::with_capacity(4);
-                for i in 0..4 {
-                    let bytes = [c_bytes[i*4], c_bytes[i*4+1], c_bytes[i*4+2], c_bytes[i*4+3]];
-                    c_data.push(f32::from_le_bytes(bytes));
-                }
-
-                assert!((c_data[0] - 19.0).abs() < 0.01);
-                assert!((c_data[1] - 22.0).abs() < 0.01);
-                assert!((c_data[2] - 43.0).abs() < 0.01);
-                assert!((c_data[3] - 50.0).abs() < 0.01);
-            }
+        let mut c_bytes = vec![0u8; 16];
+        c_buf.copy_to_host(&mut c_bytes).unwrap();
+        let mut c_data = Vec::with_capacity(4);
+        for i in 0..4 {
+            let bytes = [c_bytes[i*4], c_bytes[i*4+1], c_bytes[i*4+2], c_bytes[i*4+3]];
+            c_data.push(f32::from_le_bytes(bytes));
         }
+
+        assert!((c_data[0] - 19.0).abs() < 0.01);
+        assert!((c_data[1] - 22.0).abs() < 0.01);
+        assert!((c_data[2] - 43.0).abs() < 0.01);
+        assert!((c_data[3] - 50.0).abs() < 0.01);
     }
 }

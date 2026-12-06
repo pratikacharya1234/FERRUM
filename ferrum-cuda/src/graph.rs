@@ -255,49 +255,42 @@ mod tests {
 
     #[test]
     fn test_graph_capture_and_launch() {
-        use crate::cuda_device::init_cuda;
         use crate::cuda_memory::CudaBuffer;
 
-        if init_cuda().is_ok() {
-            if let Ok(device) = CudaDevice::new(0) {
-                let device = Arc::new(device);
-                let stream = CudaStream::new(device.clone()).unwrap();
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let stream = CudaStream::new(device.clone()).unwrap();
 
-                // Capture a simple memory operation
-                let mut buf = CudaBuffer::new(device.clone(), 1024).unwrap();
-                let data = vec![1.0f32; 256];
-                let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+        // Capture a simple memory operation
+        let mut buf = CudaBuffer::new(device.clone(), 1024).unwrap();
+        let data = vec![1.0f32; 256];
+        let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
 
-                let graph = CudaGraph::capture(&device, &stream, || {
-                    let _ = buf.copy_from_host(&bytes);
-                });
+        let graph = CudaGraph::capture(&device, &stream, || {
+            let _ = buf.copy_from_host(&bytes);
+        });
 
-                if let Ok(graph) = graph {
-                    // Launch should succeed
-                    assert!(graph.launch(&stream).is_ok());
-                    assert!(stream.synchronize().is_ok());
-                }
-            }
-        }
+        let Some(graph) = crate::cuda_device::test_gpu::ok_or_skip(graph, "CudaGraph::capture") else {
+            return;
+        };
+        assert!(graph.launch(&stream).is_ok());
+        assert!(stream.synchronize().is_ok());
     }
 
     #[test]
     fn test_graph_runner() {
-        use crate::cuda_device::init_cuda;
         use crate::cuda_memory::CudaBuffer;
 
-        if init_cuda().is_ok() {
-            if let Ok(device) = CudaDevice::new(0) {
-                let device = Arc::new(device);
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
 
-                let runner = GraphRunner::capture(&device, || {
-                    // Empty capture
-                });
+        let runner = GraphRunner::capture(&device, || {
+            // Empty capture
+        });
 
-                if let Ok(runner) = runner {
-                    assert!(runner.launch().is_ok());
-                }
-            }
-        }
+        let Some(runner) = crate::cuda_device::test_gpu::ok_or_skip(runner, "GraphRunner::capture") else {
+            return;
+        };
+        assert!(runner.launch().is_ok());
     }
 }

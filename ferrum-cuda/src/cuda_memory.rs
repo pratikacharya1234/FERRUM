@@ -357,35 +357,28 @@ impl MemoryPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cuda_device::init_cuda;
 
     #[test]
     fn test_buffer_allocation_when_gpu_available() {
         // This test only runs when a GPU is present
-        if init_cuda().is_ok() {
-            if let Ok(device) = CudaDevice::new(0) {
-                let device = Arc::new(device);
-                let buffer = CudaBuffer::new(device, 1024).unwrap();
-                assert_eq!(buffer.size(), 1024);
-            }
-        }
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let buffer = CudaBuffer::new(device, 1024).unwrap();
+        assert_eq!(buffer.size(), 1024);
     }
 
     #[test]
     fn test_host_device_copy_when_gpu_available() {
-        if init_cuda().is_ok() {
-            if let Ok(device) = CudaDevice::new(0) {
-                let device = Arc::new(device);
-                let mut buffer = CudaBuffer::new(device, 1024).unwrap();
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let mut buffer = CudaBuffer::new(device, 1024).unwrap();
 
-                let data: Vec<u8> = (0..1024).map(|i| (i % 256) as u8).collect();
-                buffer.copy_from_host(&data).unwrap();
+        let data: Vec<u8> = (0..1024).map(|i| (i % 256) as u8).collect();
+        buffer.copy_from_host(&data).unwrap();
 
-                let mut result = vec![0u8; 1024];
-                buffer.copy_to_host(&mut result).unwrap();
+        let mut result = vec![0u8; 1024];
+        buffer.copy_to_host(&mut result).unwrap();
 
-                assert_eq!(data, result);
-            }
-        }
+        assert_eq!(data, result);
     }
 }
