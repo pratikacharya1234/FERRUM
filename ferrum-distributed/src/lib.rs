@@ -57,14 +57,29 @@ static DEFAULT_GROUP: Mutex<Option<Arc<ProcessGroup>>> = Mutex::new(None);
 /// * `backend` - Communication backend to use
 /// * `rank` - Rank of this process
 /// * `world_size` - Total number of processes
+///
+/// If creating the group fails, the default group stays uninitialized and a
+/// later call can try again.
 pub fn init_process_group(backend: Backend, rank: usize, world_size: usize) -> Result<Arc<ProcessGroup>> {
+    // Holding the group lock for the whole call makes the flag and the group
+    // change together, so a concurrent init or destroy cannot see one without
+    // the other.
+    let mut default_group = DEFAULT_GROUP.lock();
     if INITIALIZED.swap(true, Ordering::SeqCst) {
         return Err(DistributedError::AlreadyInitialized);
     }
 
-    let pg = Arc::new(ProcessGroup::new(backend, rank, world_size)?);
-    *DEFAULT_GROUP.lock() = Some(pg.clone());
-    Ok(pg)
+    match ProcessGroup::new(backend, rank, world_size) {
+        Ok(pg) => {
+            let pg = Arc::new(pg);
+            *default_group = Some(pg.clone());
+            Ok(pg)
+        }
+        Err(e) => {
+            INITIALIZED.store(false, Ordering::SeqCst);
+            Err(e)
+        }
+    }
 }
 
 /// Initialize process group from environment variables.
@@ -106,7 +121,8 @@ pub fn is_initialized() -> bool {
 
 /// Destroy the default process group and cleanup.
 pub fn destroy_process_group() {
-    *DEFAULT_GROUP.lock() = None;
+    let mut default_group = DEFAULT_GROUP.lock();
+    *default_group = None;
     INITIALIZED.store(false, Ordering::SeqCst);
 }
 
@@ -138,8 +154,13 @@ pub fn barrier() -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The default process group is process-wide state and cargo runs tests
+    /// in parallel threads, so every test that touches it holds this lock.
+    pub(crate) static GLOBAL_STATE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_init_destroy() {
+        let _guard = GLOBAL_STATE.lock();
         // Clean state
         destroy_process_group();
         
@@ -156,6 +177,7 @@ mod tests {
 
     #[test]
     fn test_get_rank_world_size() {
+        let _guard = GLOBAL_STATE.lock();
         destroy_process_group();
         
         assert_eq!(get_rank(), 0);
@@ -167,5 +189,29 @@ mod tests {
         assert_eq!(get_world_size(), 4);
         
         destroy_process_group();
+    }
+
+    #[test]
+    fn failed_init_leaves_group_uninitialized() {
+        let _guard = GLOBAL_STATE.lock();
+        destroy_process_group();
+
+        // rank >= world_size makes ProcessGroup::new fail.
+        let err = init_process_group(Backend::Gloo, 4, 4).err().expect("rank 4 of 4 must fail");
+        assert!(matches!(err, DistributedError::InvalidRank(4, 4)), "{err:?}");
+        assert!(!is_initialized());
+        assert!(get_world().is_none());
+
+        // The failure must not block a later, valid init.
+        let pg = init_process_group(Backend::Gloo, 1, 2).unwrap();
+        assert!(is_initialized());
+        assert_eq!(pg.rank(), 1);
+        assert!(matches!(
+            init_process_group(Backend::Gloo, 0, 2).err().expect("second init must fail"),
+            DistributedError::AlreadyInitialized
+        ));
+
+        destroy_process_group();
+        assert!(!is_initialized());
     }
 }

@@ -1,4 +1,4 @@
-"""PyTorch (CPU, float32) references for the backward of GELU (exact erf), softmax,
+"""PyTorch (CPU, float32) references for the backward of GELU (exact erf), SiLU, softmax,
 log_softmax, dropout (fixed mask) and the L1 losses.
 
 Run from the repo root:
@@ -36,6 +36,7 @@ def t(v):
 
 ELEMENTWISE = {
     "gelu": F.gelu,  # approximate="none": exact erf
+    "silu": F.silu,
     "softmax_last": lambda x: torch.softmax(x, dim=-1),
     "softmax_dim0": lambda x: torch.softmax(x, dim=0),
     "log_softmax": lambda x: torch.log_softmax(x, dim=-1),

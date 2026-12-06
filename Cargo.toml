@@ -20,7 +20,7 @@ edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/pratikacharya1234/FERRUM"
 authors = ["Pratik Acharya <pratikacharya1234@github.com>"]
-rust-version = "1.75"
+rust-version = "1.83"
 
 [workspace.dependencies]
 # Internal crates

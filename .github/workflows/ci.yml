@@ -29,6 +29,26 @@ jobs:
       - name: XOR training (autograd, must converge)
         run: cargo test --locked -p ferrum-examples --test xor_train
 
+      - name: ferrum-core without default features (no CUDA code)
+        run: |
+          cargo build --locked -p ferrum-core --no-default-features
+          cargo test --locked -p ferrum-core --no-default-features
+
+  msrv:
+    name: Minimum Rust version (1.83)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Keep in step with rust-version in Cargo.toml.
+      - uses: dtolnay/rust-toolchain@1.83
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (all targets, locked)
+        run: cargo build --workspace --all-targets --locked
+
+      - name: Test (workspace)
+        run: cargo test --workspace --locked --no-fail-fast
+
   reference-fixtures:
     name: PyTorch reference fixtures reproduce
     runs-on: ubuntu-latest

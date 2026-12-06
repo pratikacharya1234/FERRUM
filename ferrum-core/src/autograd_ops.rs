@@ -341,7 +341,10 @@ impl BackwardFn for DivBackward {
     }
 }
 
-/// Matrix multiplication backward.
+/// Matrix multiplication backward, for operands with at least 2 dimensions
+/// (`Tensor::matmul` promotes 1-D operands before recording):
+/// `grad_a = grad @ bᵀ`, `grad_b = aᵀ @ grad` (transposing the last two dims),
+/// each summed over the batch dimensions its operand was broadcast along.
 #[derive(Clone)]
 pub struct MatMulBackward;
 
@@ -350,9 +353,12 @@ impl BackwardFn for MatMulBackward {
     
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
         let (a, b) = (&saved[0], &saved[1]);
-        let grad_a = grad_output.matmul(&b.t()?)?;
-        let grad_b = a.t()?.matmul(grad_output)?;
-        Ok(vec![Some(grad_a), Some(grad_b)])
+        let grad_a = grad_output.matmul(&b.transpose(-1, -2)?)?;
+        let grad_b = a.transpose(-1, -2)?.matmul(grad_output)?;
+        Ok(vec![
+            Some(reduce_to_shape(&grad_a, a.shape_obj())?),
+            Some(reduce_to_shape(&grad_b, b.shape_obj())?),
+        ])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
@@ -806,6 +812,128 @@ pub fn record_softmax(input: &Tensor, out: Tensor, dim: usize) -> Result<Tensor>
         &[input],
         out.autograd_id(),
         vec![out.detach()],
+    );
+    Ok(out)
+}
+
+/// Log-softmax backward along `dim`, from the saved output `y = log_softmax(x)`:
+/// `grad_x = grad_y - exp(y) * sum(grad_y, dim)`.
+///
+/// `exp(y)` is the softmax, recovered without dividing by anything, so the
+/// gradient stays finite even where the softmax underflows to 0.
+#[derive(Clone)]
+pub struct LogSoftmaxBackward {
+    pub dim: i64,
+}
+
+impl BackwardFn for LogSoftmaxBackward {
+    fn name(&self) -> &'static str { "log_softmax_backward" }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        let softmax = saved[0].exp()?;
+        let total = grad_output.sum_dim(self.dim, true)?;
+        let grad = grad_output.sub(&softmax.mul(&total)?)?;
+        Ok(vec![Some(grad)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record a log-softmax along `dim` (non-negative) whose output `out` was
+/// computed on the host. Returns `out` unchanged when no gradient is needed.
+pub fn record_log_softmax(input: &Tensor, out: Tensor, dim: usize) -> Result<Tensor> {
+    if !(is_autograd_enabled() && input.requires_grad()) {
+        return Ok(out);
+    }
+    let out = out.into_op_output();
+    record_operation(
+        Box::new(LogSoftmaxBackward { dim: dim as i64 }),
+        &[input],
+        out.autograd_id(),
+        vec![out.detach()],
+    );
+    Ok(out)
+}
+
+/// Embedding backward: scatter-add each output row's gradient into the row of
+/// the weight it was looked up from. Rows never looked up, and the padding row,
+/// get a zero gradient (as in PyTorch).
+#[derive(Clone)]
+pub struct EmbeddingBackward {
+    /// Row of the weight used for each output row, in output order.
+    pub indices: Arc<Vec<usize>>,
+    pub num_embeddings: usize,
+    pub embedding_dim: usize,
+    pub padding_idx: Option<usize>,
+}
+
+impl EmbeddingBackward {
+    fn scatter<T: Copy + Default + std::ops::AddAssign>(&self, grad: &[T]) -> Vec<T> {
+        let dim = self.embedding_dim;
+        let mut out = vec![T::default(); self.num_embeddings * dim];
+        for (row, &idx) in self.indices.iter().enumerate() {
+            if self.padding_idx == Some(idx) {
+                continue;
+            }
+            let dst = &mut out[idx * dim..(idx + 1) * dim];
+            for (d, &g) in dst.iter_mut().zip(&grad[row * dim..(row + 1) * dim]) {
+                *d += g;
+            }
+        }
+        out
+    }
+}
+
+impl BackwardFn for EmbeddingBackward {
+    fn name(&self) -> &'static str { "embedding_backward" }
+
+    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        let shape = [self.num_embeddings, self.embedding_dim];
+        let grad = match grad_output.dtype() {
+            crate::DType::F32 => {
+                Tensor::from_slice(&self.scatter(&grad_output.to_vec::<f32>()?), shape, grad_output.device())?
+            }
+            crate::DType::F64 => {
+                Tensor::from_slice(&self.scatter(&grad_output.to_vec::<f64>()?), shape, grad_output.device())?
+            }
+            dtype => {
+                return Err(crate::FerrumError::UnsupportedDType { operation: "embedding_backward", dtype })
+            }
+        };
+        Ok(vec![Some(grad)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record an embedding lookup whose output `out` (shape `[*indices, dim]`) was
+/// gathered on the host from `weight` (`[num_embeddings, dim]`). Returns `out`
+/// unchanged when the weight needs no gradient.
+pub fn record_embedding(
+    weight: &Tensor,
+    out: Tensor,
+    indices: Vec<usize>,
+    padding_idx: Option<usize>,
+) -> Result<Tensor> {
+    if !(is_autograd_enabled() && weight.requires_grad()) {
+        return Ok(out);
+    }
+    let shape = weight.shape();
+    let out = out.into_op_output();
+    record_operation(
+        Box::new(EmbeddingBackward {
+            indices: Arc::new(indices),
+            num_embeddings: shape[0],
+            embedding_dim: shape[1],
+            padding_idx,
+        }),
+        &[weight],
+        out.autograd_id(),
+        vec![],
     );
     Ok(out)
 }

@@ -32,6 +32,7 @@ pub mod device;
 pub mod dtype;
 pub mod error;
 pub mod gpu;
+pub mod matmul_kernel;
 pub mod memory_format;
 pub mod shape;
 pub mod storage;
