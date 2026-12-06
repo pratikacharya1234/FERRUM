@@ -2140,7 +2140,9 @@ impl Tensor {
 
         // Calculate broadcast shape
         let result_shape = Shape::broadcast(&self.shape, &other.shape)?;
-        let mut result = Self::zeros(result_shape.clone(), self.dtype, self.device);
+        // SAFETY: broadcast_binary_op writes every output element before
+        // anything reads it (an unsupported dtype returns before any read).
+        let mut result = unsafe { Self::uninit(result_shape.clone(), self.dtype, self.device) };
 
         // Get contiguous data
         let a = self.contiguous()?;
@@ -2224,7 +2226,9 @@ impl Tensor {
             return Ok(result);
         }
 
-        let mut result = Self::zeros(self.shape.clone(), self.dtype, self.device);
+        // SAFETY: the loops below write every output element (the source
+        // holds at least as many) before anything reads it.
+        let mut result = unsafe { Self::uninit(self.shape.clone(), self.dtype, self.device) };
         let contiguous = self.contiguous()?;
 
         match self.dtype {
@@ -3276,7 +3280,9 @@ impl Tensor {
 
         let mut out_shape = batch;
         out_shape.extend([m, n]);
-        let mut result = Self::zeros(out_shape, self.dtype, self.device);
+        // SAFETY: batched_gemm overwrites the whole output (gemm with
+        // read_dst = false, or a fill when k = 0) and never reads it first.
+        let mut result = unsafe { Self::uninit(out_shape, self.dtype, self.device) };
 
         fn run<T: crate::matmul_kernel::GemmScalar + bytemuck::Pod>(
             a: &Tensor,
