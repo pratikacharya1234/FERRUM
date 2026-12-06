@@ -3,7 +3,117 @@
 All notable changes to FERRUM. Versions follow [SemVer](https://semver.org/);
 while the version is 0.x, a minor release may break the API.
 
-## Unreleased (0.4.0)
+## Unreleased (0.5.0)
+
+This release trains a small language model end to end on the CPU: a
+1M-parameter character-level decoder on Tiny Shakespeare, with checkpoints
+that resume bit-for-bit and a PyTorch twin that starts from the same weights
+and sees the same batches. It also makes CPU training 3.4× faster.
+
+### Changed behaviour
+
+- **Gradients are bit-reproducible.** The autograd engine visited nodes in
+  `HashMap` order, so when several gradients reached one tensor (residual
+  streams, shared weights) they were summed in a different order on each
+  backward. Nodes are now visited in creation order. Gradients can differ
+  from 0.4.0 in the last bits; the same program now gives the same bits on
+  every run.
+- **`ferrum-serialize` writes tensors in name order**, so saving equal
+  contents twice gives identical files. The encoding is unchanged and older
+  files still load.
+
+### Added
+
+- `ferrum-data::text`: a `Tokenizer` trait and `CharTokenizer` (sorted
+  character vocabulary; unknown characters and ids are errors),
+  `split_by_position` (first fraction trains, the rest validates),
+  `SplitMix64`, and `WindowSampler`, the data loader for language modelling:
+  random `[batch, seq]` input/target windows from a seed, resumable through
+  `rng_state` / `set_rng_state`.
+- `ferrum-optim`: `AdamW` (alias of `Adam`, whose weight decay is already
+  decoupled) with `state()` / `load_state()`; `clip::clip_grad_norm_`,
+  `clip_grad_value_` and `grad_norm`, which change `param.grad()` in place as
+  `torch.nn.utils` does; `WarmupCosineLR` (linear warmup, cosine to `min_lr`,
+  the same as PyTorch's `SequentialLR(LinearLR, CosineAnnealingLR)`).
+- `ferrum-serialize`: training checkpoints (`Checkpoint { tensors, scalars }`)
+  with named `u64` scalars, written to `<path>.tmp` and renamed into place.
+- `ferrum-examples::lm`: a tiny decoder LM (RMSNorm, RoPE causal attention,
+  SwiGLU) and a `Trainer` with AdamW, clipping, the warmup-cosine schedule,
+  fixed-window validation, checkpoint save/resume (weights, AdamW moments,
+  step, sampler state, config and vocabulary, all checked on resume) and
+  temperature sampling.
+- `examples/train_shakespeare.rs` and its PyTorch twin `train_shakespeare.py`:
+  per-step JSON metrics (`metrics.jsonl`: loss, lr, grad_norm, tokens/s,
+  elapsed; validation and train-eval loss every 100 steps), checkpoints,
+  `--stop-at` / `--resume`, and a text sample at the end. The README gives
+  the command, the expected loss and the runtime.
+- The workspace and every crate are at version 0.5.0 (0.4.0 was released
+  with the version still at 0.3.0).
+
+### Tests
+
+- Against PyTorch (`ferrum-optim/tests/train_step_reference.rs`): AdamW over 8
+  steps, gradient clipping, the learning-rate schedule, and 12 steps of all
+  three together; worst relative error 2.4e-7.
+- Exact resume: `ferrum-examples/tests/checkpoint_resume.rs` (8 straight steps
+  equal 4 + save + resume + 4 in loss bits, weights and validation loss), the
+  optimizer state round trip, a bit-exact checkpoint round trip, and
+  identical bytes for identical checkpoints.
+- `ferrum-autograd/tests/deterministic_backward.rs`, and unit tests for the
+  tokenizer, split, sampler and the new elementwise kernel.
+- `ferrum-examples/tests/metrics_and_sample.rs`: every `metrics.jsonl` line
+  is one JSON object with exactly the documented fields (non-finite values
+  are written as `null`, so a diverged run still parses), and `sample` gives
+  the same text for the same model and seed.
+- Over a full 2000-step run the FERRUM and PyTorch validation losses differ
+  by at most 0.017 (1.5321 and 1.5412 at the end). The validation loss itself
+  is checked against PyTorch only by that run.
+
+### Performance
+
+`train_shakespeare` on a 2-core i5-7360U with 4 threads, median of 3 runs of
+steady training. Every change gives the same losses, gradients and sample bits
+as before it.
+
+| Change | tokens/s |
+|---|---:|
+| 0.4.0 | 1,315 |
+| Elementwise ops (`add`, `mul`, ...) work row by row and split large outputs across threads, instead of recomputing an N-d index per element on one thread | 2,799 |
+| `contiguous` copies use the same kernel | 3,712 |
+| Outputs that are fully overwritten (elementwise, scalar ops, matmul) are no longer zero-filled first | 4,436 |
+
+The whole 2000-step run went from 58 minutes to 18 (4,481 tokens/s in the
+final measurement). PyTorch 2.15.0 on the same threads does 12,762 tokens/s.
+Splitting elementwise work into one piece per thread, to reduce rayon's
+spin-waiting, was tried and not kept: it was 0.8–1.1% slower in an
+interleaved comparison.
+
+### Dependencies
+
+- Updated crates with RustSec advisories: `openssl` 0.10.82, `rand` 0.8.8 /
+  0.9.5, `crossbeam-epoch` 0.9.21, `anyhow` 1.0.105, `memmap2` 0.9.12,
+  `rustix` 1.1.6, `webpki-root-certs` 1.0.12; `tar` 0.4.46 (Dependabot).
+  `cargo audit` reports no vulnerabilities; `bincode` and `paste` are
+  reported unmaintained.
+
+### Known limits
+
+- `cargo build --all-features` fails, as in 0.4.0. Two GPU features do not
+  compile; neither needs a GPU or CUDA toolkit to build, and neither has been
+  run on any GPU:
+  - `ferrum-distributed/nccl`: `libc` is now declared (that was 4 errors);
+    28 remain because the backend calls `Tensor::as_ptr` / `as_mut_ptr`,
+    which no longer exist (14, E0599), formats `NcclResult` with `{:?}`
+    without `Debug` (10, E0277), and passes `f32` for `f64` and `usize` for
+    `i32` (4, E0308).
+  - `ferrum-cuda/cudarc`: written for an older cudarc; with 0.19.8,
+    `GemmConfig`, `CudaDevice` and `CudaDeviceBuilder` no longer exist (E0432),
+    nor `CudaFunction::launch` (3) or `CudaSlice::device` (E0599).
+
+  CI now builds every other feature (`metal`, `simd`, `openblas`, `gloo`,
+  `mpi`).
+
+## 0.4.0 — 2026-12-05
 
 ### Bugs in 0.3.0, fixed here
 

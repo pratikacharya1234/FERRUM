@@ -31,7 +31,7 @@ FERRUM is an **experimental** deep learning framework written entirely in Rust:
    **No CUDA code path has been run yet.** It compiles; whether it works
    is unknown. See [Known Limitations](#known-limitations).
 
-This README describes the `ferrum-0.4.0` branch (unreleased). What changed in
+This README describes the `ferrum-0.5.0` branch (unreleased). What changed in
 each release, including breaking changes and the 0.3.0 bugs that 0.4.0 fixes,
 is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -72,12 +72,13 @@ is in [CHANGELOG.md](CHANGELOG.md).
 - **CUDA via dlopen**: driver API (`libcuda.so.1`), cuBLAS (`libcublas.so`),
   NVRTC-compiled kernels, a GPU memory pool. Not run yet.
 - **Data utilities**: `Dataset`, `DataLoader`, samplers, transforms.
-- **Tests** (clean clone of `ferrum-0.4.0` at commit d801527, `cargo test
-  --workspace --locked --no-fail-fast`, Linux x86_64, no GPU, 2026-12-05):
-  **273 passed, 0 failed, 28 ignored, 19 GPU-skipped.** The 28 ignored are doc
-  examples marked `ignore`. The 19 GPU-skipped are `ferrum-cuda` unit tests
-  that return early when no CUDA device is found: libtest reports them as
-  `ok`, so its own total is 292 passed, but they test nothing without a GPU.
+- **Tests** (clean clone of `ferrum-0.5.0` at commit 179268a, `cargo test
+  --workspace --locked --no-fail-fast`, Linux x86_64, no GPU, 2026-12-06):
+  **295 passed, 0 failed, 28 ignored, 19 GPU-skipped**, the same with Rust
+  1.100.1 and with the minimum, 1.83.0. The 28 ignored are doc examples
+  marked `ignore`. The 19 GPU-skipped are `ferrum-cuda` unit tests that
+  return early when no CUDA device is found: libtest reports them as `ok`, so
+  its own total is 314 passed, but they test nothing without a GPU.
 
 ## Known Limitations
 
@@ -119,14 +120,20 @@ Read this before choosing FERRUM for anything real:
 6. **The MNIST example is forward-only** on synthetic data (no backward pass,
    no optimizer step). It demonstrates the API, not learning. Use the XOR and
    CIFAR-10 examples for real training.
-7. **`ferrum-serialize` has no tests.** Treat save/load as unverified.
-8. **Untested configurations.** The `ferrum-0.4.0` branch was tested with
+7. **`ferrum-serialize` is tested only through training checkpoints**: a
+   bit-exact round trip of f32 and I64 tensors, identical bytes for identical
+   contents, and the resume test of the Shakespeare trainer. F64, F16, BF16,
+   I32, U8 and Bool tensors are not tested.
+8. **Untested configurations.** The `ferrum-0.5.0` branch was tested with
    `cargo test --workspace` (debug profile, default features) on Linux x86_64
    with Rust 1.100.1 and with the minimum, Rust 1.83, and with
-   `cargo test -p ferrum-core --no-default-features`. Not tested:
-   - any GPU, and the `cudarc` feature of `ferrum-cuda`;
-   - the `openblas` and `simd` features of `ferrum-ops`, `metal`, and the
-     `nccl`/`gloo`/`mpi` features of `ferrum-distributed`;
+   `cargo test -p ferrum-core --no-default-features` (82 passed). It was
+   built, all targets, with the `metal`, `simd`, `openblas`, `gloo` and `mpi`
+   features. Not tested:
+   - any GPU, and the `cudarc` feature of `ferrum-cuda` (does not compile, #10);
+   - what the `openblas` and `simd` features of `ferrum-ops`, `metal`, and
+     the `gloo`/`mpi` features of `ferrum-distributed` do (built only), and
+     the `nccl` feature (does not compile, #10);
    - macOS, Windows, and non-x86_64 targets;
    - `cargo test --release`;
    - multi-process distributed training;
@@ -137,6 +144,22 @@ Read this before choosing FERRUM for anything real:
 9. **FP16 matmul uses a CUDA-12-deprecated algorithm constant**
    (`CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99`), chosen from earlier measurements
    that have not been reproduced since. See `ferrum-cuda/src/cublas.rs`.
+10. **Two GPU features do not compile, so `cargo build --all-features`
+    fails.** Neither needs a GPU or a CUDA toolkit to build; their code no
+    longer matches the APIs it calls. Neither has been run on any GPU. CI
+    builds every other feature (`ferrum/metal`, `ferrum-core/metal`,
+    `ferrum-ops/simd`, `ferrum-ops/openblas`, `ferrum-distributed/gloo`,
+    `ferrum-distributed/mpi`).
+    - `ferrum-distributed/nccl` (`src/nccl_backend.rs`), 28 errors:
+      `no method named as_ptr found for &Tensor` (6) and `for &mut Tensor` (3),
+      `no method named as_mut_ptr found for &mut Tensor` (5) (E0599);
+      `NcclResult doesn't implement Debug` (10, E0277); `mismatched types:
+      expected f64, found f32` (2) and `expected i32, found usize` (2) (E0308).
+    - `ferrum-cuda/cudarc` (`src/cudarc_backend.rs`, cudarc 0.19.8), 6 errors:
+      `unresolved import cudarc::cublas::result::GemmConfig` and
+      `unresolved imports cudarc::driver::CudaDevice, CudaDeviceBuilder`
+      (E0432); `no method named launch found for struct CudaFunction` (3) and
+      `no method named device found for &CudaSlice<f32>` (E0599).
 
 ---
 
@@ -193,6 +216,42 @@ Uses `ferrum_nn::Linear`, differentiable cross-entropy, and Adam on real
 CIFAR-10 images. Configure via `CIFAR10_DIR`, `CIFAR10_TRAIN`, `CIFAR10_TEST`,
 `CIFAR10_EPOCHS`. Runs on CPU (see limitation #1), so it defaults to a
 5000-image subset.
+
+### Train a 1M-parameter character LM on Tiny Shakespeare (CPU)
+
+```bash
+curl -L -o input.txt https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
+RAYON_NUM_THREADS=4 cargo run --release -p ferrum-examples --example train_shakespeare -- \
+    --data input.txt --out run-ferrum
+```
+
+A decoder-only transformer (`ferrum_examples::lm`: RMSNorm, RoPE causal
+attention, SwiGLU; 5 layers, d_model 128, 4 heads, 1,006,208 parameters)
+trained for 2000 steps of 16×128 characters with AdamW, gradient clipping at
+1.0 and warmup + cosine learning rate. `run-ferrum/` gets `metrics.jsonl`
+(loss per step, validation loss every 100 steps), `checkpoint.ckpt`
+(`--resume` continues bit-for-bit) and `sample.txt`. The flags are listed at
+the top of `ferrum-examples/examples/train_shakespeare.rs`.
+
+Expected validation loss: about 4.20 at step 0, 2.28 at step 100 and
+**1.52–1.55 at step 2000**. On this machine it is 1.5321, identical to the
+last digit in three full runs on three builds (before and after each speed
+change), as are all 21 evaluations and the sample. The PyTorch twin,
+`ferrum-examples/examples/train_shakespeare.py` (`--data input.txt --out
+run-torch --threads 4`), starts from the same weights and sees the same
+batches: the two losses agree to 1e-6 over the first steps, PyTorch ends at
+1.5412, and the largest gap between the curves (sampled every 100 steps) is
+0.017.
+
+Runtime, measured 2026-12-06 on the Intel Core i5-7360U described below
+(2 cores, 4 threads, `RAYON_NUM_THREADS=4`; browser closed, desktop and an
+idle Steam client running), commit 76afac4: **18 minutes** for the whole
+command (17 min 48 s, evaluations and checkpoints included) and 0.6 GB peak
+memory. Steady training runs at **4,481 tokens/s** (median of 3 runs of
+steps 11–40: 4,485, 4,481, 4,414). PyTorch 2.15.0 (CPU wheel) on the same
+threads runs at 12,762 tokens/s and takes 6.5 minutes, so FERRUM is 2.8×
+slower. At the start of 0.5.0 work FERRUM took 58 minutes (1,315 tokens/s);
+see the 0.5.0 changelog for what changed.
 
 ### GPU benchmarks (requires NVIDIA GPU; not run yet)
 
@@ -266,8 +325,8 @@ ferrum (facade)
  ├── ferrum-optim     SGD, Adam, LR schedulers, grad scaler
  ├── ferrum-data      DataLoader, datasets, samplers, transforms
  ├── ferrum-distributed  ProcessGroup, DDP scaffolding (collectives simulated only)
- ├── ferrum-serialize Safetensors-style save/load (untested)
- └── ferrum-examples  XOR, CIFAR-10, MNIST (forward-only), GPU bench, grad probe
+ ├── ferrum-serialize Safetensors-style save/load, training checkpoints
+ └── ferrum-examples  XOR, CIFAR-10, Shakespeare char LM, MNIST (forward-only), GPU bench, grad probe
 ```
 
 `Device::default()` returns `Cuda(0)` when a GPU is detected, else `Cpu`.

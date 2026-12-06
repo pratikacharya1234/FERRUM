@@ -16,13 +16,15 @@
 
 pub mod adam;
 pub mod amp;
+pub mod clip;
 pub mod optimizer;
 pub mod quantize;
 pub mod scheduler;
 pub mod sgd;
 
 pub mod prelude {
-    pub use crate::adam::{Adam, AdamConfig};
+    pub use crate::adam::{Adam, AdamConfig, AdamState, AdamW};
+    pub use crate::clip::{clip_grad_norm_, clip_grad_value_, grad_norm};
     pub use crate::amp::{GradScaler, Autocast, to_half, to_bfloat16, to_float, has_inf_or_nan};
     pub use crate::optimizer::Optimizer;
     pub use crate::quantize::{
@@ -32,7 +34,7 @@ pub mod prelude {
     pub use crate::scheduler::{
         LRScheduler, StepLR, MultiStepLR, ExponentialLR, 
         CosineAnnealingLR, CosineAnnealingWarmRestarts,
-        LinearWarmupLR, OneCycleLR, ReduceLROnPlateau, PlateauMode,
+        LinearWarmupLR, OneCycleLR, ReduceLROnPlateau, PlateauMode, WarmupCosineLR,
     };
     pub use crate::sgd::{SGDConfig, SGD};
 }

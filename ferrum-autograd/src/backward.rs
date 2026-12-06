@@ -46,8 +46,12 @@ pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
         });
     }
 
-    // Get all nodes and perform topological sort
-    let nodes = graph.nodes();
+    // Get all nodes and perform topological sort. `graph.nodes()` comes from a
+    // HashMap (random order per map), and the visit order decides the order in
+    // which gradients reaching one tensor are summed; sort by id (creation
+    // order) so the same graph always gives bit-identical gradients.
+    let mut nodes = graph.nodes();
+    nodes.sort_by_key(|n| n.id);
     
     if nodes.is_empty() {
         return Ok(());

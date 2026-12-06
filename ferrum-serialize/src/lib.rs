@@ -12,7 +12,9 @@
 //! let weights = load("model.ferrum")?;
 //! ```
 
+pub mod checkpoint;
 pub mod format;
 pub mod io;
 
+pub use checkpoint::{load_checkpoint, save_checkpoint, Checkpoint};
 pub use io::{load, save};

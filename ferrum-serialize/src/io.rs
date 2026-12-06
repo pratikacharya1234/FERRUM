@@ -1,6 +1,6 @@
 //! Save and load functions.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -24,10 +24,14 @@ pub fn save<P: AsRef<Path>>(tensors: &HashMap<String, Tensor>, path: P) -> Resul
         })?;
 
     // Prepare metadata
-    let mut tensor_metas = HashMap::new();
+    let mut tensor_metas = BTreeMap::new();
     let mut current_offset = 0u64;
 
-    for (name, tensor) in tensors {
+    // Lay tensors out in name order so the file does not depend on the
+    // HashMap's iteration order.
+    let mut by_name: Vec<(&String, &Tensor)> = tensors.iter().collect();
+    by_name.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, tensor) in by_name {
         let size = (tensor.numel() * tensor.dtype().size_of()) as u64;
         tensor_metas.insert(
             name.clone(),

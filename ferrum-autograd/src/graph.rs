@@ -14,7 +14,8 @@ use ferrum_core::{Result, Tensor};
 use crate::function::Function;
 
 /// Unique identifier for a node in the computation graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Ids increase in creation order, so sorting by id is a topological order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(u64);
 
 impl NodeId {
