@@ -81,9 +81,10 @@ numbers without an error.
 - CPU `matmul` uses the `gemm` crate (packed SIMD kernels, multithreaded on
   rayon's pool; `RAYON_NUM_THREADS` sets the thread count) and reads strided
   operands without copying them. On a 2-core i5-7360U, 1024×1024 went from
-  0.3 GFLOP/s to about 62 on 1 thread and about 90 on 4; PyTorch 2.15 reaches
-  about 85 on both. `ferrum_ops::matmul_tiled` / `matmul_parallel` are unchanged
-  and still slow.
+  0.3 GFLOP/s to 81 on 1 thread and 151 on 4 (medians); PyTorch 2.15 reaches
+  103 and 176 there. From 256² up FERRUM is at 72–91% of PyTorch; the README
+  has the full table. `ferrum_ops::matmul_tiled` / `matmul_parallel` are
+  unchanged and still slow.
 
 ## 0.3.0 — 2026-12-04
 
