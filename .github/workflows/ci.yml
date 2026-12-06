@@ -34,6 +34,15 @@ jobs:
           cargo build --locked -p ferrum-core --no-default-features
           cargo test --locked -p ferrum-core --no-default-features
 
+      # Every feature that builds without a GPU. openblas downloads and builds
+      # OpenBLAS (needs gcc, make and network). Left out because they do not
+      # compile yet (README, Known Limitations): ferrum-distributed/nccl and
+      # ferrum-cuda/cudarc. Replace this list with --all-features once they do.
+      - name: Build with every GPU-free feature
+        run: >
+          cargo build --workspace --all-targets --locked --features
+          ferrum/metal,ferrum-core/metal,ferrum-ops/simd,ferrum-ops/openblas,ferrum-distributed/gloo,ferrum-distributed/mpi
+
   msrv:
     name: Minimum Rust version (1.83)
     runs-on: ubuntu-latest
