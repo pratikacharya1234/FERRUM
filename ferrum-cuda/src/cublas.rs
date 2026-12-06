@@ -181,6 +181,23 @@ impl CublasHandle {
         Ok(())
     }
 
+    /// Set the cuBLAS math mode (`cublasSetMathMode`) and return its error.
+    ///
+    /// `0` = `CUBLAS_DEFAULT_MATH` (FP32 GEMM in full FP32),
+    /// `3` = `CUBLAS_TF32_TENSOR_OP_MATH` (FP32 GEMM on TF32 Tensor Cores,
+    /// compute capability 8.0+). [`Self::enable_tf32`] sets mode `1`
+    /// (`CUBLAS_TENSOR_OP_MATH`, deprecated since CUDA 11) and ignores errors.
+    pub fn set_math_mode(&self, mode: i32) -> CudaResult<()> {
+        let fns = get_cublas_fns()?;
+        let result = unsafe { (fns.set_math_mode)(self.handle, mode) };
+        if result != 0 {
+            return Err(CudaError::DriverError {
+                message: format!("cublasSetMathMode({mode}) failed: {result}"),
+            });
+        }
+        Ok(())
+    }
+
     /// Get the raw cuBLAS handle.
     pub fn handle(&self) -> *mut c_void {
         self.handle
