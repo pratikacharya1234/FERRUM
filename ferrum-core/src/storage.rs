@@ -43,7 +43,9 @@ struct CudaFns {
 }
 
 // SAFETY: CUDA function pointers are process-wide constants after dlopen.
+#[cfg(feature = "cuda")]
 unsafe impl Send for CudaFns {}
+#[cfg(feature = "cuda")]
 unsafe impl Sync for CudaFns {}
 
 #[cfg(feature = "cuda")]
