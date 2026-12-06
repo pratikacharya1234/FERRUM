@@ -118,3 +118,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod determinism_tests {
+    use super::*;
+
+    /// The same contents give the same file, byte for byte.
+    #[test]
+    fn same_checkpoint_same_bytes() {
+        let dir = std::env::temp_dir().join(format!("ferrum-ckpt-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ck = Checkpoint::new();
+        for i in 0..40 {
+            ck.tensors.insert(format!("t{i}"), Tensor::from_slice(&[i as f32; 3], vec![3], Device::Cpu).unwrap());
+            ck.scalars.insert(format!("s{i}"), i);
+        }
+        save_checkpoint(&ck, dir.join("a")).unwrap();
+        save_checkpoint(&ck, dir.join("b")).unwrap();
+        assert_eq!(std::fs::read(dir.join("a")).unwrap(), std::fs::read(dir.join("b")).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

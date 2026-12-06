@@ -1,7 +1,7 @@
 //! File format definitions.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use ferrum_core::DType;
 
@@ -18,7 +18,9 @@ pub struct Header {
     /// Total data size in bytes.
     pub data_size: u64,
     /// Tensor metadata.
-    pub tensors: HashMap<String, TensorMeta>,
+    /// Sorted by name, so the same tensors always give the same bytes. (A
+    /// BTreeMap and a HashMap have the same encoding, so older files load.)
+    pub tensors: BTreeMap<String, TensorMeta>,
 }
 
 /// Metadata for a single tensor.
