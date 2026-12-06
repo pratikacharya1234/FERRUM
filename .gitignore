@@ -36,3 +36,6 @@ test_grad_accumulation.rs
 # Temporary files
 *.tmp
 *.temp
+
+# GPU check logs (colab_gpu_check.sh); sent back, not committed
+gpu_check_*.log

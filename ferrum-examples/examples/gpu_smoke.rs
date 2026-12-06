@@ -8,7 +8,8 @@
 //! cargo run --release --example gpu_smoke
 //! ```
 //!
-//! Exits non-zero on any mismatch.
+//! Exits non-zero on any mismatch. Without a CUDA device it prints
+//! `SKIPPED` and exits 0, or exits 2 when `FERRUM_REQUIRE_GPU=1`.
 
 use ferrum::prelude::*;
 use ferrum_autograd::tape::GradientTape;
@@ -57,8 +58,13 @@ impl Harness {
 }
 
 fn main() -> Result<()> {
-    if ferrum_cuda::CudaDevice::new(0).is_err() {
-        println!("No CUDA device found — nothing to test. Run this on a GPU machine.");
+    if let Err(e) = ferrum_cuda::CudaDevice::new(0) {
+        println!("No CUDA device found ({e}). Run this on a GPU machine.");
+        if std::env::var("FERRUM_REQUIRE_GPU").as_deref() == Ok("1") {
+            eprintln!("FAILED: FERRUM_REQUIRE_GPU=1 and no CUDA device");
+            std::process::exit(2);
+        }
+        println!("SKIPPED: 0 checks run");
         return Ok(());
     }
     ferrum_cuda::backend::register_gpu_backend();

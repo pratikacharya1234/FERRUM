@@ -437,17 +437,19 @@ extern "C" __global__ void add_kernel(
 }
 "#;
 
-        // This test only runs if NVRTC is available
-        if let Ok(device) = crate::cuda_device::CudaDevice::new(0) {
-            let device = Arc::new(device);
-            let compiler = NvrtcCompiler::new(device);
-
-            // Try to compile - will succeed only if NVRTC is installed
-            if let Ok(kernel) = compiler.compile_source(source, "add_kernel") {
-                assert!(!kernel.function.is_null());
-                assert_eq!(kernel.name, "add_kernel");
-            }
-        }
+        // Needs a GPU and NVRTC; without them this is a skip, or a panic
+        // under FERRUM_REQUIRE_GPU=1.
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let compiler = NvrtcCompiler::new(device);
+        let Some(kernel) = crate::cuda_device::test_gpu::ok_or_skip(
+            compiler.compile_source(source, "add_kernel"),
+            "NVRTC compile_source",
+        ) else {
+            return;
+        };
+        assert!(!kernel.function.is_null());
+        assert_eq!(kernel.name, "add_kernel");
     }
 
     #[test]

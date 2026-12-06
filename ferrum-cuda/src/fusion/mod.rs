@@ -148,28 +148,27 @@ mod tests {
 
     #[test]
     fn test_fusion_engine_creation() {
-        if let Ok(device) = crate::cuda_device::CudaDevice::new(0) {
-            let device = Arc::new(device);
-            let engine = FusionEngine::new(device);
-            let (cached, _) = engine.cache_stats();
-            assert_eq!(cached, 0);
-        }
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let engine = FusionEngine::new(device);
+        let (cached, _) = engine.cache_stats();
+        assert_eq!(cached, 0);
     }
 
     #[test]
     fn test_fuse_and_compile() {
-        if let Ok(device) = crate::cuda_device::CudaDevice::new(0) {
-            let device = Arc::new(device);
-            let result = fuse_and_compile(
-                &device,
-                &[vec![100], vec![100], vec![100], vec![100]],
-                &[FusionOp::Add, FusionOp::Mul, FusionOp::Relu, FusionOp::Add],
-                vec![100],
-            );
-            // Will succeed only if NVRTC is available
-            if let Ok(kernel) = result {
-                assert!(!kernel.function.is_null());
-            }
-        }
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let result = fuse_and_compile(
+            &device,
+            &[vec![100], vec![100], vec![100], vec![100]],
+            &[FusionOp::Add, FusionOp::Mul, FusionOp::Relu, FusionOp::Add],
+            vec![100],
+        );
+        // Needs NVRTC; a failure is a skip, or a panic under FERRUM_REQUIRE_GPU=1.
+        let Some(kernel) = crate::cuda_device::test_gpu::ok_or_skip(result, "fuse_and_compile") else {
+            return;
+        };
+        assert!(!kernel.function.is_null());
     }
 }

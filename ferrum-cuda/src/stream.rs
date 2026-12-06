@@ -437,71 +437,55 @@ impl StreamPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cuda_device::init_cuda;
 
     #[test]
     fn test_stream_creation() {
-        if init_cuda().is_ok() {
-            if let Ok(device) = CudaDevice::new(0) {
-                let device = Arc::new(device);
-                let stream = CudaStream::new(device).unwrap();
-                assert!(stream.handle() > 0);
-            }
-        }
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let stream = CudaStream::new(device).unwrap();
+        assert!(stream.handle() > 0);
     }
 
     #[test]
     fn test_stream_synchronize() {
-        if init_cuda().is_ok() {
-            if let Ok(device) = CudaDevice::new(0) {
-                let device = Arc::new(device);
-                let stream = CudaStream::new(device).unwrap();
-                assert!(stream.synchronize().is_ok());
-            }
-        }
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let stream = CudaStream::new(device).unwrap();
+        assert!(stream.synchronize().is_ok());
     }
 
     #[test]
     fn test_event_creation() {
-        if init_cuda().is_ok() {
-            if let Ok(device) = CudaDevice::new(0) {
-                let device = Arc::new(device);
-                let event = CudaEvent::new(device).unwrap();
-                assert!(event.handle() > 0);
-            }
-        }
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let event = CudaEvent::new(device).unwrap();
+        assert!(event.handle() > 0);
     }
 
     #[test]
     fn test_event_record_and_query() {
-        if init_cuda().is_ok() {
-            if let Ok(device) = CudaDevice::new(0) {
-                let device = Arc::new(device);
-                let stream = CudaStream::new(device.clone()).unwrap();
-                let event = CudaEvent::new(device).unwrap();
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let stream = CudaStream::new(device.clone()).unwrap();
+        let event = CudaEvent::new(device).unwrap();
 
-                event.record(&stream).unwrap();
-                stream.synchronize().unwrap();
-                assert!(event.query().unwrap());
-            }
-        }
+        event.record(&stream).unwrap();
+        stream.synchronize().unwrap();
+        assert!(event.query().unwrap());
     }
 
     #[test]
     fn test_stream_pool() {
-        if init_cuda().is_ok() {
-            if let Ok(device) = CudaDevice::new(0) {
-                let device = Arc::new(device);
-                let pool = StreamPool::new(device, 4);
+        let Some(device) = crate::cuda_device::test_gpu::device() else { return };
+        let device = Arc::new(device);
+        let pool = StreamPool::new(device, 4);
 
-                let compute = pool.get_compute().unwrap();
-                pool.put_compute(compute);
+        let compute = pool.get_compute().unwrap();
+        pool.put_compute(compute);
 
-                let copy = pool.get_copy().unwrap();
-                pool.put_copy(copy);
+        let copy = pool.get_copy().unwrap();
+        pool.put_copy(copy);
 
-                assert!(pool.synchronize_all().is_ok());
-            }
-        }
+        assert!(pool.synchronize_all().is_ok());
     }
 }
