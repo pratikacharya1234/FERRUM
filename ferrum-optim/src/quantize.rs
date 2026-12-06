@@ -211,7 +211,9 @@ impl QuantizedLinear {
 
     /// Forward pass: quantized matmul + dequantize.
     pub fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        ferrum_core::autograd_ops::require_backward("quantized_linear", &[input])?;
+        let mut params = vec![input, &self.weight];
+        params.extend(self.bias.iter());
+        ferrum_core::autograd_ops::require_backward("quantized_linear", &params)?;
         // Quantize input
         let q_input = quantize_tensor(input, &self.input_stats)?;
 
@@ -297,7 +299,9 @@ impl QuantizedConv2d {
 
     /// Forward pass: quantized conv2d.
     pub fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        ferrum_core::autograd_ops::require_backward("quantized_conv2d", &[input])?;
+        let mut params = vec![input, &self.weight];
+        params.extend(self.bias.iter());
+        ferrum_core::autograd_ops::require_backward("quantized_conv2d", &params)?;
         // Quantize input
         let q_input = quantize_tensor(input, &self.input_stats)?;
 

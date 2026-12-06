@@ -3,7 +3,7 @@
 
 use ferrum_autograd::tape::GradientTape;
 use ferrum_core::{Device, Result, Tensor};
-use ferrum_optim::quantize::{CalibrationStats, QuantizedLinear};
+use ferrum_optim::quantize::{CalibrationStats, QuantizedConv2d, QuantizedLinear};
 
 fn cpu(v: &[f32], s: &[usize], grad: bool) -> Tensor {
     let x = Tensor::from_slice(v, s.to_vec(), Device::Cpu).unwrap();
@@ -41,4 +41,30 @@ fn quantized_linear_errors_when_gradient_needed() {
         Ok(_) => panic!("expected an error on the tape"),
     };
     assert!(err.contains("no backward"), "wrong error: {err}");
+}
+
+#[test]
+fn quantized_linear_errors_when_bias_gradient_is_needed() {
+    let w = cpu(&[0.5, -1.0, 0.25, 1.5, 0.75, -0.5], &[2, 3], false);
+    let bias = cpu(&[0.0, 0.0], &[2], true);
+    let stats_in = CalibrationStats::from_data(&[-2.0, 2.0]);
+    let stats_out = CalibrationStats::from_data(&[-4.0, 4.0]);
+    let layer = QuantizedLinear::from_linear(&w, Some(&bias), stats_in, stats_out).unwrap();
+    let result = GradientTape::with_tape(|_| -> Result<Tensor> {
+        layer.forward(&cpu(&[1.0, 0.5, -1.0], &[1, 3], false))
+    });
+    assert!(result.unwrap_err().to_string().contains("no backward"));
+}
+
+#[test]
+fn quantized_conv2d_errors_when_bias_gradient_is_needed() {
+    let w = cpu(&[1.0], &[1, 1, 1, 1], false);
+    let bias = cpu(&[0.0], &[1], true);
+    let stats_in = CalibrationStats::from_data(&[-2.0, 2.0]);
+    let stats_out = CalibrationStats::from_data(&[-4.0, 4.0]);
+    let layer = QuantizedConv2d::from_conv2d(&w, Some(&bias), 1, 0, 1, 1, stats_in, stats_out).unwrap();
+    let result = GradientTape::with_tape(|_| -> Result<Tensor> {
+        layer.forward(&cpu(&[1.0, 0.5, -1.0, 0.0], &[1, 1, 2, 2], false))
+    });
+    assert!(result.unwrap_err().to_string().contains("no backward"));
 }
