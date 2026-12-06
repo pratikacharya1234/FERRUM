@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ferrum::data::text::{split_by_position, CharTokenizer, Tokenizer};
-use ferrum_examples::lm::{sample, LmConfig, Trainer};
+use ferrum_examples::lm::{metrics_eval_line, metrics_step_line, sample, LmConfig, Trainer};
 
 const VAL_SEED: u64 = 1234;
 const TRAIN_EVAL_SEED: u64 = 4321;
@@ -160,7 +160,7 @@ fn main() -> ferrum::core::Result<()> {
     let log_eval = |t: &Trainer, log: &mut std::fs::File| -> ferrum::core::Result<f64> {
         let v = t.evaluate(val, a.eval_batches, VAL_SEED)?;
         let tr = t.evaluate(train, a.eval_batches, TRAIN_EVAL_SEED)?;
-        writeln!(log, r#"{{"step":{},"val_loss":{v:.6},"train_eval_loss":{tr:.6}}}"#, t.step).unwrap();
+        writeln!(log, "{}", metrics_eval_line(t.step, v, tr)).unwrap();
         eprintln!("step {:5}  val {v:.4}  train(eval) {tr:.4}", t.step);
         Ok(v)
     };
@@ -172,17 +172,7 @@ fn main() -> ferrum::core::Result<()> {
     let end = a.stop_at.unwrap_or(a.steps).min(a.steps);
     while trainer.step < end {
         let s = trainer.train_step()?;
-        writeln!(
-            log,
-            r#"{{"step":{},"loss":{:.6},"lr":{:.6e},"grad_norm":{:.4},"tokens_per_sec":{:.1},"elapsed_s":{:.2}}}"#,
-            s.step,
-            s.loss,
-            s.lr,
-            s.grad_norm,
-            s.tokens_per_sec,
-            start.elapsed().as_secs_f64()
-        )
-        .unwrap();
+        writeln!(log, "{}", metrics_step_line(&s, start.elapsed().as_secs_f64())).unwrap();
         if s.step % 10 == 0 {
             eprintln!("step {:5}  loss {:.4}  lr {:.2e}  {:.0} tok/s", s.step, s.loss, s.lr, s.tokens_per_sec);
         }

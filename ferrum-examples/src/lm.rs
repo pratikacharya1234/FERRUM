@@ -246,6 +246,40 @@ pub struct StepStats {
     pub tokens_per_sec: f64,
 }
 
+/// `x` as a JSON number with `fmt`, or `null` when it is NaN or infinite
+/// (Rust would write `NaN` / `inf`, which are not JSON).
+fn json_num(x: f64, fmt: impl Fn(f64) -> String) -> String {
+    if x.is_finite() {
+        fmt(x)
+    } else {
+        "null".to_string()
+    }
+}
+
+/// One `metrics.jsonl` line (no newline) for a training step:
+/// `{"step","loss","lr","grad_norm","tokens_per_sec","elapsed_s"}`.
+pub fn metrics_step_line(s: &StepStats, elapsed_s: f64) -> String {
+    format!(
+        r#"{{"step":{},"loss":{},"lr":{},"grad_norm":{},"tokens_per_sec":{},"elapsed_s":{}}}"#,
+        s.step,
+        json_num(s.loss, |x| format!("{x:.6}")),
+        json_num(s.lr, |x| format!("{x:.6e}")),
+        json_num(s.grad_norm, |x| format!("{x:.4}")),
+        json_num(s.tokens_per_sec, |x| format!("{x:.1}")),
+        json_num(elapsed_s, |x| format!("{x:.2}")),
+    )
+}
+
+/// One `metrics.jsonl` line (no newline) for an evaluation after `step`
+/// steps: `{"step","val_loss","train_eval_loss"}`.
+pub fn metrics_eval_line(step: usize, val_loss: f64, train_eval_loss: f64) -> String {
+    format!(
+        r#"{{"step":{step},"val_loss":{},"train_eval_loss":{}}}"#,
+        json_num(val_loss, |x| format!("{x:.6}")),
+        json_num(train_eval_loss, |x| format!("{x:.6}")),
+    )
+}
+
 pub struct Trainer {
     pub cfg: LmConfig,
     pub model: TinyLm,

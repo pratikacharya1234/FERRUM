@@ -18,6 +18,9 @@ ferrum-cuda = { path = "../ferrum-cuda" }
 rand.workspace = true
 half.workspace = true
 
+[dev-dependencies]
+serde_json = "1"
+
 [[example]]
 name = "simple_autograd"
 path = "src/simple_autograd.rs"

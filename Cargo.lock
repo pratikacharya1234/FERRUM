@@ -492,6 +492,7 @@ dependencies = [
  "ferrum-optim",
  "half",
  "rand 0.8.8",
+ "serde_json",
 ]
 
 [[package]]
