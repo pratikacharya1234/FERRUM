@@ -396,6 +396,14 @@ impl Tensor {
 
     /// Create an identity matrix.
     pub fn eye(n: usize, dtype: DType, device: Device) -> Self {
+        #[cfg(feature = "cuda")]
+        if device.is_cuda() {
+            // Built on the host: these ops have no GPU kernel, and their CPU
+            // code below reads storage directly, which is invalid for CUDA memory.
+            return Self::eye(n, dtype, Device::Cpu)
+                .to_device(device)
+                .expect("eye: upload to CUDA failed");
+        }
         let tensor = Self::zeros([n, n], dtype, device);
 
         match dtype {
@@ -421,6 +429,13 @@ impl Tensor {
 
     /// Create a 1D tensor with evenly spaced values.
     pub fn arange(start: f64, end: f64, step: f64, dtype: DType, device: Device) -> Self {
+        #[cfg(feature = "cuda")]
+        if device.is_cuda() {
+            // Built on the host (the CPU code reads storage directly).
+            return Self::arange(start, end, step, dtype, Device::Cpu)
+                .to_device(device)
+                .expect("arange: upload to CUDA failed");
+        }
         let n = ((end - start) / step).ceil() as usize;
         let tensor = Self::zeros([n], dtype, device);
 
@@ -457,6 +472,13 @@ impl Tensor {
 
     /// Create a 1D tensor with n evenly spaced values between start and end.
     pub fn linspace(start: f64, end: f64, n: usize, dtype: DType, device: Device) -> Self {
+        #[cfg(feature = "cuda")]
+        if device.is_cuda() {
+            // Built on the host (the CPU code reads storage directly).
+            return Self::linspace(start, end, n, dtype, Device::Cpu)
+                .to_device(device)
+                .expect("linspace: upload to CUDA failed");
+        }
         if n == 0 {
             return Self::zeros([0], dtype, device);
         }
@@ -563,7 +585,20 @@ impl Tensor {
         out_shape[axis] = total_dim_size;
         let out_shape = Shape::from(out_shape);
         
-        let mut result = Self::zeros(out_shape.clone(), dtype, device);
+        #[cfg(feature = "cuda")]
+        if device.is_cuda() {
+            // No GPU concat kernel: concatenate detached host copies, upload
+            // the result, and record the backward on the original inputs.
+            let host: Vec<Tensor> = tensors
+                .iter()
+                .map(|t| t.detach().to_device(Device::Cpu))
+                .collect::<Result<_>>()?;
+            let refs: Vec<&Tensor> = host.iter().collect();
+            let result = Self::cat(&refs, dim)?.to_device(device)?;
+            return Ok(Self::record_cat(result, tensors, axis));
+        }
+
+        let result = Self::zeros(out_shape.clone(), dtype, device);
         
         // Calculate strides for copying
         let pre_axis_size: usize = base_shape[..axis].iter().product();
@@ -643,14 +678,17 @@ impl Tensor {
             }
         }
         
-        // Set requires_grad if any input requires grad
+        Ok(Self::record_cat(result, tensors, axis))
+    }
+
+    /// Mark `result` of a cat along `axis` as needing a gradient when any
+    /// input does, and record its backward.
+    fn record_cat(mut result: Tensor, tensors: &[&Tensor], axis: usize) -> Tensor {
         result.requires_grad = tensors.iter().any(|t| t.requires_grad);
-        
-        // Record operation for autograd
         if result.requires_grad && autograd_ops::is_autograd_enabled() {
             let sizes: Vec<usize> = tensors.iter().map(|t| t.shape()[axis]).collect();
             autograd_ops::record_operation(
-                Box::new(autograd_ops::CatBackward { 
+                Box::new(autograd_ops::CatBackward {
                     dim: axis,
                     sizes,
                 }),
@@ -659,8 +697,7 @@ impl Tensor {
                 vec![],
             );
         }
-        
-        Ok(result)
+        result
     }
 
     /// Stack tensors along a new dimension.
@@ -1030,12 +1067,22 @@ impl Tensor {
         Ok(out)
     }
 
+    /// Fresh contiguous CUDA tensor for an op whose kernel writes every
+    /// element. `zeros` would upload a host buffer of zeros first (see
+    /// `fill_scalar`), a full extra host-to-device copy per op.
+    #[cfg(feature = "cuda")]
+    fn cuda_output(shape: impl Into<Shape>, dtype: DType, device: Device) -> Self {
+        // SAFETY: every caller passes the result to a GPU kernel or cuBLAS
+        // call that overwrites all elements before anything reads them.
+        unsafe { Self::uninit(shape, dtype, device) }
+    }
+
     /// Materialize a non-contiguous CUDA view into contiguous storage.
     #[cfg(feature = "cuda")]
     fn cuda_materialize_contiguous(&self) -> Result<Self> {
         self.cuda_f32_only("contiguous")?;
         let backend = Self::gpu_backend("contiguous")?;
-        let result = Self::zeros(self.shape.clone(), self.dtype, self.device);
+        let result = Self::cuda_output(self.shape.clone(), self.dtype, self.device);
         backend
             .copy_strided_f32(
                 self.cuda_elem_ptr(),
@@ -1072,7 +1119,7 @@ impl Tensor {
         let a_strides = self.broadcast_view_strides(&dims)?;
         let b_strides = other.broadcast_view_strides(&dims)?;
 
-        let result = Self::zeros(result_shape, self.dtype, self.device);
+        let result = Self::cuda_output(result_shape, self.dtype, self.device);
         backend
             .binary_f32(
                 self.cuda_elem_ptr(),
@@ -1112,7 +1159,7 @@ impl Tensor {
         let backend = Self::gpu_backend(op_name)?;
 
         let input = self.contiguous()?;
-        let result = Self::zeros(self.shape.clone(), self.dtype, self.device);
+        let result = Self::cuda_output(self.shape.clone(), self.dtype, self.device);
         backend
             .unary_f32(
                 input.cuda_elem_ptr(),
@@ -1133,7 +1180,7 @@ impl Tensor {
         let backend = Self::gpu_backend("scalar op")?;
 
         let input = self.contiguous()?;
-        let result = Self::zeros(self.shape.clone(), self.dtype, self.device);
+        let result = Self::cuda_output(self.shape.clone(), self.dtype, self.device);
         backend
             .scalar_f32(
                 input.cuda_elem_ptr(),
@@ -1156,7 +1203,7 @@ impl Tensor {
         let backend = Self::gpu_backend(op_name)?;
 
         let input = self.contiguous()?;
-        let result = Self::zeros(Shape::scalar(), self.dtype, self.device);
+        let result = Self::cuda_output(Shape::scalar(), self.dtype, self.device);
         backend
             .reduce_sum_f32(input.cuda_elem_ptr(), result.cuda_elem_ptr(), input.numel())
             .map_err(|e| FerrumError::InternalError {
@@ -1191,7 +1238,7 @@ impl Tensor {
         let backend = Self::gpu_backend("sum_dim")?;
 
         let input = self.contiguous()?;
-        let result = Self::zeros(new_shape, self.dtype, self.device);
+        let result = Self::cuda_output(new_shape, self.dtype, self.device);
         backend
             .reduce_sum_dim_f32(
                 input.cuda_elem_ptr(),
@@ -1214,7 +1261,10 @@ impl Tensor {
 
         let a = self.contiguous()?;
         let b = other.contiguous()?;
-        let result = Self::zeros([m, n], self.dtype, self.device);
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(Self::zeros([m, n], self.dtype, self.device));
+        }
+        let result = Self::cuda_output([m, n], self.dtype, self.device);
         backend
             .matmul_f32(
                 a.cuda_elem_ptr(),
@@ -1649,6 +1699,11 @@ impl Tensor {
             return Ok(self.clone());
         }
         autograd_ops::require_backward("to_dtype", &[self])?;
+        #[cfg(feature = "cuda")]
+        if self.device.is_cuda() {
+            // No GPU cast kernel; convert a host copy and upload it.
+            return self.detach().to_device(Device::Cpu)?.to_dtype(dtype)?.to_device(self.device);
+        }
 
         let contiguous = self.contiguous()?;
         let mut new_tensor = Self::zeros(self.shape.clone(), dtype, self.device);
@@ -2213,7 +2268,9 @@ impl Tensor {
             let op = match op_name {
                 "add_scalar" => GpuScalarOp::Add,
                 "sub_scalar" => GpuScalarOp::Sub,
-                "mul_scalar" => GpuScalarOp::Mul,
+                // `neg` is `x * -1` (scalar_op is called with -1.0), so it
+                // runs as the GPU scalar multiply.
+                "mul_scalar" | "neg" => GpuScalarOp::Mul,
                 "div_scalar" => GpuScalarOp::Div,
                 _ => {
                     return Err(FerrumError::NotImplemented {
@@ -2561,6 +2618,12 @@ impl Tensor {
     /// * `dim` - The dimension to reduce
     /// * `keepdim` - If true, keeps the reduced dimension with size 1
     pub fn argmax(&self, dim: i64, keepdim: bool) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if self.device.is_cuda() {
+            // No GPU kernel; the CPU code reads storage directly, which is
+            // invalid for CUDA memory. No backward, so a host copy is exact.
+            return self.detach().to_device(Device::Cpu)?.argmax(dim, keepdim)?.to_device(self.device);
+        }
         let ndim = self.shape.ndim();
         let axis = if dim < 0 {
             (ndim as i64 + dim) as usize
@@ -2660,6 +2723,12 @@ impl Tensor {
     /// * `dim` - The dimension to reduce
     /// * `keepdim` - If true, keeps the reduced dimension with size 1
     pub fn argmin(&self, dim: i64, keepdim: bool) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if self.device.is_cuda() {
+            // No GPU kernel; the CPU code reads storage directly, which is
+            // invalid for CUDA memory. No backward, so a host copy is exact.
+            return self.detach().to_device(Device::Cpu)?.argmin(dim, keepdim)?.to_device(self.device);
+        }
         let ndim = self.shape.ndim();
         let axis = if dim < 0 {
             (ndim as i64 + dim) as usize
@@ -2763,6 +2832,13 @@ impl Tensor {
     /// Tuple of (max_values, indices)
     pub fn max_dim(&self, dim: i64, keepdim: bool) -> Result<(Self, Self)> {
         autograd_ops::require_backward("max_dim", &[self])?;
+        #[cfg(feature = "cuda")]
+        if self.device.is_cuda() {
+            // No GPU kernel; the CPU code reads storage directly, which is
+            // invalid for CUDA memory. No backward, so a host copy is exact.
+            let (v, i) = self.detach().to_device(Device::Cpu)?.max_dim(dim, keepdim)?;
+            return Ok((v.to_device(self.device)?, i.to_device(self.device)?));
+        }
         let ndim = self.shape.ndim();
         let axis = if dim < 0 {
             (ndim as i64 + dim) as usize
@@ -2871,6 +2947,13 @@ impl Tensor {
     /// Tuple of (min_values, indices)
     pub fn min_dim(&self, dim: i64, keepdim: bool) -> Result<(Self, Self)> {
         autograd_ops::require_backward("min_dim", &[self])?;
+        #[cfg(feature = "cuda")]
+        if self.device.is_cuda() {
+            // No GPU kernel; the CPU code reads storage directly, which is
+            // invalid for CUDA memory. No backward, so a host copy is exact.
+            let (v, i) = self.detach().to_device(Device::Cpu)?.min_dim(dim, keepdim)?;
+            return Ok((v.to_device(self.device)?, i.to_device(self.device)?));
+        }
         let ndim = self.shape.ndim();
         let axis = if dim < 0 {
             (ndim as i64 + dim) as usize
@@ -3225,14 +3308,11 @@ impl Tensor {
     fn matmul_nd(&self, other: &Tensor) -> Result<Self> {
         #[cfg(feature = "cuda")]
         let result = if self.device.is_cuda() {
-            if self.ndim() != 2 || other.ndim() != 2 {
-                return Err(FerrumError::not_implemented(format!(
-                    "CUDA batched matmul for shapes {:?} and {:?}",
-                    self.shape(),
-                    other.shape()
-                )));
+            if self.ndim() == 2 && other.ndim() == 2 {
+                self.cuda_matmul(other)?
+            } else {
+                self.cuda_matmul_batched(other)?
             }
-            self.cuda_matmul(other)?
         } else {
             self.matmul_cpu(other)?
         };
@@ -3350,6 +3430,72 @@ impl Tensor {
             }
         }
         offsets
+    }
+
+    /// `[..., m, k] @ [..., k, n]` on the GPU, with broadcast batch
+    /// dimensions: each operand is expanded to the full batch and made
+    /// contiguous, then each matrix is one cuBLAS GEMM. When `other` is 2-D
+    /// the whole batch is a single `[batch·m, k] @ [k, n]` GEMM.
+    #[cfg(feature = "cuda")]
+    fn cuda_matmul_batched(&self, other: &Tensor) -> Result<Self> {
+        self.cuda_f32_only("matmul")?;
+        let backend = Self::gpu_backend("matmul")?;
+        let (a_shape, b_shape) = (self.shape(), other.shape());
+        let (a_nd, b_nd) = (a_shape.len(), b_shape.len());
+        let (m, k) = (a_shape[a_nd - 2], a_shape[a_nd - 1]);
+        let (k2, n) = (b_shape[b_nd - 2], b_shape[b_nd - 1]);
+        if k != k2 {
+            return Err(FerrumError::shape_mismatch(
+                "matmul",
+                format!("[..., {m}, K] @ [..., K, {n}]"),
+                format!("{a_shape:?} @ {b_shape:?}"),
+            ));
+        }
+        let batch = broadcast_batch_shape(&a_shape[..a_nd - 2], &b_shape[..b_nd - 2]).ok_or_else(|| {
+            FerrumError::shape_mismatch(
+                "matmul",
+                "broadcastable batch dimensions",
+                format!("{a_shape:?} @ {b_shape:?}"),
+            )
+        })?;
+        let nb: usize = batch.iter().product();
+        let mut out_shape = batch.clone();
+        out_shape.extend([m, n]);
+        if nb == 0 || m == 0 || n == 0 || k == 0 {
+            return Ok(Self::zeros(out_shape, self.dtype, self.device));
+        }
+        let err = |e: String| FerrumError::InternalError { message: format!("CUDA matmul failed: {e}") };
+        let elem = self.dtype.size_of() as u64;
+        // Detached: these copies are inputs to the GEMMs only; the caller
+        // records one MatMulBackward on the original operands.
+        let mut a_full = batch.clone();
+        a_full.extend([m, k]);
+        let a = self.detach().expand(a_full)?.contiguous()?;
+        let mut result = Self::cuda_output(out_shape, self.dtype, self.device);
+        result.requires_grad = self.requires_grad || other.requires_grad;
+        if b_nd == 2 {
+            let b = other.detach().contiguous()?;
+            backend
+                .matmul_f32(a.cuda_elem_ptr(), b.cuda_elem_ptr(), result.cuda_elem_ptr(), nb * m, k, n)
+                .map_err(err)?;
+            return Ok(result);
+        }
+        let mut b_full = batch;
+        b_full.extend([k, n]);
+        let b = other.detach().expand(b_full)?.contiguous()?;
+        for i in 0..nb as u64 {
+            backend
+                .matmul_f32(
+                    a.cuda_elem_ptr() + i * (m * k) as u64 * elem,
+                    b.cuda_elem_ptr() + i * (k * n) as u64 * elem,
+                    result.cuda_elem_ptr() + i * (m * n) as u64 * elem,
+                    m,
+                    k,
+                    n,
+                )
+                .map_err(err)?;
+        }
+        Ok(result)
     }
 
     /// 2-D matmul on the GPU backend.

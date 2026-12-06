@@ -456,8 +456,13 @@ impl RotaryEmbedding {
         Ok(Self { dim, base, rotate: Tensor::from_slice(&r, [dim, dim], Device::Cpu)? })
     }
 
-    /// `(cos, sin)`, each `[seq_len, dim]`, for positions `0..seq_len`.
+    /// `(cos, sin)`, each `[seq_len, dim]`, for positions `0..seq_len`, on the CPU.
     pub fn cos_sin(&self, seq_len: usize) -> Result<(Tensor, Tensor)> {
+        self.cos_sin_on(seq_len, Device::Cpu)
+    }
+
+    /// `(cos, sin)` as [`Self::cos_sin`], on `device`.
+    pub fn cos_sin_on(&self, seq_len: usize, device: Device) -> Result<(Tensor, Tensor)> {
         let half = self.dim / 2;
         let mut cos = Vec::with_capacity(seq_len * self.dim);
         let mut sin = Vec::with_capacity(seq_len * self.dim);
@@ -472,8 +477,8 @@ impl RotaryEmbedding {
             }
         }
         Ok((
-            Tensor::from_slice(&cos, [seq_len, self.dim], Device::Cpu)?,
-            Tensor::from_slice(&sin, [seq_len, self.dim], Device::Cpu)?,
+            Tensor::from_slice(&cos, [seq_len, self.dim], device)?,
+            Tensor::from_slice(&sin, [seq_len, self.dim], device)?,
         ))
     }
 
@@ -485,21 +490,29 @@ impl RotaryEmbedding {
                 message: format!("RotaryEmbedding({}) got input of shape {shape:?}", self.dim),
             });
         }
-        let (cos, sin) = self.cos_sin(shape[shape.len() - 2])?;
-        x.mul(&cos)?.add(&x.matmul(&self.rotate)?.mul(&sin)?)
+        // cos, sin and the rotation are constants: build them on x's device
+        // (on the CPU they were a device mismatch for a GPU `x`).
+        let (cos, sin) = self.cos_sin_on(shape[shape.len() - 2], x.device())?;
+        let rotate = self.rotate.to_device(x.device())?;
+        x.mul(&cos)?.add(&x.matmul(&rotate)?.mul(&sin)?)
     }
 }
 
 /// `[seq, seq]` additive causal mask: 0 on and below the diagonal, `-inf`
-/// above it, so position `t` attends to positions `0..=t`.
+/// above it, so position `t` attends to positions `0..=t`. On the CPU.
 pub fn causal_mask(seq_len: usize) -> Result<Tensor> {
+    causal_mask_on(seq_len, Device::Cpu)
+}
+
+/// [`causal_mask`] on `device`.
+pub fn causal_mask_on(seq_len: usize, device: Device) -> Result<Tensor> {
     let mut m = vec![0.0f32; seq_len * seq_len];
     for i in 0..seq_len {
         for j in i + 1..seq_len {
             m[i * seq_len + j] = f32::NEG_INFINITY;
         }
     }
-    Tensor::from_slice(&m, [seq_len, seq_len], Device::Cpu)
+    Tensor::from_slice(&m, [seq_len, seq_len], device)
 }
 
 /// Multi-head causal self-attention with rotary position embeddings, no
@@ -557,7 +570,7 @@ impl Module for CausalSelfAttention {
         let scores = q
             .matmul(&k.transpose(-1, -2)?)?
             .mul_scalar(1.0 / (self.head_dim as f64).sqrt())?
-            .add(&causal_mask(t)?)?;
+            .add(&causal_mask_on(t, x.device())?)?;
         let weights = crate::activation::softmax(&scores, -1)?;
         let heads = weights.matmul(&v)?; // [b, heads, t, head_dim]
         let merged = heads.permute(&[0, 2, 1, 3])?.reshape(vec![b, t, d])?;
