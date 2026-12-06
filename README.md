@@ -140,6 +140,22 @@ Read this before choosing FERRUM for anything real:
 9. **FP16 matmul uses a CUDA-12-deprecated algorithm constant**
    (`CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99`), chosen from earlier measurements
    that have not been reproduced since. See `ferrum-cuda/src/cublas.rs`.
+10. **Two GPU features do not compile, so `cargo build --all-features`
+    fails.** Neither needs a GPU or a CUDA toolkit to build; their code no
+    longer matches the APIs it calls. Neither has been run on any GPU. CI
+    builds every other feature (`ferrum/metal`, `ferrum-core/metal`,
+    `ferrum-ops/simd`, `ferrum-ops/openblas`, `ferrum-distributed/gloo`,
+    `ferrum-distributed/mpi`).
+    - `ferrum-distributed/nccl` (`src/nccl_backend.rs`), 28 errors:
+      `no method named as_ptr found for &Tensor` (6) and `for &mut Tensor` (3),
+      `no method named as_mut_ptr found for &mut Tensor` (5) (E0599);
+      `NcclResult doesn't implement Debug` (10, E0277); `mismatched types:
+      expected f64, found f32` (2) and `expected i32, found usize` (2) (E0308).
+    - `ferrum-cuda/cudarc` (`src/cudarc_backend.rs`, cudarc 0.19.8), 6 errors:
+      `unresolved import cudarc::cublas::result::GemmConfig` and
+      `unresolved imports cudarc::driver::CudaDevice, CudaDeviceBuilder`
+      (E0432); `no method named launch found for struct CudaFunction` (3) and
+      `no method named device found for &CudaSlice<f32>` (E0599).
 
 ---
 

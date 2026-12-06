@@ -93,8 +93,20 @@ interleaved comparison.
 
 ### Known limits
 
-- `cargo build --all-features` fails: the `nccl` feature of
-  `ferrum-distributed` uses `libc` without depending on it (also in 0.4.0).
+- `cargo build --all-features` fails, as in 0.4.0. Two GPU features do not
+  compile; neither needs a GPU or CUDA toolkit to build, and neither has been
+  run on any GPU:
+  - `ferrum-distributed/nccl`: `libc` is now declared (that was 4 errors);
+    28 remain because the backend calls `Tensor::as_ptr` / `as_mut_ptr`,
+    which no longer exist (14, E0599), formats `NcclResult` with `{:?}`
+    without `Debug` (10, E0277), and passes `f32` for `f64` and `usize` for
+    `i32` (4, E0308).
+  - `ferrum-cuda/cudarc`: written for an older cudarc; with 0.19.8,
+    `GemmConfig`, `CudaDevice` and `CudaDeviceBuilder` no longer exist (E0432),
+    nor `CudaFunction::launch` (3) or `CudaSlice::device` (E0599).
+
+  CI now builds every other feature (`metal`, `simd`, `openblas`, `gloo`,
+  `mpi`).
 
 ## 0.4.0 — 2026-12-05
 
