@@ -31,7 +31,7 @@ FERRUM is an **experimental** deep learning framework written entirely in Rust:
    **No CUDA code path has been run yet.** It compiles; whether it works
    is unknown. See [Known Limitations](#known-limitations).
 
-This README describes the `ferrum-0.4.0` branch (unreleased). What changed in
+This README describes the `ferrum-0.5.0` branch (unreleased). What changed in
 each release, including breaking changes and the 0.3.0 bugs that 0.4.0 fixes,
 is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -119,7 +119,10 @@ Read this before choosing FERRUM for anything real:
 6. **The MNIST example is forward-only** on synthetic data (no backward pass,
    no optimizer step). It demonstrates the API, not learning. Use the XOR and
    CIFAR-10 examples for real training.
-7. **`ferrum-serialize` has no tests.** Treat save/load as unverified.
+7. **`ferrum-serialize` is tested only through training checkpoints**: a
+   bit-exact round trip of f32 and I64 tensors, identical bytes for identical
+   contents, and the resume test of the Shakespeare trainer. F64, F16, BF16,
+   I32, U8 and Bool tensors are not tested.
 8. **Untested configurations.** The `ferrum-0.4.0` branch was tested with
    `cargo test --workspace` (debug profile, default features) on Linux x86_64
    with Rust 1.100.1 and with the minimum, Rust 1.83, and with
@@ -302,7 +305,7 @@ ferrum (facade)
  ├── ferrum-optim     SGD, Adam, LR schedulers, grad scaler
  ├── ferrum-data      DataLoader, datasets, samplers, transforms
  ├── ferrum-distributed  ProcessGroup, DDP scaffolding (collectives simulated only)
- ├── ferrum-serialize Safetensors-style save/load (untested)
+ ├── ferrum-serialize Safetensors-style save/load, training checkpoints
  └── ferrum-examples  XOR, CIFAR-10, Shakespeare char LM, MNIST (forward-only), GPU bench, grad probe
 ```
 
