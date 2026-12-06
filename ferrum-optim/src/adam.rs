@@ -49,6 +49,27 @@ impl AdamConfig {
         self.weight_decay = weight_decay;
         self
     }
+
+    pub fn with_eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+}
+
+/// `Adam` with non-zero `weight_decay` is AdamW (Loshchilov & Hutter): the decay
+/// `param -= lr * weight_decay * param` is applied directly to the parameter,
+/// not added to the gradient, so it does not pass through the moment estimates.
+/// This is the same update as `torch.optim.AdamW`.
+pub type AdamW = Adam;
+
+/// Everything `Adam` needs to continue exactly where it stopped: the step
+/// count (for bias correction) and both moment estimates, one entry per
+/// parameter (`None` before the parameter's first update).
+#[derive(Debug, Clone)]
+pub struct AdamState {
+    pub step: u64,
+    pub m: Vec<Option<Tensor>>,
+    pub v: Vec<Option<Tensor>>,
 }
 
 /// Adam optimizer (Adaptive Moment Estimation).
@@ -84,6 +105,61 @@ impl Adam {
             v: vec![None; n],
             step_count: 0,
         }
+    }
+
+    /// The parameters, in the order given to `new`.
+    pub fn params(&self) -> &[Tensor] {
+        &self.params
+    }
+
+    pub fn config(&self) -> &AdamConfig {
+        &self.config
+    }
+
+    /// Number of `step` calls so far.
+    pub fn step_count(&self) -> u64 {
+        self.step_count
+    }
+
+    /// The optimizer state. `step` replaces the moment tensors with new ones and
+    /// never writes into them, so the returned state stays as it was when taken.
+    pub fn state(&self) -> AdamState {
+        AdamState { step: self.step_count, m: self.m.clone(), v: self.v.clone() }
+    }
+
+    /// Restore a state from `state()` (or a checkpoint). Errors if the number of
+    /// entries or any moment's shape does not match the parameters.
+    pub fn load_state(&mut self, state: AdamState) -> Result<()> {
+        let n = self.params.len();
+        if state.m.len() != n || state.v.len() != n {
+            return Err(ferrum_core::FerrumError::InvalidShape {
+                message: format!(
+                    "Adam::load_state: {} parameters, state has {} first and {} second moments",
+                    n,
+                    state.m.len(),
+                    state.v.len()
+                ),
+            });
+        }
+        for (i, p) in self.params.iter().enumerate() {
+            for (name, t) in [("m", &state.m[i]), ("v", &state.v[i])] {
+                if let Some(t) = t {
+                    if t.shape() != p.shape() {
+                        return Err(ferrum_core::FerrumError::InvalidShape {
+                            message: format!(
+                                "Adam::load_state: {name}[{i}] has shape {:?}, parameter has {:?}",
+                                t.shape(),
+                                p.shape()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        self.step_count = state.step;
+        self.m = state.m;
+        self.v = state.v;
+        Ok(())
     }
 }
 

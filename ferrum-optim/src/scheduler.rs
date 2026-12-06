@@ -352,6 +352,73 @@ impl LRScheduler for LinearWarmupLR {
     }
 }
 
+/// Linear warmup, then cosine decay to `min_lr`.
+///
+/// For the update at step `s` (0-based, the value `get_lr` returns before the
+/// `s`-th call to `step`):
+///
+/// - `s < warmup`: `base_lr * (s + 1) / warmup`
+/// - `warmup <= s < total`: `min_lr + (base_lr - min_lr) * (1 + cos(pi * p)) / 2`
+///   with `p = (s - warmup) / (total - warmup)`
+/// - `s >= total`: `min_lr`
+///
+/// Up to `total` this equals PyTorch's
+/// `SequentialLR([LinearLR(start_factor=1/warmup, total_iters=warmup-1),
+/// CosineAnnealingLR(T_max=total-warmup, eta_min=min_lr)], milestones=[warmup])`
+/// (checked by `tests/train_step_reference.rs`); past `total` PyTorch's cosine
+/// rises again, this one stays at `min_lr`.
+#[derive(Debug, Clone)]
+pub struct WarmupCosineLR {
+    base_lr: f64,
+    min_lr: f64,
+    warmup_steps: usize,
+    total_steps: usize,
+    current_step: usize,
+}
+
+impl WarmupCosineLR {
+    /// Panics unless `warmup_steps < total_steps`.
+    pub fn new(base_lr: f64, warmup_steps: usize, total_steps: usize, min_lr: f64) -> Self {
+        assert!(warmup_steps < total_steps, "WarmupCosineLR: warmup_steps {warmup_steps} must be < total_steps {total_steps}");
+        Self { base_lr, min_lr, warmup_steps, total_steps, current_step: 0 }
+    }
+
+    /// Learning rate for the update at step `s` (does not change the state).
+    pub fn lr_at(&self, s: usize) -> f64 {
+        if s < self.warmup_steps {
+            self.base_lr * (s + 1) as f64 / self.warmup_steps as f64
+        } else if s < self.total_steps {
+            let p = (s - self.warmup_steps) as f64 / (self.total_steps - self.warmup_steps) as f64;
+            self.min_lr + (self.base_lr - self.min_lr) * 0.5 * (1.0 + (PI * p).cos())
+        } else {
+            self.min_lr
+        }
+    }
+
+    /// Jump to step `s` (to resume from a checkpoint).
+    pub fn set_step(&mut self, s: usize) {
+        self.current_step = s;
+    }
+}
+
+impl LRScheduler for WarmupCosineLR {
+    fn get_lr(&self) -> f64 {
+        self.lr_at(self.current_step)
+    }
+
+    fn step(&mut self) {
+        self.current_step += 1;
+    }
+
+    fn current_step(&self) -> usize {
+        self.current_step
+    }
+
+    fn reset(&mut self) {
+        self.current_step = 0;
+    }
+}
+
 /// One Cycle learning rate policy.
 /// 
 /// Uses a triangular learning rate schedule with optional annealing.

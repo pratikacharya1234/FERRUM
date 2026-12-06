@@ -1,0 +1,57 @@
+//! Gradient clipping that changes the gradients stored on the parameters, as
+//! `torch.nn.utils.clip_grad_norm_` and `clip_grad_value_` do.
+//!
+//! (`amp::clip_grad_norm` / `clip_grad_value` take a slice of tensors and replace
+//! its entries; they do not touch `param.grad()`.)
+
+use ferrum_core::{FerrumError, Result, Tensor};
+
+/// Global L2 norm of all gradients, summed in f64. Parameters without a
+/// gradient are skipped.
+pub fn grad_norm(params: &[Tensor]) -> Result<f64> {
+    let mut sum = 0.0f64;
+    for p in params {
+        if let Some(g) = p.grad() {
+            for v in g.contiguous()?.to_vec::<f32>()? {
+                sum += (v as f64) * (v as f64);
+            }
+        }
+    }
+    Ok(sum.sqrt())
+}
+
+/// Scale every gradient by `min(1, max_norm / (total_norm + 1e-6))`, where
+/// `total_norm` is the global L2 norm over all of them, and return
+/// `total_norm` (before clipping). Same rule and epsilon as PyTorch's
+/// `clip_grad_norm_` with `norm_type=2`. A non-finite norm is an error rather
+/// than a silent NaN in every parameter.
+pub fn clip_grad_norm_(params: &[Tensor], max_norm: f64) -> Result<f64> {
+    if !(max_norm > 0.0) {
+        return Err(FerrumError::InvalidShape { message: format!("clip_grad_norm_: max_norm must be > 0, got {max_norm}") });
+    }
+    let total = grad_norm(params)?;
+    if !total.is_finite() {
+        return Err(FerrumError::InvalidShape { message: format!("clip_grad_norm_: gradient norm is {total}") });
+    }
+    let coef = max_norm / (total + 1e-6);
+    if coef < 1.0 {
+        for p in params {
+            if let Some(g) = p.grad() {
+                p.set_grad(Some(g.mul_scalar(coef)?));
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Clamp every gradient element to `[-clip, clip]`.
+pub fn clip_grad_value_(params: &[Tensor], clip: f64) -> Result<()> {
+    for p in params {
+        if let Some(g) = p.grad() {
+            let c = clip as f32;
+            let v: Vec<f32> = g.contiguous()?.to_vec::<f32>()?.into_iter().map(|x| x.clamp(-c, c)).collect();
+            p.set_grad(Some(Tensor::from_slice(&v, g.shape().to_vec(), g.device())?));
+        }
+    }
+    Ok(())
+}
