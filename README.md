@@ -10,8 +10,8 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.75%2B-orange.svg" alt="Rust"></a>
-  <img src="https://img.shields.io/badge/tests-257%20passed%20%7C%2019%20GPU--skipped-brightgreen.svg" alt="Tests: 257 passed, 19 GPU-skipped">
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.83%2B-orange.svg" alt="Rust"></a>
+  <img src="https://img.shields.io/badge/tests-273%20passed%20%7C%2019%20GPU--skipped-brightgreen.svg" alt="Tests: 273 passed, 19 GPU-skipped">
 </p>
 
 ---
@@ -19,7 +19,8 @@
 FERRUM is an **experimental** deep learning framework written entirely in Rust:
 
 1. **A training stack** — tensors, tape-based autograd, `ferrum-nn` layers,
-   SGD/Adam — that trains MLP-style models end to end on CPU (XOR at 100%
+   SGD/Adam — that trains MLP-style models and small decoder-only transformers
+   end to end on CPU (XOR at 100%
    accuracy, checked by a test; a CIFAR-10 MLP on real data reached 39.5% test
    accuracy after 3 epochs on a 5000-image subset in the latest run, 40.7% in
    the one before, vs a 10% random baseline; weights are randomly initialised,
@@ -27,11 +28,12 @@ FERRUM is an **experimental** deep learning framework written entirely in Rust:
    references.
 2. **A CUDA compute layer** — the CUDA Driver API, cuBLAS, and NVRTC loaded
    at runtime via `dlopen`, so no CUDA toolkit is needed at compile time.
-   **No CUDA code path has been run for 0.3.0.** It compiles; whether it works
+   **No CUDA code path has been run yet.** It compiles; whether it works
    is unknown. See [Known Limitations](#known-limitations).
 
-What changed in 0.3.0, including breaking changes and changed values, is in
-[CHANGELOG.md](CHANGELOG.md).
+This README describes the `ferrum-0.4.0` branch (unreleased). What changed in
+each release, including breaking changes and the 0.3.0 bugs that 0.4.0 fixes,
+is in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -41,10 +43,11 @@ What changed in 0.3.0, including breaking changes and changed values, is in
   creation ops, indexing, reductions, `cat`/`stack`/`squeeze`/`unsqueeze`.
 - **Autograd**: tape-based reverse-mode AD. Backward passes checked against
   PyTorch for `add`, `sub`, `mul`, `div` (with broadcast gradient reduction),
-  `matmul`, `sum`, `mean`, `sum_dim`, `cat`, `pow`, `sqrt`, `exp`, `log`,
+  `matmul` (batched, broadcasting, and 1-D operands), `sum`, `mean`, `sum_dim`, `cat`, `pow`, `sqrt`, `exp`, `log`,
   `relu`, `sigmoid`, `tanh`, `neg`, the views `transpose`, `permute`,
   `reshape`, `squeeze`, `unsqueeze`, `expand`, `contiguous`, and `layer_norm`,
-  `batch_norm`, `gelu` (exact erf), `softmax`, `log_softmax`, dropout (the
+  `batch_norm`, `gelu` (exact erf), `silu`, `softmax`, `log_softmax`
+  (log-sum-exp, finite for any logit gap), `Embedding`, dropout (the
   backward reuses the forward mask), `mse_loss`, `bce_loss`,
   `cross_entropy_loss`, `l1_loss`, `smooth_l1_loss`. Gradients from an input
   used more than once are summed; `no_grad` stops recording.
@@ -54,26 +57,33 @@ What changed in 0.3.0, including breaking changes and changed values, is in
   activations above (including GELU and dropout, checked by a test) +
   `SGD`/`Adam`. Optimizer steps update parameters in place
   through shared storage.
+- **Decoder-only transformer layers**: `Embedding`, `RMSNorm`,
+  `RotaryEmbedding`, `CausalSelfAttention` (multi-head, causal, rotary, any
+  batch size) and `SwiGLU`. A 2-layer model built from them matches PyTorch
+  float32 from identical weights: logits within 1e-5, loss within 1e-6, every
+  parameter gradient within 1e-5 and every parameter after one AdamW step
+  within 1e-6 (relative; `ferrum-examples/tests/tiny_transformer.rs`).
 - **Forward values matching PyTorch** (no backward yet) for conv, pooling,
-  embedding, attention, LSTM/GRU cells, SiLU, LeakyReLU, ELU, NLL loss,
+  `MultiHeadAttention` (use `CausalSelfAttention` to train), LSTM/GRU cells,
+  LeakyReLU, ELU, NLL loss,
   and FP16/bfloat16 conversion. `RNNCell` is built from differentiable ops:
   its output and input gradient match PyTorch; its weight gradients are not
   checked.
 - **CUDA via dlopen**: driver API (`libcuda.so.1`), cuBLAS (`libcublas.so`),
-  NVRTC-compiled kernels, a GPU memory pool. Not run for 0.3.0.
+  NVRTC-compiled kernels, a GPU memory pool. Not run yet.
 - **Data utilities**: `Dataset`, `DataLoader`, samplers, transforms.
-- **Tests** (clean clone, `cargo test --workspace --locked --no-fail-fast`,
-  Linux x86_64, no GPU): **257 passed, 0 failed, 28 ignored, 19 GPU-skipped.**
-  The 28 ignored are doc examples marked `ignore`. The 19 GPU-skipped are
-  `ferrum-cuda` unit tests that return early when no CUDA device is found:
-  libtest reports them as `ok`, so its own total is 276 passed, but they test
-  nothing without a GPU.
+- **Tests** (clean clone of `ferrum-0.4.0` at commit d801527, `cargo test
+  --workspace --locked --no-fail-fast`, Linux x86_64, no GPU, 2026-12-05):
+  **273 passed, 0 failed, 28 ignored, 19 GPU-skipped.** The 28 ignored are doc
+  examples marked `ignore`. The 19 GPU-skipped are `ferrum-cuda` unit tests
+  that return early when no CUDA device is found: libtest reports them as
+  `ok`, so its own total is 292 passed, but they test nothing without a GPU.
 
 ## Known Limitations
 
 Read this before choosing FERRUM for anything real:
 
-1. **No CUDA code path has been run for 0.3.0.** It was built and tested on a
+1. **No CUDA code path has been run.** It was built and tested on a
    machine without an NVIDIA GPU, so every GPU path is unexercised: GPU op
    dispatch, the in-place optimizer updates on GPU, `to_device`, the cuBLAS and
    NVRTC kernels, and `examples/gpu_smoke.rs` itself. The 0.3.0 fixes for
@@ -87,48 +97,52 @@ Read this before choosing FERRUM for anything real:
    outside autograd entirely, and `kernels::matmul` falls back to the CPU when
    cuBLAS fails, without saying so. Use `Tensor::matmul` for anything that needs
    a gradient.
-3. **`--no-default-features` is broken.**
-   `cargo build -p ferrum-core --no-default-features` fails to compile:
-   `storage.rs` implements `Send`/`Sync` for `CudaFns`, which exists only with
-   the `cuda` feature. Every other crate enables `ferrum-core`'s default
-   features, so `cargo build --workspace --no-default-features` compiles and
-   passes its tests, but there is no build without the `cuda` code.
-4. **Only MLP-style models train.** Conv, pooling, embedding, attention,
-   LSTM/GRU cells, the sequence RNN/LSTM/GRU layers, SiLU, LeakyReLU, ELU, NLL
-   loss, `narrow`, `max_dim`/`min_dim`, `to_dtype`, quantization and
-   FP16/bfloat16 conversion have no backward. They
-   return an error when autograd is recording and an input requires a gradient;
-   outside training they work. For a classifier, use `log_softmax` with
-   `cross_entropy_loss` and one-hot targets. `log_softmax` is computed as
-   `log(softmax(x))`, so a log-probability below about −103 (where f32 `exp`
-   underflows to 0) becomes `-inf`; keep logits in a sane range.
-5. **CPU `matmul` is a naive triple loop.** The tiled/parallel/BLAS variants in
-   `ferrum-ops` exist but are not wired into `Tensor::matmul`. CPU training is
-   correct but slow — fine for examples, not for real workloads.
+3. **Distributed collectives are simulated only.** `ferrum-distributed`'s
+   `ProcessGroup` always uses an in-process stand-in: `all_reduce`, `reduce`,
+   `broadcast` and `barrier` do nothing, and the gather/scatter ops copy the
+   first tensor. Nothing is sent between processes, so `DistributedDataParallel`
+   does not average gradients across workers. A TCP `GlooCollectives` type
+   exists but no `ProcessGroup` uses it, and the `nccl`/`gloo`/`mpi` features
+   are untested. Train on one process.
+4. **Some layers still have no backward.** Conv, pooling, the older
+   `MultiHeadAttention` and positional encoding, LSTM/GRU cells, the sequence
+   RNN/LSTM/GRU layers, LeakyReLU, ELU, NLL loss, `narrow`,
+   `max_dim`/`min_dim`, `to_dtype`, quantization and FP16/bfloat16 conversion
+   return an error when autograd is recording and an input requires a
+   gradient; outside training they work. MLPs and the decoder layers above
+   train. For a classifier, use `log_softmax` with `cross_entropy_loss` and
+   one-hot targets.
+5. **CPU `matmul` reaches about 70–90% of PyTorch's speed** at matrix sizes
+   from 256 up (both multithreaded); see [CPU matmul
+   performance](#cpu-matmul-performance). The standalone `matmul_tiled` /
+   `matmul_parallel` in `ferrum-ops` are still slow (about 1–2 GFLOP/s).
 6. **The MNIST example is forward-only** on synthetic data (no backward pass,
    no optimizer step). It demonstrates the API, not learning. Use the XOR and
    CIFAR-10 examples for real training.
 7. **`ferrum-serialize` has no tests.** Treat save/load as unverified.
-8. **Untested configurations.** 0.3.0 was tested only with `cargo test
-   --workspace` (debug profile, default features) and the CIFAR-10 example, on
-   Linux x86_64 with Rust 1.100.1. Not tested:
+8. **Untested configurations.** The `ferrum-0.4.0` branch was tested with
+   `cargo test --workspace` (debug profile, default features) on Linux x86_64
+   with Rust 1.100.1 and with the minimum, Rust 1.83, and with
+   `cargo test -p ferrum-core --no-default-features`. Not tested:
    - any GPU, and the `cudarc` feature of `ferrum-cuda`;
    - the `openblas` and `simd` features of `ferrum-ops`, `metal`, and the
      `nccl`/`gloo`/`mpi` features of `ferrum-distributed`;
-   - the declared minimum Rust version (1.75);
    - macOS, Windows, and non-x86_64 targets;
    - `cargo test --release`;
    - multi-process distributed training;
    - concurrent use of tensors from several threads, beyond the in-place lock
      tests in `ferrum-core/tests/inplace_alias.rs`;
-   - the CI workflow itself, including its PyTorch fixture-regeneration job.
+   - the CI workflow itself on GitHub (its fixture check and Rust 1.83 steps
+     were run locally).
 9. **FP16 matmul uses a CUDA-12-deprecated algorithm constant**
    (`CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99`), chosen from earlier measurements
-   that have not been reproduced for 0.3.0. See `ferrum-cuda/src/cublas.rs`.
+   that have not been reproduced since. See `ferrum-cuda/src/cublas.rs`.
 
 ---
 
 ## Quick Start
+
+Requires Rust 1.83 or newer (`rust-version` in `Cargo.toml`; CI builds with 1.83).
 
 ```bash
 git clone https://github.com/pratikacharya1234/FERRUM.git
@@ -180,11 +194,62 @@ CIFAR-10 images. Configure via `CIFAR10_DIR`, `CIFAR10_TRAIN`, `CIFAR10_TEST`,
 `CIFAR10_EPOCHS`. Runs on CPU (see limitation #1), so it defaults to a
 5000-image subset.
 
-### GPU benchmarks (requires NVIDIA GPU; not run for 0.3.0)
+### GPU benchmarks (requires NVIDIA GPU; not run yet)
 
 ```bash
 cargo run --release --example gpu_smoke   # correctness gate: run this first
 cargo run --release --example bench
+```
+
+### CPU matmul performance
+
+`Tensor::matmul` (used by `Linear` and attention) runs on the
+[`gemm`](https://crates.io/crates/gemm) crate: packed SIMD kernels,
+multithreaded on rayon's pool, reading strided operands without copying. Set
+the thread count with `RAYON_NUM_THREADS`.
+
+Measured 2026-12-05 on an Intel Core i5-7360U (2 cores, 4 threads, AVX2,
+16 GB RAM), Linux, `ferrum-0.4.0` at commit d801527 built with `--release`,
+against PyTorch 2.15.0 (CPU wheel) with `torch.set_num_threads` set to the same
+count. Browsers were closed; the desktop and an idle Steam client were running.
+GFLOP/s (2·M·N·K per product), from 5 runs of each framework alternating with
+5-second pauses; each run is the median of at least 3 timed products after a
+warm-up. Higher is better.
+
+| Shape | Threads | FERRUM median | FERRUM best | PyTorch median | PyTorch best | FERRUM / PyTorch (median) |
+|---|---:|---:|---:|---:|---:|---:|
+| 64×64 @ 64×64 | 1 | 71.5 | 71.7 | 69.5 | 69.9 | 1.03 |
+| 64×64 @ 64×64 | 2 | 71.1 | 71.6 | 68.0 | 68.4 | 1.05 |
+| 64×64 @ 64×64 | 4 | 70.4 | 71.7 | 59.6 | 60.0 | 1.18 |
+| 256×256 @ 256×256 | 1 | 88.9 | 89.6 | 101.9 | 102.1 | 0.87 |
+| 256×256 @ 256×256 | 2 | 138.8 | 139.3 | 174.3 | 174.5 | 0.80 |
+| 256×256 @ 256×256 | 4 | 142.4 | 142.5 | 166.2 | 166.5 | 0.86 |
+| 512×512 @ 512×512 | 1 | 87.2 | 88.4 | 100.8 | 103.0 | 0.87 |
+| 512×512 @ 512×512 | 2 | 153.0 | 154.9 | 168.9 | 169.5 | 0.91 |
+| 512×512 @ 512×512 | 4 | 148.2 | 154.1 | 175.3 | 175.4 | 0.85 |
+| 1024×1024 @ 1024×1024 | 1 | 80.6 | 81.6 | 102.7 | 103.2 | 0.78 |
+| 1024×1024 @ 1024×1024 | 2 | 142.5 | 143.7 | 181.2 | 181.7 | 0.79 |
+| 1024×1024 @ 1024×1024 | 4 | 150.6 | 150.7 | 175.5 | 176.0 | 0.86 |
+| 512×256 @ 256×1024 | 1 | 85.9 | 87.5 | 103.7 | 105.0 | 0.83 |
+| 512×256 @ 256×1024 | 2 | 150.2 | 150.6 | 179.2 | 179.6 | 0.84 |
+| 512×256 @ 256×1024 | 4 | 149.4 | 149.8 | 175.4 | 176.8 | 0.85 |
+| 8×128×256 @ 256×256 | 1 | 84.2 | 85.6 | 103.7 | 105.5 | 0.81 |
+| 8×128×256 @ 256×256 | 2 | 142.5 | 143.1 | 182.3 | 183.1 | 0.78 |
+| 8×128×256 @ 256×256 | 4 | 143.9 | 144.3 | 178.8 | 179.1 | 0.81 |
+| 32×128×64 @ 32×64×128 | 1 | 72.3 | 73.1 | 89.9 | 90.4 | 0.80 |
+| 32×128×64 @ 32×64×128 | 2 | 115.2 | 116.0 | 158.9 | 159.4 | 0.72 |
+| 32×128×64 @ 32×64×128 | 4 | 115.3 | 117.5 | 160.7 | 161.2 | 0.72 |
+
+FERRUM reaches 72–91% of PyTorch's speed from 256² up, at every thread count,
+and is slightly faster at 64². Both gain little from 2 to 4 threads: the CPU
+has 2 physical cores. Before 0.4.0, `Tensor::matmul` was a naive loop at
+0.3–1.4 GFLOP/s and had no batched form.
+
+To reproduce:
+
+```bash
+RAYON_NUM_THREADS=4 cargo run --release -p ferrum-examples --example matmul_bench
+python ferrum-examples/examples/matmul_bench.py 4   # needs torch
 ```
 
 ---
@@ -196,11 +261,11 @@ ferrum (facade)
  ├── ferrum-core      Tensor, Shape, DType, Device, Storage (CPU + CUDA alloc)
  ├── ferrum-cuda      CUDA Driver API, cuBLAS, NVRTC fusion — all via dlopen
  ├── ferrum-autograd  Gradient tape, backward pass
- ├── ferrum-ops       Standalone matmul variants (naive/tiled/parallel/BLAS)
- ├── ferrum-nn        Layers: Linear, Conv, RNN/LSTM/GRU, Transformer, norms
+ ├── ferrum-ops       Standalone matmul variants (tiled/parallel/BLAS; slow)
+ ├── ferrum-nn        Layers: Linear, Conv, RNN/LSTM/GRU, RMSNorm, RoPE attention, SwiGLU
  ├── ferrum-optim     SGD, Adam, LR schedulers, grad scaler
  ├── ferrum-data      DataLoader, datasets, samplers, transforms
- ├── ferrum-distributed  ProcessGroup, DDP scaffolding (TCP/Gloo-style)
+ ├── ferrum-distributed  ProcessGroup, DDP scaffolding (collectives simulated only)
  ├── ferrum-serialize Safetensors-style save/load (untested)
  └── ferrum-examples  XOR, CIFAR-10, MNIST (forward-only), GPU bench, grad probe
 ```
@@ -213,14 +278,15 @@ Given limitation #1, pass `Device::Cpu` explicitly for training today.
 ## Roadmap (honest ordering)
 
 1. **Run the CUDA paths** — run `gpu_smoke`, the GPU in-place ops and GPU
-   training on real hardware; guard `ferrum-cuda`'s matmul; make a CPU-only
-   (`--no-default-features`) build compile.
+   training on real hardware; guard `ferrum-cuda`'s matmul.
 2. **`cublasLt` matmul** — workspace + heuristic algorithm search for FP16
    matmul (only after item 1 has measured the current path).
-3. **CPU BLAS matmul** — wire `ferrum-ops`' faster matmuls into `Tensor::matmul`.
+3. **Multi-threaded CPU matmul** — close the gap to PyTorch on several threads;
+   route or retire the slow `ferrum-ops` kernels.
 4. **Backward coverage for conv/recurrent/attention and the other guarded
    ops** — make them trainable, with gradient checks.
-5. **Serialization tests**, ONNX export, NCCL — after the above.
+5. **Real distributed collectives** (Gloo over TCP, then NCCL), serialization
+   tests, ONNX export — after the above.
 
 ---
 
