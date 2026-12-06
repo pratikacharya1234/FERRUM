@@ -9,19 +9,31 @@
 //! - `f32`: `cublasSgemm`, math mode `CUBLAS_DEFAULT_MATH` (full FP32).
 //! - `tf32`: `cublasSgemm`, math mode `CUBLAS_TF32_TENSOR_OP_MATH`.
 //!   Needs compute capability 8.0 or newer, else `unsupported`.
-//! - `tensor_f32`: `Tensor::matmul` on `Device::Cuda(0)`: the path training
-//!   uses (cuBLAS SGEMM after `enable_tf32`, i.e. math mode 1), including
-//!   output allocation. PyTorch has no matching mode.
+//! - `tensor_f32`: `Tensor::matmul` on `Device::Cuda(0)`, the path training
+//!   uses, in its default full FP32, including output allocation. Compare
+//!   with PyTorch `f32`.
+//! - `tensor_tf32`: the same with `ferrum_cuda::set_allow_tf32(true)`.
+//!   Compare with PyTorch `tf32`. Needs compute capability 8.0+.
 //! - `f16`: `cublasGemmEx`, FP16 in and out, FP32 accumulation. Needs
 //!   compute capability 7.0 or newer, else `unsupported`.
 //!
-//! Each timing is the median of runs after one warm-up, repeated until at
-//! least 0.5 s and 3 runs have passed, with a device synchronize after
-//! every run. Each mode's output is checked on 64 sampled elements against
-//! an f64 reference: the error is |gpu - ref| / sum_k |a_ik * b_kj|.
+//! Timing: the median of runs after one warm-up, repeated until at least
+//! 0.5 s and 3 runs have passed. Each run ends with `cuCtxSynchronize`
+//! (`CudaDevice::synchronize` or `ferrum_cuda::synchronize`) before the
+//! timer stops, so it measures finished GPU work, not launch latency.
+//!
+//! Accuracy: 256 sampled output elements against an f64 reference computed
+//! from the f32 inputs. `rel_err = ||gpu - ref||₂ / ||ref||₂` over those
+//! elements. Tolerances, from each format's unit roundoff u:
+//! - FP32 (u = 2⁻²⁴ ≈ 6e-8): 5e-5, which allows √k·u growth at k = 8192
+//!   with a wide margin;
+//! - TF32 and FP16 (10-bit mantissa, u = 2⁻¹¹ ≈ 4.9e-4, for the rounded
+//!   inputs, and for FP16 also the rounded output): 2e-3, about 4u. Random
+//!   rounding errors give about u, independent of k, because both the
+//!   error and ||ref|| grow as √k.
 //!
 //! One line per (mode, shape):
-//! `BENCH impl=ferrum mode=<mode> shape=<m>x<k>x<n> gflops=<g> max_err=<e> status=<ok|FAIL|unsupported>`
+//! `BENCH impl=ferrum mode=<mode> shape=<m>x<k>x<n> gflops=<g> rel_err=<e> status=<ok|FAIL|unsupported>`
 //!
 //! Exit code: 0 when every line is `ok` or `unsupported`, 1 when any is
 //! `FAIL`, 2 when there is no CUDA device.
@@ -43,13 +55,14 @@ const SHAPES: [(usize, usize, usize); 5] = [
     (128, 3072, 256),
 ];
 
-const CUBLAS_DEFAULT_MATH: i32 = 0;
-const CUBLAS_TF32_TENSOR_OP_MATH: i32 = 3;
+use ferrum_cuda::cublas::{CUBLAS_DEFAULT_MATH, CUBLAS_TF32_TENSOR_OP_MATH};
+
+const MODES: [&str; 5] = ["f32", "tf32", "tensor_f32", "tensor_tf32", "f16"];
 
 fn tolerance(mode: &str) -> f64 {
     match mode {
-        "f32" => 1e-4,
-        _ => 1e-2,
+        "f32" | "tensor_f32" => 5e-5,
+        _ => 2e-3,
     }
 }
 
@@ -77,23 +90,23 @@ fn median_secs(mut run: impl FnMut() -> std::result::Result<(), String>) -> std:
     Ok(times[times.len() / 2])
 }
 
-/// Max normalized error of `c` (row-major [m, n]) on 64 sampled elements.
-fn max_err(a: &[f32], b: &[f32], c: &[f32], m: usize, k: usize, n: usize) -> f64 {
-    let mut worst = 0.0f64;
-    for s in 0..64usize {
+/// `||c - ref||₂ / ||ref||₂` over 256 sampled elements of `c` (row-major
+/// `[m, n]`), with `ref` computed in f64. Infinite if any sample is not
+/// finite.
+fn rel_err(a: &[f32], b: &[f32], c: &[f32], m: usize, k: usize, n: usize) -> f64 {
+    let (mut diff2, mut ref2) = (0.0f64, 0.0f64);
+    for s in 0..256usize {
         let i = (s * 7919) % m;
         let j = (s * 104_729) % n;
-        let (mut exact, mut scale) = (0.0f64, 0.0f64);
-        for p in 0..k {
-            let prod = a[i * k + p] as f64 * b[p * n + j] as f64;
-            exact += prod;
-            scale += prod.abs();
-        }
+        let exact: f64 = (0..k).map(|p| a[i * k + p] as f64 * b[p * n + j] as f64).sum();
         let got = c[i * n + j] as f64;
-        let err = if got.is_finite() { (got - exact).abs() / scale.max(1e-30) } else { f64::INFINITY };
-        worst = worst.max(err);
+        if !got.is_finite() {
+            return f64::INFINITY;
+        }
+        diff2 += (got - exact).powi(2);
+        ref2 += exact * exact;
     }
-    worst
+    (diff2 / ref2.max(1e-300)).sqrt()
 }
 
 fn to_bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -148,8 +161,14 @@ fn run_cublas(
     Ok((secs, out))
 }
 
-/// Runs `Tensor::matmul` on `Device::Cuda(0)`.
-fn run_tensor(a: &[f32], b: &[f32], (m, k, n): (usize, usize, usize)) -> std::result::Result<(f64, Vec<f32>), String> {
+/// Runs `Tensor::matmul` on `Device::Cuda(0)`, with TF32 allowed or not.
+fn run_tensor(
+    a: &[f32],
+    b: &[f32],
+    (m, k, n): (usize, usize, usize),
+    tf32: bool,
+) -> std::result::Result<(f64, Vec<f32>), String> {
+    ferrum_cuda::set_allow_tf32(tf32);
     let gpu = Device::Cuda(0);
     let at = Tensor::from_slice(a, [m, k], gpu).map_err(|e| e.to_string())?;
     let bt = Tensor::from_slice(b, [k, n], gpu).map_err(|e| e.to_string())?;
@@ -180,40 +199,42 @@ fn main() {
         let a = fill(m * k, 2 * mi as u64 + 1);
         let b = fill(k * n, 2 * mi as u64 + 2);
         let flops = 2.0 * (m * n * k) as f64;
-        for mode in ["f32", "tf32", "tensor_f32", "f16"] {
+        for mode in MODES {
             let label = format!("BENCH impl=ferrum mode={mode} shape={m}x{k}x{n}");
             let needs = match mode {
-                "tf32" => Some((8, "TF32 needs compute capability 8.0+")),
+                "tf32" | "tensor_tf32" => Some((8, "TF32 needs compute capability 8.0+")),
                 "f16" => Some((7, "FP16 Tensor Cores need compute capability 7.0+")),
                 _ => None,
             };
             if let Some((major, why)) = needs {
                 if cc.0 < major {
-                    println!("{label} gflops=- max_err=- status=unsupported ({why})");
+                    println!("{label} gflops=- rel_err=- status=unsupported ({why})");
                     continue;
                 }
             }
-            let result = if mode == "tensor_f32" {
-                run_tensor(&a, &b, shape)
+            let result = if mode.starts_with("tensor_") {
+                let r = run_tensor(&a, &b, shape, mode == "tensor_tf32");
+                ferrum_cuda::set_allow_tf32(false);
+                r
             } else {
                 run_cublas(&dev, mode, &a, &b, shape)
             };
             match result {
                 Ok((secs, c)) => {
-                    let err = max_err(&a, &b, &c, m, k, n);
+                    let err = rel_err(&a, &b, &c, m, k, n);
                     let ok = err <= tolerance(mode);
                     if !ok {
                         failed += 1;
                     }
                     println!(
-                        "{label} gflops={:.1} max_err={err:.2e} status={}",
+                        "{label} gflops={:.1} rel_err={err:.2e} status={}",
                         flops / secs / 1e9,
                         if ok { "ok" } else { "FAIL" }
                     );
                 }
                 Err(e) => {
                     failed += 1;
-                    println!("{label} gflops=- max_err=- status=FAIL ({e})");
+                    println!("{label} gflops=- rel_err=- status=FAIL ({e})");
                 }
             }
         }
