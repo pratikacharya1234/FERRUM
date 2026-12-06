@@ -2,20 +2,31 @@
 //!
 //! This is the bridge that makes `Tensor` ops on `Device::Cuda` execute on
 //! the GPU: element-wise and reduction ops run NVRTC-compiled kernels
-//! (`kernel_launch`), matmul runs cuBLAS SGEMM (TF32 enabled). Errors
+//! (`kernel_launch`), matmul runs cuBLAS SGEMM. Errors
 //! propagate — there are no CPU fallbacks on this path; if a kernel or
 //! library is unavailable the tensor op fails loudly.
 //!
 //! Call [`register_gpu_backend`] once at startup (before any CUDA tensor
 //! compute) to install it.
+//!
+//! # FP32 matmul precision
+//!
+//! `Tensor::matmul` on CUDA computes in full FP32 by default, like PyTorch
+//! (`torch.backends.cuda.matmul.allow_tf32 = False`), so GPU results match
+//! the CPU path to FP32 rounding. TF32 Tensor Cores (compute capability
+//! 8.0+: inputs rounded to a 10-bit mantissa, FP32 accumulation, several
+//! times faster) are opt-in: call [`set_allow_tf32`]`(true)` or set
+//! `FERRUM_ALLOW_TF32=1`. Up to 0.5.0 the backend always called
+//! `enable_tf32`, which set the deprecated `CUBLAS_TENSOR_OP_MATH` mode.
 
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use once_cell::sync::OnceCell;
 
 use ferrum_core::gpu::{GpuBackend, GpuBinaryOp, GpuScalarOp, GpuUnaryOp};
 
-use crate::cublas::CublasHandle;
+use crate::cublas::{CublasHandle, CUBLAS_DEFAULT_MATH, CUBLAS_TF32_TENSOR_OP_MATH};
 use crate::cuda_device::CudaDevice;
 use crate::kernel_launch;
 
@@ -27,14 +38,45 @@ fn cublas() -> Result<&'static CublasHandle, String> {
     CUBLAS
         .get_or_init(|| {
             let device = CudaDevice::new(0).map_err(|e| format!("CudaDevice::new(0): {e}"))?;
-            let handle = CublasHandle::new(Arc::new(device))
-                .map_err(|e| format!("cublasCreate: {e}"))?;
-            // TF32 tensor cores for FP32 GEMM on Ampere+; harmless elsewhere.
-            let _ = handle.enable_tf32();
-            Ok(handle)
+            CublasHandle::new(Arc::new(device)).map_err(|e| format!("cublasCreate: {e}"))
         })
         .as_ref()
         .map_err(|e| e.clone())
+}
+
+/// 0: not decided yet (read `FERRUM_ALLOW_TF32`), 1: full FP32, 2: TF32.
+static TF32: AtomicU8 = AtomicU8::new(0);
+/// Math mode last set on the shared handle; -1 before the first matmul.
+static APPLIED_MATH_MODE: AtomicI32 = AtomicI32::new(-1);
+
+/// Let `Tensor::matmul` on CUDA use TF32 Tensor Cores (`true`) or keep full
+/// FP32 (`false`, the default). Takes effect at the next matmul.
+pub fn set_allow_tf32(allow: bool) {
+    TF32.store(if allow { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// Whether `Tensor::matmul` on CUDA may use TF32: the last
+/// [`set_allow_tf32`] value, else `FERRUM_ALLOW_TF32=1`, else `false`.
+pub fn allow_tf32() -> bool {
+    match TF32.load(Ordering::Relaxed) {
+        0 => {
+            let allow = std::env::var("FERRUM_ALLOW_TF32").as_deref() == Ok("1");
+            let _ = TF32.compare_exchange(0, if allow { 2 } else { 1 }, Ordering::Relaxed, Ordering::Relaxed);
+            TF32.load(Ordering::Relaxed) == 2
+        }
+        v => v == 2,
+    }
+}
+
+/// The shared handle, with the math mode [`allow_tf32`] asks for.
+fn cublas_for_matmul() -> Result<&'static CublasHandle, String> {
+    let handle = cublas()?;
+    let mode = if allow_tf32() { CUBLAS_TF32_TENSOR_OP_MATH } else { CUBLAS_DEFAULT_MATH };
+    if APPLIED_MATH_MODE.load(Ordering::Relaxed) != mode {
+        handle.set_math_mode(mode).map_err(|e| e.to_string())?;
+        APPLIED_MATH_MODE.store(mode, Ordering::Relaxed);
+    }
+    Ok(handle)
 }
 
 pub struct CudaComputeBackend;
@@ -49,7 +91,7 @@ impl GpuBackend for CudaComputeBackend {
         k: usize,
         n: usize,
     ) -> Result<(), String> {
-        let handle = cublas()?;
+        let handle = cublas_for_matmul()?;
         handle
             .sgemm(
                 false,

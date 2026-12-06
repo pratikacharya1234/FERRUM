@@ -27,16 +27,20 @@ use crate::stream::CudaStream;
 
 type CuStreamBeginCaptureFn = unsafe extern "C" fn(u64, u32) -> i32;
 type CuStreamEndCaptureFn = unsafe extern "C" fn(u64, *mut *mut c_void) -> i32;
-type CuGraphInstantiateFn =
-    unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut c_void, *mut c_void, u64) -> i32;
+/// `cuGraphInstantiateWithFlags(exec, graph, flags)` (CUDA 11.4+). The
+/// `cuGraphInstantiate_v2` signature (error node, log buffer) exists only in
+/// CUDA 11 headers.
+type CuGraphInstantiateFn = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u64) -> i32;
 type CuGraphLaunchFn = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 type CuGraphDestroyFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type CuGraphExecDestroyFn = unsafe extern "C" fn(*mut c_void) -> i32;
 
 // ── Constants ─────────────────────────────────────────────────────────
 
-/// Capture mode: global capture of all operations.
-const CU_STREAM_CAPTURE_MODE_GLOBAL: u32 = 0;
+/// Capture mode: only this thread's unsafe API calls invalidate the
+/// capture. With `GLOBAL` (0) any other thread allocating memory while a
+/// capture is open (parallel tests, a data loader) breaks it.
+const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: u32 = 1;
 
 // ── CUDA Graph ────────────────────────────────────────────────────────
 
@@ -74,15 +78,17 @@ impl CudaGraph {
     ) -> Result<Self, CudaError> {
         device.set_current()?;
 
+        // Exported driver symbol names: BeginCapture has a `_v2`, EndCapture
+        // does not. Looking up "cuStreamEndCapture_v2" failed on every
+        // driver, so capture never started.
         let begin_fn: CuStreamBeginCaptureFn =
             resolve_graph_symbol("cuStreamBeginCapture_v2")?;
-        let end_fn: CuStreamEndCaptureFn =
-            resolve_graph_symbol("cuStreamEndCapture_v2")?;
+        let end_fn: CuStreamEndCaptureFn = resolve_graph_symbol("cuStreamEndCapture")?;
         let instantiate_fn: CuGraphInstantiateFn =
-            resolve_graph_symbol("cuGraphInstantiate_v2")?;
+            resolve_graph_symbol("cuGraphInstantiateWithFlags")?;
 
         // Begin capture
-        let result = unsafe { (begin_fn)(stream.handle(), CU_STREAM_CAPTURE_MODE_GLOBAL) };
+        let result = unsafe { (begin_fn)(stream.handle(), CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) };
         if result != 0 {
             return Err(CudaError::DriverError {
                 message: format!("cuStreamBeginCapture failed: {result}"),
@@ -103,15 +109,7 @@ impl CudaGraph {
 
         // Instantiate the graph
         let mut exec: *mut c_void = std::ptr::null_mut();
-        let result = unsafe {
-            (instantiate_fn)(
-                &mut exec,
-                graph,
-                std::ptr::null_mut(), // error node
-                std::ptr::null_mut(), // log buffer
-                0,                     // log buffer size
-            )
-        };
+        let result = unsafe { (instantiate_fn)(&mut exec, graph, 0) };
         if result != 0 {
             unsafe {
                 let destroy_fn: CuGraphDestroyFn = resolve_graph_symbol("cuGraphDestroy")?;
@@ -241,7 +239,9 @@ fn resolve_graph_symbol<T>(name: &str) -> CudaResult<T> {
         let ptr = libc::dlsym(lib, c_name.as_ptr());
         libc::dlclose(lib);
         if ptr.is_null() {
-            return Err(CudaError::NotAvailable);
+            return Err(CudaError::DriverError {
+                message: format!("libcuda.so.1 has no symbol {name}"),
+            });
         }
         Ok(std::mem::transmute_copy::<*mut c_void, T>(&ptr))
     }
@@ -261,20 +261,26 @@ mod tests {
         let device = Arc::new(device);
         let stream = CudaStream::new(device.clone()).unwrap();
 
-        // Capture a simple memory operation
-        let mut buf = CudaBuffer::new(device.clone(), 1024).unwrap();
-        let data = vec![1.0f32; 256];
-        let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
-
+        // Capture an async memset on the capturing stream. (The old test
+        // captured a synchronous cuMemcpyHtoD, which runs on the legacy
+        // stream; that is illegal during capture and invalidates it.)
+        type MemsetD32AsyncFn = unsafe extern "C" fn(u64, u32, usize, u64) -> i32;
+        let memset: MemsetD32AsyncFn = resolve_graph_symbol("cuMemsetD32Async").unwrap();
+        let buf = CudaBuffer::new(device.clone(), 1024).unwrap();
+        let pattern = 1.5f32.to_bits();
+        let mut captured = -1;
         let graph = CudaGraph::capture(&device, &stream, || {
-            let _ = buf.copy_from_host(&bytes);
+            captured = unsafe { memset(buf.ptr(), pattern, 256, stream.handle()) };
         });
-
         let Some(graph) = crate::cuda_device::test_gpu::ok_or_skip(graph, "CudaGraph::capture") else {
             return;
         };
-        assert!(graph.launch(&stream).is_ok());
-        assert!(stream.synchronize().is_ok());
+        assert_eq!(captured, 0, "cuMemsetD32Async during capture");
+        graph.launch(&stream).unwrap();
+        stream.synchronize().unwrap();
+        let mut out = vec![0u8; 1024];
+        buf.copy_to_host(&mut out).unwrap();
+        assert!(out.chunks_exact(4).all(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) == 1.5));
     }
 
     #[test]
@@ -291,6 +297,6 @@ mod tests {
         let Some(runner) = crate::cuda_device::test_gpu::ok_or_skip(runner, "GraphRunner::capture") else {
             return;
         };
-        assert!(runner.launch().is_ok());
+        runner.launch_and_sync().unwrap();
     }
 }

@@ -138,6 +138,11 @@ pub struct CublasHandle {
 unsafe impl Send for CublasHandle {}
 unsafe impl Sync for CublasHandle {}
 
+/// `cublasMath_t`: FP32 GEMM in full FP32.
+pub const CUBLAS_DEFAULT_MATH: i32 = 0;
+/// `cublasMath_t`: FP32 GEMM on TF32 Tensor Cores (compute capability 8.0+).
+pub const CUBLAS_TF32_TENSOR_OP_MATH: i32 = 3;
+
 impl CublasHandle {
     /// Create a new cuBLAS handle via `cublasCreate`.
     pub fn new(device: Arc<CudaDevice>) -> CudaResult<Self> {
@@ -170,23 +175,22 @@ impl CublasHandle {
         Ok(())
     }
 
-    /// Enable TF32 Tensor Core math (for A100+).
+    /// Use TF32 Tensor Cores for FP32 GEMM (`CUBLAS_TF32_TENSOR_OP_MATH`,
+    /// compute capability 8.0+): inputs rounded to a 10-bit mantissa, FP32
+    /// accumulation.
     ///
-    /// TF32 uses 10-bit mantissa (vs FP32's 23-bit) but runs on Tensor Cores,
-    /// giving 8x throughput with slight precision loss.
+    /// In 0.5.0 this set math mode 1 (`CUBLAS_TENSOR_OP_MATH`), which is
+    /// deprecated since CUDA 11 and lets cuBLAS run FP32 GEMM with FP16
+    /// down-conversion, and it ignored errors.
     pub fn enable_tf32(&self) -> CudaResult<()> {
-        let fns = get_cublas_fns()?;
-        let result = unsafe { (fns.set_math_mode)(self.handle, 1) };
-        let _ = result;
-        Ok(())
+        self.set_math_mode(CUBLAS_TF32_TENSOR_OP_MATH)
     }
 
     /// Set the cuBLAS math mode (`cublasSetMathMode`) and return its error.
     ///
-    /// `0` = `CUBLAS_DEFAULT_MATH` (FP32 GEMM in full FP32),
-    /// `3` = `CUBLAS_TF32_TENSOR_OP_MATH` (FP32 GEMM on TF32 Tensor Cores,
-    /// compute capability 8.0+). [`Self::enable_tf32`] sets mode `1`
-    /// (`CUBLAS_TENSOR_OP_MATH`, deprecated since CUDA 11) and ignores errors.
+    /// [`CUBLAS_DEFAULT_MATH`] (0): FP32 GEMM in full FP32.
+    /// [`CUBLAS_TF32_TENSOR_OP_MATH`] (3): FP32 GEMM on TF32 Tensor Cores,
+    /// compute capability 8.0+.
     pub fn set_math_mode(&self, mode: i32) -> CudaResult<()> {
         let fns = get_cublas_fns()?;
         let result = unsafe { (fns.set_math_mode)(self.handle, mode) };
@@ -281,9 +285,15 @@ impl CublasHandle {
     /// * `CUBLAS_COMPUTE_32F = 68` - FP32 accumulation
     /// * `CUBLAS_COMPUTE_32F_FAST_16F = 74` - FP32 accumulation, FP16 Tensor Core math
     ///
-    /// The algorithm is fixed to `CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99`.
-    /// Deprecated on CUDA 12 but measurably faster than `CUBLAS_GEMM_DEFAULT`
-    /// (-1) for FP16 on A100 (272 vs 230 TFLOPS at 4096^3).
+    /// Row-major, like [`Self::sgemm`]: A is `m×k` (`lda`), B is `k×n`
+    /// (`ldb`), C is `m×n` (`ldc`). cuBLAS is column-major, so this computes
+    /// `Cᵀ = Bᵀ·Aᵀ` (B and A swapped, `n` and `m` swapped). In 0.5.0 it
+    /// passed the operands unswapped: square shapes gave `B·A`, and
+    /// 128×3072×256 was rejected (`ldb` = 256 < `k` = 3072).
+    ///
+    /// The algorithm is fixed to `CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99`
+    /// (deprecated in CUDA 12, still accepted). An earlier note here said it
+    /// beat `CUBLAS_GEMM_DEFAULT` on an A100; that has not been reproduced.
     pub fn gemm_ex(
         &self,
         transa: bool,
@@ -306,24 +316,24 @@ impl CublasHandle {
     ) -> CudaResult<()> {
         let fns = get_cublas_fns()?;
 
-        let transa_cublas = if transa { 1 } else { 0 };
-        let transb_cublas = if transb { 1 } else { 0 };
+        let transa_cublas = if transb { 1 } else { 0 };
+        let transb_cublas = if transa { 1 } else { 0 };
 
         let result = unsafe {
             (fns.gemm_ex)(
                 self.handle,
                 transa_cublas,
                 transb_cublas,
-                m,
                 n,
+                m,
                 k,
                 alpha,
-                a_ptr as *const c_void,
-                a_type,
-                lda,
                 b_ptr as *const c_void,
                 b_type,
                 ldb,
+                a_ptr as *const c_void,
+                a_type,
+                lda,
                 beta,
                 c_ptr as *mut c_void,
                 c_type,
@@ -343,8 +353,11 @@ impl CublasHandle {
 
     /// FP16 matmul using Tensor Cores.
     ///
-    /// FP16 inputs and output, FP32 accumulation
-    /// (`CUBLAS_COMPUTE_32F_FAST_16F`) for best Tensor Core throughput.
+    /// Row-major (see [`Self::gemm_ex`]). FP16 inputs and output, FP32
+    /// accumulation (`CUBLAS_COMPUTE_32F`), on Tensor Cores where available.
+    ///
+    /// In 0.5.0 this used `CUBLAS_COMPUTE_32F_FAST_16F`, which cuBLAS
+    /// documents for FP32 inputs only.
     pub fn gemm_f16(
         &self,
         transa: bool,
@@ -378,14 +391,14 @@ impl CublasHandle {
             c_ptr,
             2, // CUDA_R_16F (output in FP16, matching what callers allocate)
             ldc,
-            74, // CUBLAS_COMPUTE_32F_FAST_16F (FP32 accumulate on FP16 Tensor Cores)
+            68, // CUBLAS_COMPUTE_32F: FP32 accumulation
         )
     }
 
     /// FP16 matmul using cublasHgemm (simpler API, FP16 in → FP16 out).
     ///
-    /// Uses half-precision for alpha/beta and output.
-    /// On A100, this uses Tensor Cores for ~2x throughput vs TF32.
+    /// Row-major (see [`Self::gemm_ex`]). Half-precision alpha/beta and
+    /// output, half-precision accumulation.
     pub fn hgemm(
         &self,
         transa: bool,
@@ -404,22 +417,22 @@ impl CublasHandle {
     ) -> CudaResult<()> {
         let fns = get_cublas_fns()?;
 
-        let transa_cublas = if transa { 1 } else { 0 };
-        let transb_cublas = if transb { 1 } else { 0 };
+        let transa_cublas = if transb { 1 } else { 0 };
+        let transb_cublas = if transa { 1 } else { 0 };
 
         let result = unsafe {
             (fns.hgemm)(
                 self.handle,
                 transa_cublas,
                 transb_cublas,
-                m,
                 n,
+                m,
                 k,
                 &alpha as *const u16 as *const c_void,
-                a_ptr as *const c_void,
-                lda,
                 b_ptr as *const c_void,
                 ldb,
+                a_ptr as *const c_void,
+                lda,
                 &beta as *const u16 as *const c_void,
                 c_ptr as *mut c_void,
                 ldc,
@@ -471,7 +484,7 @@ pub fn cublas_matmul_f32(
         handle.set_stream(s)?;
     }
 
-    // Enable TF32 for A100+
+    // TF32 on compute capability 8.0+; older GPUs keep full FP32.
     let _ = handle.enable_tf32();
 
     handle.sgemm(
