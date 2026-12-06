@@ -7,10 +7,13 @@ code 2.
 
 What it runs: `nvidia-smi` and the git commit; Rust 1.83+ (installed if
 missing); a release build with `ferrum-core`'s `cuda` feature; the `gpu_smoke`
-example; the `ferrum-cuda` unit tests with `FERRUM_REQUIRE_GPU=1`, so the 19
+example (all 76 checks must pass; it runs every check and lists each
+failure); the `ferrum-cuda` unit tests with `FERRUM_REQUIRE_GPU=1`, so the 19
 GPU tests fail instead of returning early; `gpu_matmul_bench` (F32, TF32, FP16,
-and `Tensor::matmul`) against `gpu_matmul_bench.py` (PyTorch) on the same GPU;
-and a 3-epoch CIFAR-10 run on `cuda:0`.
+and `Tensor::matmul` in full FP32 and with TF32 allowed, each checked against
+an f64 reference) against `gpu_matmul_bench.py` (PyTorch) on the same GPU; and
+a 3-epoch CIFAR-10 run on `cuda:0`. It runs with the defaults: full-FP32
+matmul (`FERRUM_ALLOW_TF32` unset).
 
 ## 1. Start an A100 session
 
@@ -54,6 +57,17 @@ with uncommitted changes is not a result for that commit.
 
 The first run installs Rust, builds in release mode and downloads CIFAR-10
 (about 170 MB), so it takes a while. The last block of output is the summary.
+
+If CIFAR-10 is already on the machine (for example on a mounted Google Drive),
+pass it to skip the download: the `cifar-10-batches-bin` directory, a
+directory containing it, or `cifar-10-binary.tar.gz`:
+
+```
+!cd /content/FERRUM && bash colab_gpu_check.sh --cifar10 /content/drive/MyDrive/cifar-10-batches-bin
+```
+
+A path that does not hold the dataset fails the CIFAR-10 check; it does not
+fall back to downloading.
 
 ## 4. Send back
 

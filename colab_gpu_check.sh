@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # FERRUM GPU check for a Colab A100 (any NVIDIA GPU works; the log records which).
 #
-#   bash colab_gpu_check.sh
+#   bash colab_gpu_check.sh [--cifar10 PATH]
+#
+# PATH (or the CIFAR10_PATH environment variable) is a CIFAR-10 binary
+# dataset already on disk: the cifar-10-batches-bin directory, a directory
+# containing it, or cifar-10-binary.tar.gz. Without it the script uses
+# data/cifar-10-batches-bin, downloading it if missing.
 #
 # Runs, in order: GPU and commit info, Rust >= 1.83 setup, a release build with
 # ferrum-core's `cuda` feature, the gpu_smoke example, the ferrum-cuda unit tests
@@ -16,6 +21,17 @@
 
 set -uo pipefail
 
+CIFAR_ARG="${CIFAR10_PATH:-}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --cifar10) CIFAR_ARG="${2:-}"; shift 2 ;;
+        --cifar10=*) CIFAR_ARG="${1#*=}"; shift ;;
+        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        *) echo "unknown argument: $1 (see --help)" >&2; exit 64 ;;
+    esac
+done
+[ -n "$CIFAR_ARG" ] && CIFAR_ARG="$(cd "$(dirname "$CIFAR_ARG")" 2>/dev/null && pwd)/$(basename "$CIFAR_ARG")"
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO" || exit 1
 STAMP="$(date -u +%Y%m%d-%H%M%SZ)"
@@ -24,6 +40,10 @@ exec > >(tee -a "$LOG") 2>&1
 
 MIN_RUST="1.83.0"
 export FERRUM_REQUIRE_GPU=1
+# Defaults only: full-FP32 matmul and a real GPU run of gpu_smoke.
+unset FERRUM_ALLOW_TF32 FERRUM_SMOKE_SELFTEST
+# gpu_smoke checks in this commit; fewer passing means some did not run.
+SMOKE_CHECKS=76
 export CARGO_TERM_COLOR=never
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
 
@@ -131,9 +151,9 @@ if [ "$BUILT" = 1 ]; then
     out="$("$EX/gpu_smoke" 2>&1)"; rc=$?
     echo "$out"
     line="$(echo "$out" | grep -E '^[0-9]+ passed, [0-9]+ failed$' | tail -1)"
-    if echo "$out" | grep -q 'SKIPPED'; then
-        record FAIL "gpu_smoke" "skipped: no CUDA device seen by FERRUM"
-    elif [ $rc -eq 0 ] && [[ "$line" =~ ^([0-9]+)\ passed,\ 0\ failed$ ]] && [ "${BASH_REMATCH[1]}" -gt 0 ]; then
+    if echo "$out" | grep -qE 'SKIPPED|SELF-TEST'; then
+        record FAIL "gpu_smoke" "did not run on the GPU"
+    elif [ $rc -eq 0 ] && [[ "$line" =~ ^([0-9]+)\ passed,\ 0\ failed$ ]] && [ "${BASH_REMATCH[1]}" -eq "$SMOKE_CHECKS" ]; then
         record PASS "gpu_smoke" "$line"
     else
         record FAIL "gpu_smoke" "exit $rc${line:+, $line}"
@@ -210,7 +230,7 @@ bench_status() {  # $1 = bench output, $2 = impl, $3 = mode
     else echo "FAIL|$ok ok, $uns unsupported of $n"
     fi
 }
-for impl_mode in ferrum:f32 ferrum:tf32 ferrum:f16 ferrum:tensor_f32 pytorch:f32 pytorch:tf32 pytorch:f16; do
+for impl_mode in ferrum:f32 ferrum:tf32 ferrum:f16 ferrum:tensor_f32 ferrum:tensor_tf32 pytorch:f32 pytorch:tf32 pytorch:f16; do
     impl="${impl_mode%%:*}"; mode="${impl_mode#*:}"
     if [ "$impl" = ferrum ]; then src="$FERRUM_BENCH"; else src="$TORCH_BENCH"; fi
     if [ "$impl" = ferrum ] && [ "$BUILT" != 1 ]; then record SKIP "matmul $impl $mode" "build failed"; continue; fi
@@ -223,23 +243,39 @@ for impl_mode in ferrum:f32 ferrum:tf32 ferrum:f16 ferrum:tensor_f32 pytorch:f32
 done
 
 section "Matmul comparison (GFLOP/s, same GPU; ratio = FERRUM / PyTorch)"
-printf '%-11s %-16s %12s %12s %8s\n' mode shape ferrum pytorch ratio
+printf '%-12s %-16s %12s %12s %8s\n' mode shape ferrum pytorch ratio
 gf() { echo "$1" | grep -E "^BENCH impl=$2 mode=$3 shape=$4 " | sed -n 's/.* gflops=\([^ ]*\).*/\1/p' | head -1; }
-for mode in f32 tf32 f16 tensor_f32; do
+for mode in f32 tf32 tensor_f32 tensor_tf32 f16; do
     for shape in $(echo "$FERRUM_BENCH" | grep -E "^BENCH impl=ferrum mode=$mode " | sed -n 's/.* shape=\([^ ]*\).*/\1/p'); do
         f="$(gf "$FERRUM_BENCH" ferrum "$mode" "$shape")"
-        p="$(gf "$TORCH_BENCH" pytorch "$mode" "$shape")"
+        p="$(gf "$TORCH_BENCH" pytorch "${mode#tensor_}" "$shape")"
         r="-"
         [[ "$f" =~ ^[0-9.]+$ && "$p" =~ ^[0-9.]+$ ]] && r="$(awk -v a="$f" -v b="$p" 'BEGIN{ if (b>0) printf "%.2f", a/b; else print "-" }')"
-        printf '%-11s %-16s %12s %12s %8s\n' "$mode" "$shape" "${f:--}" "${p:--}" "$r"
+        printf '%-12s %-16s %12s %12s %8s\n' "$mode" "$shape" "${f:--}" "${p:--}" "$r"
     done
 done
-echo "tensor_f32 is Tensor::matmul (the training path); PyTorch has no matching mode."
+echo "tensor_* is Tensor::matmul (the training path), compared with PyTorch f32 / tf32."
+echo "rel_err per FERRUM line is against an f64 reference; see gpu_matmul_bench.rs for tolerances."
 
 # ── 7. CIFAR-10 on GPU ────────────────────────────────────────────────
 section "CIFAR-10 short run on GPU"
 CIFAR_DIR="$REPO/data/cifar-10-batches-bin"
-if [ ! -f "$CIFAR_DIR/data_batch_1.bin" ] || [ ! -f "$CIFAR_DIR/test_batch.bin" ]; then
+cifar_ok() { [ -f "$1/data_batch_1.bin" ] && [ -f "$1/test_batch.bin" ]; }
+if [ -n "$CIFAR_ARG" ]; then
+    echo "Pre-downloaded CIFAR-10: $CIFAR_ARG"
+    if [ -f "$CIFAR_ARG" ]; then
+        mkdir -p "$REPO/data" && tar xzf "$CIFAR_ARG" -C "$REPO/data" || echo "could not extract $CIFAR_ARG"
+    elif cifar_ok "$CIFAR_ARG"; then
+        CIFAR_DIR="$CIFAR_ARG"
+    elif cifar_ok "$CIFAR_ARG/cifar-10-batches-bin"; then
+        CIFAR_DIR="$CIFAR_ARG/cifar-10-batches-bin"
+    else
+        echo "no data_batch_1.bin and test_batch.bin in $CIFAR_ARG or $CIFAR_ARG/cifar-10-batches-bin"
+    fi
+fi
+if [ -n "$CIFAR_ARG" ] && ! cifar_ok "$CIFAR_DIR"; then
+    :   # a given path that does not work is a failure, not a silent download
+elif ! cifar_ok "$CIFAR_DIR"; then
     echo "Downloading CIFAR-10 (~170 MB, resumable)..."
     mkdir -p "$REPO/data"
     curl -fL -C - --retry 3 -o "$REPO/data/cifar-10-binary.tar.gz" \
@@ -248,8 +284,9 @@ if [ ! -f "$CIFAR_DIR/data_batch_1.bin" ] || [ ! -f "$CIFAR_DIR/test_batch.bin" 
 fi
 if [ "$BUILT" != 1 ]; then
     record SKIP "CIFAR-10 on GPU" "build failed"
-elif [ ! -f "$CIFAR_DIR/data_batch_1.bin" ]; then
-    record FAIL "CIFAR-10 on GPU" "dataset download failed"
+elif ! cifar_ok "$CIFAR_DIR"; then
+    if [ -n "$CIFAR_ARG" ]; then why="no dataset at $CIFAR_ARG"; else why="dataset download failed"; fi
+    record FAIL "CIFAR-10 on GPU" "$why"
 else
     out="$(CIFAR10_DEVICE=cuda CIFAR10_DIR="$CIFAR_DIR" CIFAR10_TRAIN=5000 CIFAR10_TEST=1000 \
            CIFAR10_EPOCHS=3 CIFAR10_MIN_ACC=0.25 "$EX/cifar10" 2>&1)"; rc=$?
