@@ -474,6 +474,7 @@ version = "0.5.0"
 dependencies = [
  "crossbeam-channel",
  "ferrum-core",
+ "libc",
  "parking_lot",
  "rayon",
  "thiserror 1.0.69",
