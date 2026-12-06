@@ -3,6 +3,88 @@
 All notable changes to FERRUM. Versions follow [SemVer](https://semver.org/);
 while the version is 0.x, a minor release may break the API.
 
+## Unreleased (0.4.0)
+
+### Bugs in 0.3.0, fixed here
+
+If you use 0.3.0, check whether these affect you. The first two give wrong
+numbers without an error.
+
+- **`matmul` on a row slice gave wrong values, silently.** The CPU kernel
+  ignored a tensor's storage offset, so a view that starts past row 0 of its
+  storage (`narrow` along dim 0, and `squeeze`/`unsqueeze`/`reshape` of such a
+  view) was multiplied as if it started at row 0. `narrow` errors on the
+  gradient tape, so this hit inference and code outside the tape. Copying the
+  view with `to_vec` / `from_slice` first avoids it in 0.3.0.
+- **`log_softmax` underflowed, and cross-entropy built on it returned NaN.**
+  `log_softmax` was `log(softmax(x))`: once one logit led another by about 100
+  (f32 `exp` underflow) that entry became `-inf` instead of a large negative
+  number. `cross_entropy_loss(log_softmax(x), onehot)` then returned `NaN`
+  (`0 · -inf` for the non-target classes) and its gradient was `NaN`;
+  `nll_loss` returned `inf`. Smaller gaps were computed correctly.
+- **The backward of a matrix-vector product failed** with a shape error
+  (`t()` on the 1-D operand). Loud, not silent.
+- **`init_process_group` could not be retried.** A failed call (e.g.
+  `rank >= world_size`) left the group marked initialized, so every later call
+  returned `AlreadyInitialized` until `destroy_process_group`.
+- **`cargo build -p ferrum-core --no-default-features` did not compile**
+  (`Send`/`Sync` impls for a CUDA-only type were not feature-gated).
+- **The declared minimum Rust version was wrong.** `rust-version` said 1.75,
+  but the 0.3.0 lockfile needs 1.81 (`half` 2.7; `rayon` 1.11 needs 1.80).
+- `Embedding::with_padding_idx` dropped `requires_grad` from the weight. In
+  0.3.0 `Embedding` had no backward, so the only visible effect was that
+  `parameters()` returned a weight that did not require a gradient.
+- `ferrum-distributed`'s tests `test_init_destroy` and `test_get_rank_world_size`
+  shared the global process group across test threads and failed about 1 run
+  in 30 (test-only).
+
+### Breaking changes
+
+- **Minimum Rust version is 1.83.** The new matmul kernel depends on `gemm`
+  0.19, whose `pulp` dependency needs 1.83 (checked with the 1.81, 1.82 and
+  1.83 toolchains). CI now builds and tests with 1.83.
+- **`Embedding` with `padding_idx` returns the stored row**, as PyTorch does,
+  instead of forcing zeros. The row is zero after `with_padding_idx` and gets no
+  gradient, so it stays zero in training; only a weight loaded with a non-zero
+  padding row gives different output.
+
+### Changed behaviour
+
+- **`silu` and `Embedding` train.** In 0.3.0 they returned an error on the tape
+  when a gradient was needed; they now record a backward. Repeated indices
+  accumulate their gradients and the `padding_idx` row gets none, as in PyTorch.
+- **`matmul` accepts the shapes `torch.matmul` does**: stacks of matrices whose
+  leading dimensions broadcast (`[b, m, k] @ [k, n]`, `[b, 1, m, k] @ [h, k, n]`)
+  and 1-D operands (vector-matrix, matrix-vector, dot product), all with
+  backward. 0.3.0 returned `NotImplemented` for anything but 2-D @ 2-D, 2-D @
+  1-D and 1-D @ 2-D. Batch dimensions that do not broadcast are an error.
+  Batched matmul on CUDA tensors returns `NotImplemented`; 2-D is unchanged.
+- **`matmul` results can differ from 0.3.0 in the last bits.** The new kernel
+  sums in a different order (blocked SIMD instead of a sequential loop).
+- **`log_softmax` values change** where 0.3.0 underflowed (above) and by
+  rounding elsewhere; the sum is accumulated in f64.
+- `Embedding` rejects an out-of-range index, negative ones included, before
+  doing any work (0.3.0 also errored, from inside the lookup loop).
+
+### Added
+
+- `RMSNorm`, `RotaryEmbedding`, `causal_mask`, `CausalSelfAttention` (rotary
+  embeddings, no biases) and `SwiGLU` in `ferrum-nn`, built from differentiable
+  ops. A 2-layer decoder built from them matches PyTorch in logits, loss, every
+  parameter gradient and one AdamW step (`ferrum-examples/tests/tiny_transformer.rs`).
+- `Linear::from_weights` builds a layer from existing tensors.
+- `examples/matmul_bench.rs` and `matmul_bench.py`: the same CPU matmul
+  benchmark for FERRUM and PyTorch.
+
+### Performance
+
+- CPU `matmul` uses the `gemm` crate (packed SIMD kernels, multithreaded on
+  rayon's pool; `RAYON_NUM_THREADS` sets the thread count) and reads strided
+  operands without copying them. On a 2-core i5-7360U, 1024×1024 went from
+  0.3 GFLOP/s to about 62 on 1 thread and about 90 on 4; PyTorch 2.15 reaches
+  about 85 on both. `ferrum_ops::matmul_tiled` / `matmul_parallel` are unchanged
+  and still slow.
+
 ## 0.3.0 — 2026-12-04
 
 This release makes FERRUM's results match PyTorch where it claims to, and makes
