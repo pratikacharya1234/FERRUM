@@ -72,12 +72,12 @@ is in [CHANGELOG.md](CHANGELOG.md).
 - **CUDA via dlopen**: driver API (`libcuda.so.1`), cuBLAS (`libcublas.so`),
   NVRTC-compiled kernels, a GPU memory pool. Not run yet.
 - **Data utilities**: `Dataset`, `DataLoader`, samplers, transforms.
-- **Tests** (clean clone of `ferrum-0.4.0` at commit d801527, `cargo test
-  --workspace --locked --no-fail-fast`, Linux x86_64, no GPU, 2026-12-05):
-  **273 passed, 0 failed, 28 ignored, 19 GPU-skipped.** The 28 ignored are doc
+- **Tests** (clean clone of `ferrum-0.5.0` at commit 76afac4, `cargo test
+  --workspace --locked --no-fail-fast`, Linux x86_64, no GPU, 2026-12-06):
+  **291 passed, 0 failed, 28 ignored, 19 GPU-skipped.** The 28 ignored are doc
   examples marked `ignore`. The 19 GPU-skipped are `ferrum-cuda` unit tests
   that return early when no CUDA device is found: libtest reports them as
-  `ok`, so its own total is 292 passed, but they test nothing without a GPU.
+  `ok`, so its own total is 310 passed, but they test nothing without a GPU.
 
 ## Known Limitations
 
@@ -212,19 +212,23 @@ the top of `ferrum-examples/examples/train_shakespeare.rs`.
 
 Expected validation loss: about 4.20 at step 0, 2.28 at step 100 and
 **1.52–1.55 at step 2000**. On this machine it is 1.5321, identical to the
-last digit in two runs on different builds. The PyTorch twin,
+last digit in three full runs on three builds (before and after each speed
+change), as are all 21 evaluations and the sample. The PyTorch twin,
 `ferrum-examples/examples/train_shakespeare.py` (`--data input.txt --out
 run-torch --threads 4`), starts from the same weights and sees the same
 batches: the two losses agree to 1e-6 over the first steps, PyTorch ends at
 1.5412, and the largest gap between the curves (sampled every 100 steps) is
 0.017.
 
-Runtime, measured 2026-12-05 on the Intel Core i5-7360U described below
-(4 threads, desktop running): **21 minutes** for the whole command, about
-3,700 tokens/s in steady training and 0.6 GB peak memory. PyTorch 2.15.0
-(CPU wheel) takes 6.5 minutes on the same threads. Before the two
-elementwise-kernel commits of 2026-12-05 FERRUM took 58 minutes
-(1,315 tokens/s).
+Runtime, measured 2026-12-06 on the Intel Core i5-7360U described below
+(2 cores, 4 threads, `RAYON_NUM_THREADS=4`; browser closed, desktop and an
+idle Steam client running), commit 76afac4: **18 minutes** for the whole
+command (17 min 48 s, evaluations and checkpoints included) and 0.6 GB peak
+memory. Steady training runs at **4,481 tokens/s** (median of 3 runs of
+steps 11–40: 4,485, 4,481, 4,414). PyTorch 2.15.0 (CPU wheel) on the same
+threads runs at 12,762 tokens/s and takes 6.5 minutes, so FERRUM is 2.8×
+slower. At the start of 0.5.0 work FERRUM took 58 minutes (1,315 tokens/s);
+see the 0.5.0 changelog for what changed.
 
 ### GPU benchmarks (requires NVIDIA GPU; not run yet)
 
