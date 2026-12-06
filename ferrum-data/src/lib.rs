@@ -36,11 +36,13 @@ pub mod dataset;
 pub mod dataloader;
 pub mod sampler;
 pub mod transform;
+pub mod text;
 
 pub use dataset::{Dataset, TensorDataset, MapDataset, ConcatDataset, Subset, train_test_split};
 pub use dataloader::DataLoader;
 pub use sampler::{Sampler, RandomSampler, SequentialSampler, BatchSampler, DistributedSampler, SubsetRandomSampler, WeightedRandomSampler};
 pub use transform::{Transform, Compose, Normalize};
+pub use text::{split_by_position, CharTokenizer, SplitMix64, Tokenizer, WindowSampler};
 
 /// Prelude module with common imports.
 pub mod prelude {
@@ -48,4 +50,5 @@ pub mod prelude {
     pub use crate::dataloader::*;
     pub use crate::sampler::*;
     pub use crate::transform::*;
+    pub use crate::text::*;
 }
