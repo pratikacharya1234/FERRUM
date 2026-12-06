@@ -28,8 +28,9 @@ FERRUM is an **experimental** deep learning framework written entirely in Rust:
    references.
 2. **A CUDA compute layer** — the CUDA Driver API, cuBLAS, and NVRTC loaded
    at runtime via `dlopen`, so no CUDA toolkit is needed at compile time.
-   **No CUDA code path has been run yet.** It compiles; whether it works
-   is unknown. See [Known Limitations](#known-limitations).
+   **This branch has not passed on any GPU.** An older commit passed the GPU
+   smoke test on a T4; this branch failed it on an L4. See
+   [GPU status](#gpu-status).
 
 This README describes the `ferrum-0.5.0` branch (unreleased). What changed in
 each release, including breaking changes and the 0.3.0 bugs that 0.4.0 fixes,
@@ -70,7 +71,7 @@ is in [CHANGELOG.md](CHANGELOG.md).
   its output and input gradient match PyTorch; its weight gradients are not
   checked.
 - **CUDA via dlopen**: driver API (`libcuda.so.1`), cuBLAS (`libcublas.so`),
-  NVRTC-compiled kernels, a GPU memory pool. Not run yet.
+  NVRTC-compiled kernels, a GPU memory pool. See [GPU status](#gpu-status).
 - **Data utilities**: `Dataset`, `DataLoader`, samplers, transforms.
 - **Tests** (clean clone of `ferrum-0.5.0` at commit 179268a, `cargo test
   --workspace --locked --no-fail-fast`, Linux x86_64, no GPU, 2026-12-06):
@@ -80,16 +81,67 @@ is in [CHANGELOG.md](CHANGELOG.md).
   return early when no CUDA device is found: libtest reports them as `ok`, so
   its own total is 314 passed, but they test nothing without a GPU.
 
+## GPU status
+
+What has been run on a GPU, and what has not:
+
+- **Commit 19c9231 (0.2.0)** passes `gpu_smoke` 41/41 on a Colab T4, but only
+  after its version pins were removed so that it builds there.
+- **This branch (0.5.0 and later) failed `gpu_smoke` on an L4** at the
+  `neg` check, the 14th of 41. `Tensor::neg` had been changed to
+  compute through `scalar_op` with the op name `"neg"`, which the CUDA
+  dispatch in `scalar_op` did not handle, so it returned an error. In
+  that version `gpu_smoke` stopped at the first error, so the checks after
+  `neg` did not run. Runs on this branch also reported three failing
+  `ferrum-cuda` unit tests (a fusion index out of bounds and two
+  `CudaGraph::capture` failures) and a failing FP16 matmul at 128×3072×256.
+- **Fixed since, not yet run on a GPU:**
+  - `neg` on CUDA.
+  - Batched and broadcast `Tensor::matmul` on CUDA, which used to return an
+    error. Attention needs it.
+  - RoPE and the causal mask: they built their tensors on the CPU, a device
+    mismatch for GPU input.
+  - `cat`, `argmax`, `argmin`, `max_dim`, `min_dim`, `to_dtype`, `eye`,
+    `arange` and `linspace` read or wrote storage on the host, which is
+    invalid for CUDA memory. They now copy through the host.
+  - The fusion chain builder now counts inputs per binary op. It used to
+    index them by op position.
+  - Graph capture used the driver symbol `cuStreamEndCapture_v2`, which
+    does not exist. It now uses `cuStreamEndCapture` and
+    `cuGraphInstantiateWithFlags`.
+  - FP16 `gemm_ex`/`hgemm`: they now use the same row-major operand order as
+    `sgemm`, and FP16 uses the `CUBLAS_COMPUTE_32F` compute type.
+  - GPU ops no longer upload a buffer of zeros for every output.
+- **FP32 matmul precision:** `Tensor::matmul` on CUDA now computes in full
+  FP32 by default, like PyTorch. TF32 is opt-in through
+  `ferrum_cuda::set_allow_tf32(true)` or `FERRUM_ALLOW_TF32=1`. Up to 0.5.0 it
+  set the deprecated `CUBLAS_TENSOR_OP_MATH` mode, which allows FP16
+  down-conversion of FP32 GEMM.
+- **Current state:** none of the fixes above has run on a GPU.
+  - `gpu_smoke` now runs every check and lists all failures. It has 76
+    checks: the original 41, plus batched matmul, softmax, log_softmax, SiLU,
+    embedding, RMSNorm, RoPE, cat, argmax and a tiny transformer training
+    step, each compared against the CPU with gradients.
+  - Run CPU against CPU (`FERRUM_SMOKE_SELFTEST=1`), all 76 pass. That tests
+    the program, not the GPU.
+  - `colab_gpu_check.sh` runs `gpu_smoke`, the GPU unit tests, a matmul
+    benchmark against PyTorch and CIFAR-10. See [GPU_CHECK.md](GPU_CHECK.md).
+    There is no GPU claim for this branch until a log from it exists for a
+    specific commit.
+
 ## Known Limitations
 
 Read this before choosing FERRUM for anything real:
 
-1. **No CUDA code path has been run.** It was built and tested on a
-   machine without an NVIDIA GPU, so every GPU path is unexercised: GPU op
-   dispatch, the in-place optimizer updates on GPU, `to_device`, the cuBLAS and
-   NVRTC kernels, and `examples/gpu_smoke.rs` itself. The 0.3.0 fixes for
-   aliased and strided in-place ops are CPU-only; on GPU, an in-place op whose
-   source overlaps its target is a race. Use `Device::Cpu`.
+1. **The GPU path of this branch has not passed on any GPU** (see
+   [GPU status](#gpu-status)). Several ops still run on the host for CUDA
+   tensors: softmax, log_softmax, GELU, SiLU, embedding and its backward,
+   `cat`, `argmax`/`argmin`, `max_dim`/`min_dim`, the ReLU backward mask
+   and the broadcast-gradient reduction. They give correct results but copy
+   the data to the host and back. Layers other than `Linear` create their parameters on the CPU and
+   have no `to_device`. The 0.3.0 fixes for aliased and strided in-place ops
+   are CPU-only; on GPU, an in-place op whose source overlaps its target is a
+   race. Use `Device::Cpu`.
 2. **The raw `ferrum-cuda` matmul is not gradient-guarded.**
    `ferrum_cuda::cudarc_backend::dispatch_matmul` (feature `cudarc`) takes
    `Tensor`s and returns a result with no gradient and no error, unlike the
@@ -143,7 +195,9 @@ Read this before choosing FERRUM for anything real:
      were run locally).
 9. **FP16 matmul uses a CUDA-12-deprecated algorithm constant**
    (`CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99`), chosen from earlier measurements
-   that have not been reproduced since. See `ferrum-cuda/src/cublas.rs`.
+   that have not been reproduced since. Up to 0.5.0 the FP16 path also passed
+   its operands in the wrong order (see [GPU status](#gpu-status)), so those
+   measurements did not compute `A·B`. See `ferrum-cuda/src/cublas.rs`.
 10. **Two GPU features do not compile, so `cargo build --all-features`
     fails.** Neither needs a GPU or a CUDA toolkit to build; their code no
     longer matches the APIs it calls. Neither has been run on any GPU. CI
@@ -253,11 +307,12 @@ threads runs at 12,762 tokens/s and takes 6.5 minutes, so FERRUM is 2.8×
 slower. At the start of 0.5.0 work FERRUM took 58 minutes (1,315 tokens/s);
 see the 0.5.0 changelog for what changed.
 
-### GPU benchmarks (requires NVIDIA GPU; not run yet)
+### GPU check (requires NVIDIA GPU; this branch has not passed on one yet)
 
 ```bash
-cargo run --release --example gpu_smoke   # correctness gate: run this first
-cargo run --release --example bench
+cargo run --release --example gpu_smoke          # correctness gate: run this first
+cargo run --release --example gpu_matmul_bench   # vs gpu_matmul_bench.py (PyTorch)
+bash colab_gpu_check.sh                          # all of the above + CIFAR-10, one log
 ```
 
 ### CPU matmul performance

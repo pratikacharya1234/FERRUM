@@ -10,8 +10,31 @@ This release trains a small language model end to end on the CPU: a
 that resume bit-for-bit and a PyTorch twin that starts from the same weights
 and sees the same batches. It also makes CPU training 3.4× faster.
 
+### GPU fixes (not yet run on a GPU)
+
+This branch failed `gpu_smoke` on an L4 at `neg`; commit 19c9231 passes
+41/41 on a T4 once its version pins are removed. See the README's
+"GPU status" for the full list. In short:
+
+- `neg`, batched/broadcast `Tensor::matmul`, RoPE and the causal mask now
+  work on CUDA tensors. `cat`, `argmax`, `argmin`, `max_dim`, `min_dim`,
+  `to_dtype`, `eye`, `arange` and `linspace` copy through the host instead
+  of reading CUDA memory on the host.
+- `ferrum-cuda`: fusion chains count inputs per binary op; graph capture
+  resolves `cuStreamEndCapture` and `cuGraphInstantiateWithFlags` and
+  captures thread-locally; FP16 `gemm_ex`/`hgemm` are row-major like `sgemm`,
+  with `CUBLAS_COMPUTE_32F`; `enable_tf32` sets TF32 math and returns its
+  error; GPU op outputs are no longer zero-filled from the host.
+- `gpu_smoke` runs every check and lists all failures; 76 checks (41 kept).
+  New: `gpu_matmul_bench` (+ PyTorch twin), `colab_gpu_check.sh`,
+  `GPU_CHECK.md`, `FERRUM_REQUIRE_GPU=1` for the `ferrum-cuda` GPU tests.
+
 ### Changed behaviour
 
+- **`Tensor::matmul` on CUDA is full FP32 by default**, like PyTorch. It
+  used to set cuBLAS's deprecated `CUBLAS_TENSOR_OP_MATH`, which allows FP16
+  down-conversion. TF32 is opt-in: `ferrum_cuda::set_allow_tf32(true)` or
+  `FERRUM_ALLOW_TF32=1`.
 - **Gradients are bit-reproducible.** The autograd engine visited nodes in
   `HashMap` order, so when several gradients reached one tensor (residual
   streams, shared weights) they were summed in a different order on each

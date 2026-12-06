@@ -42,7 +42,7 @@ pub mod profiler;
 pub mod stream;
 pub mod tensor;
 
-pub use backend::{register_gpu_backend, CudaComputeBackend};
+pub use backend::{allow_tf32, register_gpu_backend, set_allow_tf32, CudaComputeBackend};
 pub use cuda_device::{CudaDevice, CudaDeviceManager, DeviceProperties};
 pub use cuda_memory::{CudaBuffer, MemoryPool};
 pub use cublas::{CublasHandle, cublas_matmul_f32, cublas_matmul_f16};

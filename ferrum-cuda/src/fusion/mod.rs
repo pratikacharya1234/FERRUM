@@ -115,36 +115,75 @@ pub fn fuse_and_compile(
     output_shape: Vec<usize>,
 ) -> Result<CompiledKernel, FusionError> {
     let engine = FusionEngine::new(device.clone());
-
-    // Build fusion graph
-    let mut graph = FusionGraph::new();
-
-    // Add inputs
-    let input_indices: Vec<usize> = input_shapes
-        .iter()
-        .map(|shape| graph.add_input(shape.clone()))
-        .collect();
-
-    // Add operations
-    let mut current = input_indices[0];
-    for (i, op) in ops.iter().enumerate() {
-        let inputs = if op.is_binary() {
-            vec![current, input_indices[i + 1]]
-        } else {
-            vec![current]
-        };
-        current = graph.add_op(op.clone(), inputs, output_shape.clone());
-    }
-
-    graph.mark_output(current);
+    let graph = build_chain_graph(input_shapes, ops, output_shape)?;
 
     // Compile
     engine.compile(&graph, "fused_kernel")
 }
 
+/// The graph of a left-to-right chain: input 0 feeds the first op, each
+/// binary op takes the running value and the next unused input, each unary
+/// op takes the running value only.
+///
+/// The next input is counted per binary op, not per op: indexing inputs by
+/// op position read past the end as soon as a unary op came before a binary
+/// one (`[Add, Mul, Relu, Add]` with 4 inputs asked for input 4).
+pub fn build_chain_graph(
+    input_shapes: &[Vec<usize>],
+    ops: &[FusionOp],
+    output_shape: Vec<usize>,
+) -> Result<FusionGraph, FusionError> {
+    let binary = ops.iter().filter(|op| op.is_binary()).count();
+    if input_shapes.len() != binary + 1 {
+        return Err(FusionError::CompileError(format!(
+            "fusion chain: {} inputs given, {} binary ops need {}",
+            input_shapes.len(),
+            binary,
+            binary + 1
+        )));
+    }
+    let mut graph = FusionGraph::new();
+    let input_indices: Vec<usize> = input_shapes
+        .iter()
+        .map(|shape| graph.add_input(shape.clone()))
+        .collect();
+    let mut current = input_indices[0];
+    let mut next_input = 1;
+    for op in ops {
+        let inputs = if op.is_binary() {
+            next_input += 1;
+            vec![current, input_indices[next_input - 1]]
+        } else {
+            vec![current]
+        };
+        current = graph.add_op(op.clone(), inputs, output_shape.clone());
+    }
+    graph.mark_output(current);
+    Ok(graph)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_chain_graph_unary_does_not_consume_an_input() {
+        let shapes = vec![vec![100]; 4];
+        let ops = [FusionOp::Add, FusionOp::Mul, FusionOp::Relu, FusionOp::Add];
+        let graph = build_chain_graph(&shapes, &ops, vec![100]).unwrap();
+        assert_eq!(graph.inputs.len(), 4);
+        // Ops are nodes 4..8; the last Add takes the Relu (node 6) and input 3.
+        assert_eq!(graph.nodes[7].inputs, vec![6, 3]);
+        assert_eq!(graph.nodes[6].inputs, vec![5]);
+        assert_eq!(graph.outputs, vec![7]);
+    }
+
+    #[test]
+    fn test_chain_graph_rejects_wrong_input_count() {
+        let shapes = vec![vec![8]; 2];
+        assert!(build_chain_graph(&shapes, &[FusionOp::Add, FusionOp::Mul], vec![8]).is_err());
+        assert!(build_chain_graph(&[], &[], vec![8]).is_err());
+    }
 
     #[test]
     fn test_fusion_engine_creation() {

@@ -44,7 +44,7 @@ pub mod prelude {
     pub use crate::rnn::{RNNCell, LSTMCell, GRUCell, RNN, LSTM, GRU, Nonlinearity};
     pub use crate::transformer::{
         MultiHeadAttention, TransformerEncoderLayer, LayerNorm as TransformerLayerNorm,
-        PositionalEncoding, RotaryEmbedding, CausalSelfAttention, SwiGLU, causal_mask,
+        PositionalEncoding, RotaryEmbedding, CausalSelfAttention, SwiGLU, causal_mask, causal_mask_on,
     };
 }
 
