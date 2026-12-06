@@ -3,6 +3,56 @@
 use ferrum_core::{DType, Device, FerrumError, Result, Tensor};
 use crate::module::Module;
 
+/// Root-mean-square normalization over the last dimension (Zhang & Sennrich, 2019),
+/// as in PyTorch's `nn.RMSNorm(dim, eps)`:
+///
+/// ```text
+/// y = x / sqrt(mean(x², last dim) + eps) * weight
+/// ```
+///
+/// Built from differentiable tensor ops, so gradients reach the input and
+/// `weight`.
+#[derive(Debug, Clone)]
+pub struct RMSNorm {
+    /// Scale, shape `[dim]`, initialized to ones.
+    pub weight: Tensor,
+    pub eps: f64,
+    dim: usize,
+}
+
+impl RMSNorm {
+    pub fn new(dim: usize, eps: f64) -> Self {
+        Self::from_weight(Tensor::ones([dim], DType::F32, Device::Cpu).with_requires_grad(true), eps)
+    }
+
+    /// Use an existing `[dim]` scale tensor.
+    pub fn from_weight(weight: Tensor, eps: f64) -> Self {
+        let dim = weight.shape()[0];
+        Self { weight, eps, dim }
+    }
+}
+
+impl Module for RMSNorm {
+    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        if input.shape().last() != Some(&self.dim) {
+            return Err(FerrumError::InvalidShape {
+                message: format!("RMSNorm({}) got input of shape {:?}", self.dim, input.shape()),
+            });
+        }
+        let mean_sq = input.pow(2.0)?.sum_dim(-1, true)?.mul_scalar(1.0 / self.dim as f64)?;
+        let inv_rms = mean_sq.add_scalar(self.eps)?.pow(-0.5)?;
+        input.mul(&inv_rms)?.mul(&self.weight)
+    }
+
+    fn parameters(&self) -> Vec<Tensor> {
+        vec![self.weight.clone()]
+    }
+
+    fn name(&self) -> &str {
+        "RMSNorm"
+    }
+}
+
 /// Layer Normalization.
 ///
 /// Applies layer normalization over a mini-batch of inputs as described in:

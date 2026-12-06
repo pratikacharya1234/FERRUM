@@ -39,12 +39,12 @@ pub mod prelude {
     pub use crate::loss::*;
     pub use crate::models::{ResNet, VGG, MLP, BasicBlock};
     pub use crate::module::Module;
-    pub use crate::norm::{LayerNorm, BatchNorm1d, Dropout};
+    pub use crate::norm::{LayerNorm, BatchNorm1d, Dropout, RMSNorm};
     pub use crate::norm::{layer_norm, batch_norm, dropout_mask, dropout_with_mask};
     pub use crate::rnn::{RNNCell, LSTMCell, GRUCell, RNN, LSTM, GRU, Nonlinearity};
     pub use crate::transformer::{
         MultiHeadAttention, TransformerEncoderLayer, LayerNorm as TransformerLayerNorm,
-        PositionalEncoding,
+        PositionalEncoding, RotaryEmbedding, CausalSelfAttention, SwiGLU, causal_mask,
     };
 }
 

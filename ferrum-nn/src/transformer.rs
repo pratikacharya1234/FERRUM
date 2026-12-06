@@ -416,3 +416,192 @@ mod silent_grad_tests {
         assert!(err.to_string().contains("softmax_last_dim"), "{err}");
     }
 }
+
+// ============================================================================
+// Decoder blocks: rotary embeddings, causal self-attention, SwiGLU
+// ============================================================================
+
+/// Rotary position embedding (Su et al., 2021) in the "rotate half" layout
+/// used by LLaMA and Hugging Face models: for `x` of shape `[..., seq, d]`,
+///
+/// ```text
+/// rope(x) = x * cos + rotate_half(x) * sin,  rotate_half([x1, x2]) = [-x2, x1]
+/// ```
+///
+/// with angle `pos * base^(-2i/d)` for pair `i` (repeated over both halves).
+/// `rotate_half` is a product with a constant ±1 matrix, so the whole map is
+/// built from differentiable ops.
+#[derive(Debug, Clone)]
+pub struct RotaryEmbedding {
+    dim: usize,
+    base: f64,
+    /// `[dim, dim]`: `x @ rotate == rotate_half(x)`.
+    rotate: Tensor,
+}
+
+impl RotaryEmbedding {
+    /// `dim` is the per-head size and must be even.
+    pub fn new(dim: usize, base: f64) -> Result<Self> {
+        if dim % 2 != 0 {
+            return Err(ferrum_core::FerrumError::InvalidShape {
+                message: format!("RotaryEmbedding needs an even dimension, got {dim}"),
+            });
+        }
+        let half = dim / 2;
+        let mut r = vec![0.0f32; dim * dim];
+        for j in 0..half {
+            r[(j + half) * dim + j] = -1.0; // out[j] = -x[j + half]
+            r[j * dim + j + half] = 1.0; // out[j + half] = x[j]
+        }
+        Ok(Self { dim, base, rotate: Tensor::from_slice(&r, [dim, dim], Device::Cpu)? })
+    }
+
+    /// `(cos, sin)`, each `[seq_len, dim]`, for positions `0..seq_len`.
+    pub fn cos_sin(&self, seq_len: usize) -> Result<(Tensor, Tensor)> {
+        let half = self.dim / 2;
+        let mut cos = Vec::with_capacity(seq_len * self.dim);
+        let mut sin = Vec::with_capacity(seq_len * self.dim);
+        for pos in 0..seq_len {
+            for j in 0..self.dim {
+                // Same arithmetic as the usual f32 reference: inv_freq in f32,
+                // then an f32 product with the position.
+                let inv_freq = (1.0 / self.base.powf((2 * (j % half)) as f64 / self.dim as f64)) as f32;
+                let angle = pos as f32 * inv_freq;
+                cos.push(angle.cos());
+                sin.push(angle.sin());
+            }
+        }
+        Ok((
+            Tensor::from_slice(&cos, [seq_len, self.dim], Device::Cpu)?,
+            Tensor::from_slice(&sin, [seq_len, self.dim], Device::Cpu)?,
+        ))
+    }
+
+    /// Rotate `x` of shape `[..., seq, dim]` by position along `seq`.
+    pub fn apply(&self, x: &Tensor) -> Result<Tensor> {
+        let shape = x.shape();
+        if shape.len() < 2 || shape[shape.len() - 1] != self.dim {
+            return Err(ferrum_core::FerrumError::InvalidShape {
+                message: format!("RotaryEmbedding({}) got input of shape {shape:?}", self.dim),
+            });
+        }
+        let (cos, sin) = self.cos_sin(shape[shape.len() - 2])?;
+        x.mul(&cos)?.add(&x.matmul(&self.rotate)?.mul(&sin)?)
+    }
+}
+
+/// `[seq, seq]` additive causal mask: 0 on and below the diagonal, `-inf`
+/// above it, so position `t` attends to positions `0..=t`.
+pub fn causal_mask(seq_len: usize) -> Result<Tensor> {
+    let mut m = vec![0.0f32; seq_len * seq_len];
+    for i in 0..seq_len {
+        for j in i + 1..seq_len {
+            m[i * seq_len + j] = f32::NEG_INFINITY;
+        }
+    }
+    Tensor::from_slice(&m, [seq_len, seq_len], Device::Cpu)
+}
+
+/// Multi-head causal self-attention with rotary position embeddings, no
+/// biases (LLaMA style). Input and output are `[batch, seq, d_model]`.
+///
+/// Built from differentiable ops (batched matmul, softmax), so it trains.
+pub struct CausalSelfAttention {
+    pub wq: Linear,
+    pub wk: Linear,
+    pub wv: Linear,
+    pub wo: Linear,
+    num_heads: usize,
+    head_dim: usize,
+    rope: RotaryEmbedding,
+}
+
+impl CausalSelfAttention {
+    pub fn new(d_model: usize, num_heads: usize) -> Result<Self> {
+        let lin = || Linear::with_bias(d_model, d_model, false);
+        Self::from_linears(lin(), lin(), lin(), lin(), num_heads)
+    }
+
+    /// Use existing projections (each `[d_model, d_model]`, no bias).
+    pub fn from_linears(wq: Linear, wk: Linear, wv: Linear, wo: Linear, num_heads: usize) -> Result<Self> {
+        let d_model = wq.in_features();
+        if num_heads == 0 || d_model % num_heads != 0 {
+            return Err(ferrum_core::FerrumError::InvalidShape {
+                message: format!("d_model {d_model} is not divisible by {num_heads} heads"),
+            });
+        }
+        let head_dim = d_model / num_heads;
+        Ok(Self { wq, wk, wv, wo, num_heads, head_dim, rope: RotaryEmbedding::new(head_dim, 10000.0)? })
+    }
+
+    /// `[b, t, d]` -> `[b, heads, t, head_dim]`.
+    fn split_heads(&self, x: &Tensor) -> Result<Tensor> {
+        let s = x.shape();
+        x.reshape(vec![s[0], s[1], self.num_heads, self.head_dim])?.permute(&[0, 2, 1, 3])
+    }
+}
+
+impl Module for CausalSelfAttention {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let s = x.shape().to_vec();
+        if s.len() != 3 {
+            return Err(ferrum_core::FerrumError::InvalidShape {
+                message: format!("CausalSelfAttention expects [batch, seq, d_model], got {s:?}"),
+            });
+        }
+        let (b, t, d) = (s[0], s[1], s[2]);
+        let q = self.rope.apply(&self.split_heads(&self.wq.forward(x)?)?)?;
+        let k = self.rope.apply(&self.split_heads(&self.wk.forward(x)?)?)?;
+        let v = self.split_heads(&self.wv.forward(x)?)?;
+
+        let scores = q
+            .matmul(&k.transpose(-1, -2)?)?
+            .mul_scalar(1.0 / (self.head_dim as f64).sqrt())?
+            .add(&causal_mask(t)?)?;
+        let weights = crate::activation::softmax(&scores, -1)?;
+        let heads = weights.matmul(&v)?; // [b, heads, t, head_dim]
+        let merged = heads.permute(&[0, 2, 1, 3])?.reshape(vec![b, t, d])?;
+        self.wo.forward(&merged)
+    }
+
+    fn parameters(&self) -> Vec<Tensor> {
+        [&self.wq, &self.wk, &self.wv, &self.wo].iter().flat_map(|l| l.parameters()).collect()
+    }
+
+    fn name(&self) -> &str {
+        "CausalSelfAttention"
+    }
+}
+
+/// SwiGLU feed-forward block (Shazeer, 2020):
+/// `w_down(silu(w_gate(x)) * w_up(x))`, no biases.
+pub struct SwiGLU {
+    pub w_gate: Linear,
+    pub w_up: Linear,
+    pub w_down: Linear,
+}
+
+impl SwiGLU {
+    pub fn new(d_model: usize, hidden: usize) -> Self {
+        Self {
+            w_gate: Linear::with_bias(d_model, hidden, false),
+            w_up: Linear::with_bias(d_model, hidden, false),
+            w_down: Linear::with_bias(hidden, d_model, false),
+        }
+    }
+}
+
+impl Module for SwiGLU {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let gate = crate::activation::silu(&self.w_gate.forward(x)?)?;
+        self.w_down.forward(&gate.mul(&self.w_up.forward(x)?)?)
+    }
+
+    fn parameters(&self) -> Vec<Tensor> {
+        [&self.w_gate, &self.w_up, &self.w_down].iter().flat_map(|l| l.parameters()).collect()
+    }
+
+    fn name(&self) -> &str {
+        "SwiGLU"
+    }
+}

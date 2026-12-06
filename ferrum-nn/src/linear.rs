@@ -68,6 +68,34 @@ impl Linear {
         }
     }
 
+    /// Build a layer from existing parameters (e.g. loaded weights).
+    ///
+    /// `weight` is `[in_features, out_features]` (the transpose of PyTorch's
+    /// `nn.Linear.weight`) and `bias` is `[out_features]`. The tensors are used
+    /// as given, so their `requires_grad` decides whether they train.
+    pub fn from_weights(weight: Tensor, bias: Option<Tensor>) -> Result<Self> {
+        let shape = weight.shape().to_vec();
+        if shape.len() != 2 {
+            return Err(ferrum_core::FerrumError::InvalidShape {
+                message: format!("Linear weight must be [in, out], got {shape:?}"),
+            });
+        }
+        if let Some(b) = &bias {
+            if b.shape() != [shape[1]] {
+                return Err(ferrum_core::FerrumError::InvalidShape {
+                    message: format!("Linear bias must be [{}], got {:?}", shape[1], b.shape()),
+                });
+            }
+        }
+        Ok(Self {
+            weight,
+            bias,
+            in_features: shape[0],
+            out_features: shape[1],
+            training: true,
+        })
+    }
+
     /// Move the layer's parameters to a device.
     ///
     /// Call before handing `parameters()` to an optimizer — the optimizer
