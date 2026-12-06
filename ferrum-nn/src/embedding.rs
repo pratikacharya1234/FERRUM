@@ -25,7 +25,9 @@ pub struct Embedding {
     pub num_embeddings: usize,
     /// Size of each embedding vector
     pub embedding_dim: usize,
-    /// Padding index (embeddings at this index are not updated during training)
+    /// Padding index: its row gets no gradient, so it is never updated in
+    /// training. The lookup returns the row as stored (zeros unless the weight
+    /// was loaded with a non-zero row there), as in PyTorch.
     pub padding_idx: Option<usize>,
 }
 
@@ -79,7 +81,7 @@ impl Embedding {
         }
     }
     
-    /// Set padding index (embeddings at this index output zeros and don't update).
+    /// Set padding index: zero its row, which then gets no gradient.
     pub fn with_padding_idx(mut self, padding_idx: usize) -> Self {
         self.padding_idx = Some(padding_idx);
         
@@ -91,7 +93,10 @@ impl Embedding {
             for i in start..end {
                 weight_data[i] = 0.0;
             }
+            let requires_grad = self.weight.requires_grad();
             self.weight = Tensor::from_slice(&weight_data, self.weight.shape().to_vec(), self.weight.device()).unwrap();
+            // A fresh tensor starts without a gradient; keep the weight trainable.
+            self.weight.set_requires_grad(requires_grad);
         }
         
         self
@@ -127,7 +132,6 @@ impl Embedding {
     /// # Returns
     /// Tensor of shape [*indices_shape, embedding_dim]
     fn forward_indices(&self, indices: &Tensor) -> Result<Tensor> {
-        ferrum_core::autograd_ops::require_backward("embedding", &[&self.weight])?;
         if indices.dtype() != DType::I64 {
             return Err(FerrumError::DTypeMismatch {
                 operation: "Embedding.forward",
@@ -139,6 +143,14 @@ impl Embedding {
         let indices_contiguous = indices.contiguous()?;
         let indices_data = indices_contiguous.to_vec::<i64>()?;
         let indices_shape = indices.shape();
+        if let Some(&bad) = indices_data.iter().find(|&&i| i < 0 || i as usize >= self.num_embeddings) {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "Index {} out of bounds for embedding with {} entries",
+                    bad, self.num_embeddings
+                ),
+            });
+        }
         
         // Output shape: indices_shape + [embedding_dim]
         let mut out_shape: Vec<usize> = indices_shape.to_vec();
@@ -166,12 +178,6 @@ impl Embedding {
                         });
                     }
                     
-                    // Handle padding index
-                    if self.padding_idx == Some(idx) {
-                        // Leave as zeros
-                        continue;
-                    }
-                    
                     // Copy embedding vector
                     let src_start = idx * self.embedding_dim;
                     let dst_start = i * self.embedding_dim;
@@ -179,7 +185,8 @@ impl Embedding {
                         .copy_from_slice(&weight_data[src_start..src_start + self.embedding_dim]);
                 }
                 
-                Tensor::from_slice(&output_data, out_shape, self.weight.device())
+                let out = Tensor::from_slice(&output_data, out_shape, self.weight.device())?;
+                self.record(out, &indices_data)
             }
             DType::F64 => {
                 let weight_data = weight_contiguous.to_vec::<f64>()?;
@@ -196,23 +203,32 @@ impl Embedding {
                         });
                     }
                     
-                    if self.padding_idx == Some(idx) {
-                        continue;
-                    }
-                    
                     let src_start = idx * self.embedding_dim;
                     let dst_start = i * self.embedding_dim;
                     output_data[dst_start..dst_start + self.embedding_dim]
                         .copy_from_slice(&weight_data[src_start..src_start + self.embedding_dim]);
                 }
                 
-                Tensor::from_slice(&output_data, out_shape, self.weight.device())
+                let out = Tensor::from_slice(&output_data, out_shape, self.weight.device())?;
+                self.record(out, &indices_data)
             }
             dtype => Err(FerrumError::UnsupportedDType {
                 operation: "Embedding.forward",
                 dtype,
             }),
         }
+    }
+}
+
+impl Embedding {
+    /// Attach the lookup to the tape so the weight gets a gradient.
+    fn record(&self, out: Tensor, indices: &[i64]) -> Result<Tensor> {
+        ferrum_core::autograd_ops::record_embedding(
+            &self.weight,
+            out,
+            indices.iter().map(|&i| i as usize).collect(),
+            self.padding_idx,
+        )
     }
 }
 
@@ -271,6 +287,14 @@ mod tests {
         assert_eq!(output.shape(), &[2, 3, 32]);
     }
     
+    #[test]
+    fn padding_idx_keeps_weight_trainable() {
+        let embed = Embedding::new(10, 4, Device::Cpu).with_padding_idx(0);
+        assert!(embed.weight.requires_grad());
+        let row0 = &embed.weight.to_vec::<f32>().unwrap()[..4];
+        assert!(row0.iter().all(|&v| v == 0.0));
+    }
+
     #[test]
     fn test_embedding_from_pretrained() {
         let weight = Tensor::randn([50, 16], DType::F32, Device::Cpu);

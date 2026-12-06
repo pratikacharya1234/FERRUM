@@ -182,8 +182,9 @@ fn attention_forward_matches_pytorch() {
 }
 
 // ---------- each guarded op errors when a gradient is needed ----------
-// GELU, dropout, softmax, log_softmax and the L1 losses have a backward; their
-// gradients are checked in backward_reference.rs.
+// GELU, SiLU, dropout, softmax, log_softmax and the L1 losses have a backward;
+// their gradients are checked in backward_reference.rs, and embedding's in
+// grad_ops_reference.rs.
 
 #[test]
 fn guarded_ops_error_when_gradient_needed() {
@@ -204,7 +205,6 @@ fn guarded_ops_error_when_gradient_needed() {
     let mha = MultiHeadAttention::new(4, 2);
     expect_grad_error("attention", &fx["x_attention"], &[1, 3, 4], |x| mha.forward_attn(x, x, x, None));
 
-    expect_grad_error("silu", x23, &[2, 3], silu);
     let leaky = LeakyReLU::new(0.1);
     expect_grad_error("leaky", x23, &[2, 3], |x| leaky.forward(x));
     let elu = ELU::new(1.0);
@@ -232,16 +232,4 @@ fn guarded_ops_error_when_gradient_needed() {
 
     let labels = Tensor::from_slice(&[2i64, 0], vec![2], Device::Cpu).unwrap();
     expect_grad_error("nll_loss", x23, &[2, 3], |x| loss::nll_loss(x, &labels));
-
-    // Embedding's guard is on its weight: a weight that needs a gradient must error.
-    let table = fx["p0_embedding"].clone();
-    let idx = Tensor::from_slice(&[2i64, 0, 4, 4], vec![4], Device::Cpu).unwrap();
-    let result = GradientTape::with_tape(|_| -> Result<()> {
-        let w = cpu(&table, &[5, 3]).with_requires_grad(true);
-        Embedding::from_pretrained(w, false)?.forward(&idx).map(|_| ())
-    });
-    match result {
-        Err(e) => assert!(e.to_string().contains("no backward"), "embedding: wrong error: {e}"),
-        Ok(()) => panic!("embedding: expected an error when the weight needs a gradient"),
-    }
 }

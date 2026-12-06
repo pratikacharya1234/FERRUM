@@ -327,14 +327,21 @@ pub fn gelu(input: &Tensor) -> Result<Tensor> {
     })
 }
 
-/// SiLU (Swish) activation: x * sigmoid(x)
+/// SiLU (Swish) activation: `x * sigmoid(x)`.
+///
+/// The gradient is `σ(x) * (1 + x * (1 - σ(x)))`.
 pub fn silu(input: &Tensor) -> Result<Tensor> {
-    ferrum_core::autograd_ops::require_backward("silu", &[input])?;
     let data = input.to_vec::<f32>()?;
-    let output: Vec<f32> = data.iter()
-        .map(|&x| x * (1.0 / (1.0 + (-x).exp())))
-        .collect();
-    Tensor::from_slice(&output, input.shape().to_vec(), input.device())
+    let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let output: Vec<f32> = data.iter().map(|&x| x * sigmoid(x)).collect();
+    ferrum_core::autograd_ops::elementwise_f32("silu_backward", input, output, || {
+        data.iter()
+            .map(|&x| {
+                let s = sigmoid(x);
+                s * (1.0 + x * (1.0 - s))
+            })
+            .collect()
+    })
 }
 
 #[cfg(test)]

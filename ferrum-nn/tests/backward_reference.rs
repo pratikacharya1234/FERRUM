@@ -1,4 +1,4 @@
-//! Backward of GELU (exact erf), softmax (last dim and dim 0), log_softmax,
+//! Backward of GELU (exact erf), SiLU, softmax (last dim and dim 0), log_softmax,
 //! dropout and the L1 losses, against PyTorch float32
 //! (`tests/fixtures/gen_backward_reference.py`). For each op the forward output
 //! is compared element by element, then the gradient of a scalar loss w.r.t. the
@@ -20,7 +20,7 @@ const T23: [f32; 6] = [0.5, 1.1, -0.5, 0.5, 0.4, -1.3];
 const M23: [bool; 6] = [true, false, true, true, false, true];
 const P_DROP: f64 = 0.4;
 
-const ELEMENTWISE: [&str; 5] = ["gelu", "softmax_last", "softmax_dim0", "log_softmax", "dropout"];
+const ELEMENTWISE: [&str; 6] = ["gelu", "silu", "softmax_last", "softmax_dim0", "log_softmax", "dropout"];
 const LOSSES: [&str; 2] = ["l1", "smooth_l1"];
 const VARIANTS: [&str; 3] = ["leaf", "intermediate", "reused"];
 
@@ -31,6 +31,7 @@ fn t23(v: &[f32]) -> Tensor {
 fn elementwise(name: &str, x: &Tensor) -> Result<Tensor> {
     match name {
         "gelu" => activation::gelu(x),
+        "silu" => activation::silu(x),
         "softmax_last" => activation::softmax(x, -1),
         "softmax_dim0" => loss::softmax(x, 0),
         "log_softmax" => activation::log_softmax(x, -1),
