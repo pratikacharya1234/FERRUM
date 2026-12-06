@@ -2123,8 +2123,8 @@ impl Tensor {
         f64_op: F64Op,
     ) -> Result<Self>
     where
-        F32Op: Fn(f32, f32) -> f32,
-        F64Op: Fn(f64, f64) -> f64,
+        F32Op: Fn(f32, f32) -> f32 + Sync,
+        F64Op: Fn(f64, f64) -> f64 + Sync,
     {
         // Check device and dtype compatibility
         if self.device != other.device {
@@ -3397,8 +3397,50 @@ fn broadcast_batch_shape(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
         .collect()
 }
 
-/// Broadcast binary operation helper.
-fn broadcast_binary_op<T: Copy, F: Fn(T, T) -> T>(
+/// Output elements below which an elementwise op stays on one thread.
+const ELEMENTWISE_PARALLEL: usize = 1 << 15;
+/// Output elements per task when an elementwise op is split across threads.
+const ELEMENTWISE_CHUNK: usize = 1 << 12;
+
+/// Merge adjacent dimensions that are laid out back to back for both
+/// operands (the output is always row-major), dropping size-1 dimensions.
+/// Equal shapes collapse to one dimension; the innermost dimension is last.
+fn coalesce_broadcast(
+    shape: &[usize],
+    a_strides: &[usize],
+    b_strides: &[usize],
+) -> (SmallVec<[usize; 6]>, SmallVec<[usize; 6]>, SmallVec<[usize; 6]>) {
+    let (mut dims, mut sa, mut sb) = (SmallVec::new(), SmallVec::new(), SmallVec::<[usize; 6]>::new());
+    for i in 0..shape.len() {
+        let n = shape[i];
+        if n == 1 {
+            continue;
+        }
+        if let Some(k) = dims.len().checked_sub(1) {
+            if sa[k] == a_strides[i] * n && sb[k] == b_strides[i] * n {
+                dims[k] *= n;
+                sa[k] = a_strides[i];
+                sb[k] = b_strides[i];
+                continue;
+            }
+        }
+        dims.push(n);
+        sa.push(a_strides[i]);
+        sb.push(b_strides[i]);
+    }
+    if dims.is_empty() {
+        dims.push(1);
+        sa.push(0);
+        sb.push(0);
+    }
+    (dims, sa, sb)
+}
+
+/// Broadcast binary operation helper: `result[i] = op(a[ia], b[ib])` with
+/// `ia`, `ib` given by the (broadcast) strides. Each element is computed
+/// exactly once by the same `op`, so the order of work (rows, threads) does
+/// not change any result bit.
+fn broadcast_binary_op<T: Copy + Send + Sync, F: Fn(T, T) -> T + Sync>(
     a: &[T],
     b: &[T],
     result: &mut [T],
@@ -3407,29 +3449,70 @@ fn broadcast_binary_op<T: Copy, F: Fn(T, T) -> T>(
     b_strides: &[usize],
     op: &F,
 ) {
-    let ndim = shape.len();
+    use rayon::prelude::*;
 
-    let mut coords = vec![0usize; ndim];
+    if result.is_empty() {
+        return;
+    }
+    let (dims, sa, sb) = coalesce_broadcast(shape, a_strides, b_strides);
+    let last = dims.len() - 1;
+    let (inner, ia, ib) = (dims[last], sa[last], sb[last]);
+    let outer = &dims[..last];
 
-    for result_elem in result.iter_mut() {
-        // Calculate indices
-        let mut a_idx = 0;
-        let mut b_idx = 0;
-        for d in 0..ndim {
-            a_idx += coords[d] * a_strides[d];
-            b_idx += coords[d] * b_strides[d];
+    // Columns `j0 .. j0 + out.len()` of row `r` (a row is one run of the
+    // innermost dimension).
+    let row = |r: usize, j0: usize, out: &mut [T]| {
+        let (mut oa, mut ob, mut rem) = (0, 0, r);
+        for d in (0..outer.len()).rev() {
+            let c = rem % outer[d];
+            rem /= outer[d];
+            oa += c * sa[d];
+            ob += c * sb[d];
         }
-
-        *result_elem = op(a[a_idx], b[b_idx]);
-
-        // Increment coordinates
-        for d in (0..ndim).rev() {
-            coords[d] += 1;
-            if coords[d] < shape[d] {
-                break;
+        let n = out.len();
+        match (ia, ib) {
+            (1, 1) => {
+                let (xa, xb) = (&a[oa + j0..oa + j0 + n], &b[ob + j0..ob + j0 + n]);
+                for ((o, &x), &y) in out.iter_mut().zip(xa).zip(xb) {
+                    *o = op(x, y);
+                }
             }
-            coords[d] = 0;
+            (1, 0) => {
+                let y = b[ob];
+                for (o, &x) in out.iter_mut().zip(&a[oa + j0..oa + j0 + n]) {
+                    *o = op(x, y);
+                }
+            }
+            (0, 1) => {
+                let x = a[oa];
+                for (o, &y) in out.iter_mut().zip(&b[ob + j0..ob + j0 + n]) {
+                    *o = op(x, y);
+                }
+            }
+            _ => {
+                for (j, o) in (j0..j0 + n).zip(out.iter_mut()) {
+                    *o = op(a[oa + j * ia], b[ob + j * ib]);
+                }
+            }
         }
+    };
+
+    if result.len() < ELEMENTWISE_PARALLEL || rayon::current_num_threads() < 2 {
+        for (r, out) in result.chunks_mut(inner).enumerate() {
+            row(r, 0, out);
+        }
+    } else if inner >= ELEMENTWISE_CHUNK {
+        result.par_chunks_mut(inner).enumerate().for_each(|(r, out)| {
+            out.par_chunks_mut(ELEMENTWISE_CHUNK)
+                .enumerate()
+                .for_each(|(c, part)| row(r, c * ELEMENTWISE_CHUNK, part));
+        });
+    } else {
+        result
+            .par_chunks_mut(inner)
+            .with_min_len(ELEMENTWISE_CHUNK / inner)
+            .enumerate()
+            .for_each(|(r, out)| row(r, 0, out));
     }
 }
 
@@ -3560,6 +3643,56 @@ mod tests {
         assert_eq!(c.shape(), &[2, 3]);
         let data = c.to_vec::<f32>().unwrap();
         assert!(data.iter().all(|&x| x == 3.0));
+    }
+
+    /// The row/thread-split elementwise kernel gives bit for bit what the
+    /// one-element-at-a-time definition gives, for every broadcast pattern.
+    #[test]
+    fn test_broadcast_matches_elementwise_definition() {
+        fn reference(a: &[f32], b: &[f32], shape: &[usize], sa: &[usize], sb: &[usize]) -> Vec<f32> {
+            let n: usize = shape.iter().product();
+            (0..n)
+                .map(|mut i| {
+                    let (mut ia, mut ib) = (0, 0);
+                    for d in (0..shape.len()).rev() {
+                        let c = i % shape[d];
+                        i /= shape[d];
+                        ia += c * sa[d];
+                        ib += c * sb[d];
+                    }
+                    a[ia] * b[ib] - a[ia] / 3.0
+                })
+                .collect()
+        }
+        let cases: &[(&[usize], &[usize])] = &[
+            (&[2, 3], &[2, 3]),
+            (&[2, 3], &[3]),
+            (&[3, 1], &[1, 4]),
+            (&[4, 1, 5], &[1, 3, 1]),
+            (&[], &[]),
+            (&[], &[2, 2]),
+            (&[1], &[7]),
+            (&[16, 128, 128], &[16, 128, 128]), // one long row, threaded
+            (&[16, 128, 344], &[344]),          // many rows, threaded
+            (&[64, 300, 1], &[64, 1, 3]),       // short rows, threaded
+            (&[4, 9000], &[4, 1]),              // long broadcast rows, threaded
+        ];
+        for &(sa_dims, sb_dims) in cases {
+            let (sa, sb) = (Shape::from(sa_dims.to_vec()), Shape::from(sb_dims.to_vec()));
+            let out = Shape::broadcast(&sa, &sb).unwrap();
+            let fill = |n: usize, k: f32| (0..n).map(|i| ((i as f32) * 0.37 + k).sin()).collect::<Vec<_>>();
+            let a = fill(sa.numel(), 0.1);
+            let b = fill(sb.numel(), 1.3);
+            let (ast, bst) = (sa.broadcast_strides(&out).unwrap(), sb.broadcast_strides(&out).unwrap());
+            let mut got = vec![0.0f32; out.numel()];
+            let op = |x: f32, y: f32| x * y - x / 3.0;
+            broadcast_binary_op(&a, &b, &mut got, out.dims(), &ast, &bst, &op);
+            let want = reference(&a, &b, out.dims(), &ast, &bst);
+            assert!(
+                got.iter().zip(&want).all(|(g, w)| g.to_bits() == w.to_bits()),
+                "{sa_dims:?} op {sb_dims:?}"
+            );
+        }
     }
 
     #[test]
