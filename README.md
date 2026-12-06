@@ -194,6 +194,38 @@ CIFAR-10 images. Configure via `CIFAR10_DIR`, `CIFAR10_TRAIN`, `CIFAR10_TEST`,
 `CIFAR10_EPOCHS`. Runs on CPU (see limitation #1), so it defaults to a
 5000-image subset.
 
+### Train a 1M-parameter character LM on Tiny Shakespeare (CPU)
+
+```bash
+curl -L -o input.txt https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
+RAYON_NUM_THREADS=4 cargo run --release -p ferrum-examples --example train_shakespeare -- \
+    --data input.txt --out run-ferrum
+```
+
+A decoder-only transformer (`ferrum_examples::lm`: RMSNorm, RoPE causal
+attention, SwiGLU; 5 layers, d_model 128, 4 heads, 1,006,208 parameters)
+trained for 2000 steps of 16×128 characters with AdamW, gradient clipping at
+1.0 and warmup + cosine learning rate. `run-ferrum/` gets `metrics.jsonl`
+(loss per step, validation loss every 100 steps), `checkpoint.ckpt`
+(`--resume` continues bit-for-bit) and `sample.txt`. The flags are listed at
+the top of `ferrum-examples/examples/train_shakespeare.rs`.
+
+Expected validation loss: about 4.20 at step 0, 2.28 at step 100 and
+**1.52–1.55 at step 2000**. On this machine it is 1.5321, identical to the
+last digit in two runs on different builds. The PyTorch twin,
+`ferrum-examples/examples/train_shakespeare.py` (`--data input.txt --out
+run-torch --threads 4`), starts from the same weights and sees the same
+batches: the two losses agree to 1e-6 over the first steps, PyTorch ends at
+1.5412, and the largest gap between the curves (sampled every 100 steps) is
+0.017.
+
+Runtime, measured 2026-12-05 on the Intel Core i5-7360U described below
+(4 threads, desktop running): **21 minutes** for the whole command, about
+3,700 tokens/s in steady training and 0.6 GB peak memory. PyTorch 2.15.0
+(CPU wheel) takes 6.5 minutes on the same threads. Before the two
+elementwise-kernel commits of 2026-12-05 FERRUM took 58 minutes
+(1,315 tokens/s).
+
 ### GPU benchmarks (requires NVIDIA GPU; not run yet)
 
 ```bash
@@ -267,7 +299,7 @@ ferrum (facade)
  ├── ferrum-data      DataLoader, datasets, samplers, transforms
  ├── ferrum-distributed  ProcessGroup, DDP scaffolding (collectives simulated only)
  ├── ferrum-serialize Safetensors-style save/load (untested)
- └── ferrum-examples  XOR, CIFAR-10, MNIST (forward-only), GPU bench, grad probe
+ └── ferrum-examples  XOR, CIFAR-10, Shakespeare char LM, MNIST (forward-only), GPU bench, grad probe
 ```
 
 `Device::default()` returns `Cuda(0)` when a GPU is detected, else `Cpu`.
