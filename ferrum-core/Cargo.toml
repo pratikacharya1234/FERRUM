@@ -24,6 +24,8 @@ smallvec.workspace = true
 half.workspace = true
 bytemuck.workspace = true
 libc = "0.2"
+# CPU matrix multiply (packed, SIMD, multithreaded through rayon).
+gemm = { version = "0.19", default-features = false, features = ["std", "rayon"] }
 
 [dev-dependencies]
 criterion = "0.5"

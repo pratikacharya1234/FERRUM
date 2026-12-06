@@ -3182,11 +3182,14 @@ impl Tensor {
     // MATRIX OPERATIONS
     // ========================================================================
 
-    /// Matrix multiplication with automatic differentiation.
+    /// Matrix multiplication with automatic differentiation, following
+    /// `torch.matmul`:
     ///
-    /// Supports:
-    /// - 2D @ 2D: standard matrix multiplication
-    /// - Batched matmul when both tensors have >2 dimensions
+    /// - 1-D operands are promoted to matrices (`[k]` to `[1, k]` on the left,
+    ///   `[k, 1]` on the right) and the added dimension is removed afterwards.
+    /// - Operands with more than 2 dimensions are stacks of matrices; their
+    ///   leading (batch) dimensions broadcast against each other, so
+    ///   `[b, m, k] @ [k, n]` and `[b, 1, m, k] @ [h, k, n]` both work.
     pub fn matmul(&self, other: &Tensor) -> Result<Self> {
         if self.device != other.device {
             return Err(FerrumError::DeviceMismatch {
@@ -3202,113 +3205,118 @@ impl Tensor {
                 actual: other.dtype,
             });
         }
+        if self.ndim() == 0 || other.ndim() == 0 {
+            return Err(FerrumError::shape_mismatch(
+                "matmul",
+                "operands with at least 1 dimension",
+                format!("{:?} and {:?}", self.shape(), other.shape()),
+            ));
+        }
 
-        let a_shape = self.shape();
-        let b_shape = other.shape();
+        let a = if self.ndim() == 1 { self.unsqueeze(0)? } else { self.clone() };
+        let b = if other.ndim() == 1 { other.unsqueeze(-1)? } else { other.clone() };
+        let mut result = a.matmul_nd(&b)?;
+        if other.ndim() == 1 {
+            result = result.squeeze(Some(-1))?;
+        }
+        if self.ndim() == 1 {
+            // The row dimension added to `self`: last if `other`'s column
+            // dimension was already removed, else second to last.
+            result = result.squeeze(Some(if other.ndim() == 1 { -1 } else { -2 }))?;
+        }
+        Ok(result)
+    }
 
-        // Handle different dimension cases
-        let result = match (a_shape.len(), b_shape.len()) {
-            (2, 2) => self.matmul_2d(other)?,
-            (2, 1) => {
-                // Matrix @ Vector
-                let b_2d = other.unsqueeze(-1)?;
-                let result = self.matmul_2d(&b_2d)?;
-                result.squeeze(Some(-1))?
+    /// Batched matmul of operands with at least 2 dimensions each, recorded
+    /// on the tape as one op.
+    fn matmul_nd(&self, other: &Tensor) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        let result = if self.device.is_cuda() {
+            if self.ndim() != 2 || other.ndim() != 2 {
+                return Err(FerrumError::not_implemented(format!(
+                    "CUDA batched matmul for shapes {:?} and {:?}",
+                    self.shape(),
+                    other.shape()
+                )));
             }
-            (1, 2) => {
-                // Vector @ Matrix
-                let a_2d = self.unsqueeze(0)?;
-                let result = a_2d.matmul_2d(other)?;
-                result.squeeze(Some(0))?
-            }
-            _ => return Err(FerrumError::not_implemented(format!(
-                "matmul for shapes {:?} and {:?}",
-                a_shape, b_shape
-            ))),
+            self.cuda_matmul(other)?
+        } else {
+            self.matmul_cpu(other)?
         };
-        
-        // Record operation for autograd
+        #[cfg(not(feature = "cuda"))]
+        let result = self.matmul_cpu(other)?;
+
         if (self.requires_grad || other.requires_grad) && autograd_ops::is_autograd_enabled() {
+            let result = result.into_op_output();
             autograd_ops::record_operation(
                 Box::new(autograd_ops::MatMulBackward),
                 &[self, other],
                 result.tensor_id,
                 vec![self.clone(), other.clone()],
             );
+            return Ok(result);
         }
-        
         Ok(result)
     }
 
-    /// 2D matrix multiplication.
-    fn matmul_2d(&self, other: &Tensor) -> Result<Self> {
-        let a_shape = self.shape();
-        let b_shape = other.shape();
-
-        if a_shape.len() != 2 || b_shape.len() != 2 {
-            return Err(FerrumError::shape_mismatch(
-                "matmul_2d",
-                "2D tensors",
-                format!("{:?} and {:?}", a_shape, b_shape),
-            ));
-        }
-
-        let m = a_shape[0];
-        let k = a_shape[1];
-        let n = b_shape[1];
-
-        if k != b_shape[0] {
+    /// `[..., m, k] @ [..., k, n]` on the CPU, with broadcast batch dimensions.
+    ///
+    /// Operands are read through their own strides (no contiguous copy), so
+    /// transposed views such as `k.transpose(-1, -2)` cost nothing extra.
+    fn matmul_cpu(&self, other: &Tensor) -> Result<Self> {
+        let (a_shape, b_shape) = (self.shape(), other.shape());
+        let (a_nd, b_nd) = (a_shape.len(), b_shape.len());
+        let (m, k) = (a_shape[a_nd - 2], a_shape[a_nd - 1]);
+        let (k2, n) = (b_shape[b_nd - 2], b_shape[b_nd - 1]);
+        if k != k2 {
             return Err(FerrumError::shape_mismatch(
                 "matmul",
-                format!("[{}, K] @ [K, {}]", m, n),
-                format!("[{}, {}] @ [{}, {}]", m, k, b_shape[0], n),
+                format!("[..., {m}, K] @ [..., K, {n}]"),
+                format!("{a_shape:?} @ {b_shape:?}"),
             ));
         }
+        let batch = broadcast_batch_shape(&a_shape[..a_nd - 2], &b_shape[..b_nd - 2]).ok_or_else(|| {
+            FerrumError::shape_mismatch(
+                "matmul",
+                "broadcastable batch dimensions",
+                format!("{a_shape:?} @ {b_shape:?}"),
+            )
+        })?;
+        let a_offsets = self.batch_offsets(&batch);
+        let b_offsets = other.batch_offsets(&batch);
 
-        #[cfg(feature = "cuda")]
-        if self.device.is_cuda() {
-            let mut result = self.cuda_matmul_2d(other, m, k, n)?;
-            result.requires_grad = self.requires_grad || other.requires_grad;
-            return Ok(result);
+        let mut out_shape = batch;
+        out_shape.extend([m, n]);
+        let mut result = Self::zeros(out_shape, self.dtype, self.device);
+
+        fn run<T: crate::matmul_kernel::GemmScalar + bytemuck::Pod>(
+            a: &Tensor,
+            b: &Tensor,
+            c: &Tensor,
+            (m, k, n): (usize, usize, usize),
+            (a_offsets, b_offsets): (&[usize], &[usize]),
+        ) {
+            use crate::matmul_kernel::{batched_gemm, Operand};
+            let a_data = a.storage.read_as::<T>();
+            let b_data = b.storage.read_as::<T>();
+            let mut c_data = c.storage.write_as::<T>();
+            let (ar, ac) = (a.strides[a.ndim() - 2], a.strides[a.ndim() - 1]);
+            let (br, bc) = (b.strides[b.ndim() - 2], b.strides[b.ndim() - 1]);
+            batched_gemm(
+                m,
+                k,
+                n,
+                &Operand { data: &a_data, offsets: a_offsets, row_stride: ar, col_stride: ac },
+                &Operand { data: &b_data, offsets: b_offsets, row_stride: br, col_stride: bc },
+                &mut c_data,
+            );
         }
 
-        let mut result = Self::zeros([m, n], self.dtype, self.device);
-
-        let a = self.contiguous()?;
-        let b = other.contiguous()?;
-
+        let dims = (m, k, n);
+        let offsets = (a_offsets.as_slice(), b_offsets.as_slice());
         match self.dtype {
-            DType::F32 => {
-                let a_data = a.storage.read_as::<f32>();
-                let b_data = b.storage.read_as::<f32>();
-                let mut c_data = result.storage.write_as::<f32>();
-
-                // Simple triple loop (will be replaced with optimized kernel)
-                for i in 0..m {
-                    for j in 0..n {
-                        let mut sum = 0.0f32;
-                        for p in 0..k {
-                            sum += a_data[i * k + p] * b_data[p * n + j];
-                        }
-                        c_data[i * n + j] = sum;
-                    }
-                }
-            }
-            DType::F64 => {
-                let a_data = a.storage.read_as::<f64>();
-                let b_data = b.storage.read_as::<f64>();
-                let mut c_data = result.storage.write_as::<f64>();
-
-                for i in 0..m {
-                    for j in 0..n {
-                        let mut sum = 0.0f64;
-                        for p in 0..k {
-                            sum += a_data[i * k + p] * b_data[p * n + j];
-                        }
-                        c_data[i * n + j] = sum;
-                    }
-                }
-            }
+            DType::F32 => run::<f32>(self, other, &result, dims, offsets),
+            DType::F64 => run::<f64>(self, other, &result, dims, offsets),
             _ => {
                 return Err(FerrumError::UnsupportedDType {
                     operation: "matmul",
@@ -3316,7 +3324,52 @@ impl Tensor {
                 });
             }
         }
+        result.requires_grad = self.requires_grad || other.requires_grad;
+        Ok(result)
+    }
 
+    /// Element offset of each matrix of this operand, for every matrix of the
+    /// broadcast batch `out` (row-major order). Broadcast dimensions repeat
+    /// the same matrix.
+    fn batch_offsets(&self, out: &[usize]) -> Vec<usize> {
+        let own = &self.shape()[..self.ndim() - 2];
+        let strides = &self.strides[..self.ndim() - 2];
+        let lead = out.len() - own.len();
+        let total: usize = out.iter().product();
+        let mut offsets = Vec::with_capacity(total);
+        let mut coord = vec![0usize; out.len()];
+        for _ in 0..total {
+            let mut off = self.offset;
+            for (d, (&size, &stride)) in own.iter().zip(strides).enumerate() {
+                if size != 1 {
+                    off += coord[lead + d] * stride;
+                }
+            }
+            offsets.push(off);
+            for d in (0..out.len()).rev() {
+                coord[d] += 1;
+                if coord[d] < out[d] {
+                    break;
+                }
+                coord[d] = 0;
+            }
+        }
+        offsets
+    }
+
+    /// 2-D matmul on the GPU backend.
+    #[cfg(feature = "cuda")]
+    fn cuda_matmul(&self, other: &Tensor) -> Result<Self> {
+        let (m, k) = (self.shape()[0], self.shape()[1]);
+        let (k2, n) = (other.shape()[0], other.shape()[1]);
+        if k != k2 {
+            return Err(FerrumError::shape_mismatch(
+                "matmul",
+                format!("[{m}, K] @ [K, {n}]"),
+                format!("[{m}, {k}] @ [{k2}, {n}]"),
+            ));
+        }
+        let mut result = self.cuda_matmul_2d(other, m, k, n)?;
         result.requires_grad = self.requires_grad || other.requires_grad;
         Ok(result)
     }
@@ -3325,6 +3378,24 @@ impl Tensor {
 // ============================================================================
 // HELPER FUNCTIONS
 // ============================================================================
+
+/// Broadcast two batch shapes (the dimensions before the last two of a
+/// matmul operand) by NumPy rules; `None` if they are incompatible.
+fn broadcast_batch_shape(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
+    let nd = a.len().max(b.len());
+    (0..nd)
+        .map(|i| {
+            let da = if i + a.len() >= nd { a[i + a.len() - nd] } else { 1 };
+            let db = if i + b.len() >= nd { b[i + b.len() - nd] } else { 1 };
+            match (da, db) {
+                _ if da == db => Some(da),
+                (1, _) => Some(db),
+                (_, 1) => Some(da),
+                _ => None,
+            }
+        })
+        .collect()
+}
 
 /// Broadcast binary operation helper.
 fn broadcast_binary_op<T: Copy, F: Fn(T, T) -> T>(

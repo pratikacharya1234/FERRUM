@@ -341,7 +341,10 @@ impl BackwardFn for DivBackward {
     }
 }
 
-/// Matrix multiplication backward.
+/// Matrix multiplication backward, for operands with at least 2 dimensions
+/// (`Tensor::matmul` promotes 1-D operands before recording):
+/// `grad_a = grad @ bᵀ`, `grad_b = aᵀ @ grad` (transposing the last two dims),
+/// each summed over the batch dimensions its operand was broadcast along.
 #[derive(Clone)]
 pub struct MatMulBackward;
 
@@ -350,9 +353,12 @@ impl BackwardFn for MatMulBackward {
     
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
         let (a, b) = (&saved[0], &saved[1]);
-        let grad_a = grad_output.matmul(&b.t()?)?;
-        let grad_b = a.t()?.matmul(grad_output)?;
-        Ok(vec![Some(grad_a), Some(grad_b)])
+        let grad_a = grad_output.matmul(&b.transpose(-1, -2)?)?;
+        let grad_b = a.transpose(-1, -2)?.matmul(grad_output)?;
+        Ok(vec![
+            Some(reduce_to_shape(&grad_a, a.shape_obj())?),
+            Some(reduce_to_shape(&grad_b, b.shape_obj())?),
+        ])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
