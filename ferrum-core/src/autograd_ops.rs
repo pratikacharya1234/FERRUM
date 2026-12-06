@@ -810,6 +810,47 @@ pub fn record_softmax(input: &Tensor, out: Tensor, dim: usize) -> Result<Tensor>
     Ok(out)
 }
 
+/// Log-softmax backward along `dim`, from the saved output `y = log_softmax(x)`:
+/// `grad_x = grad_y - exp(y) * sum(grad_y, dim)`.
+///
+/// `exp(y)` is the softmax, recovered without dividing by anything, so the
+/// gradient stays finite even where the softmax underflows to 0.
+#[derive(Clone)]
+pub struct LogSoftmaxBackward {
+    pub dim: i64,
+}
+
+impl BackwardFn for LogSoftmaxBackward {
+    fn name(&self) -> &'static str { "log_softmax_backward" }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        let softmax = saved[0].exp()?;
+        let total = grad_output.sum_dim(self.dim, true)?;
+        let grad = grad_output.sub(&softmax.mul(&total)?)?;
+        Ok(vec![Some(grad)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record a log-softmax along `dim` (non-negative) whose output `out` was
+/// computed on the host. Returns `out` unchanged when no gradient is needed.
+pub fn record_log_softmax(input: &Tensor, out: Tensor, dim: usize) -> Result<Tensor> {
+    if !(is_autograd_enabled() && input.requires_grad()) {
+        return Ok(out);
+    }
+    let out = out.into_op_output();
+    record_operation(
+        Box::new(LogSoftmaxBackward { dim: dim as i64 }),
+        &[input],
+        out.autograd_id(),
+        vec![out.detach()],
+    );
+    Ok(out)
+}
+
 // ============================================================================
 // HELPER FUNCTIONS
 // ============================================================================

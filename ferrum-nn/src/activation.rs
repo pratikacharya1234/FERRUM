@@ -234,22 +234,28 @@ impl Module for ELU {
 // Functional API
 // ============================================================================
 
-/// Softmax function along specified dimension (negative `dim` counts from the end).
-/// Numerically stable: subtracts max before exp.
-pub fn softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
-    let shape = input.shape();
+/// Resolve a possibly negative `dim` against `shape`, then split the shape into
+/// (outer, dim size, inner) for a reduction along that dim.
+fn reduction_layout(shape: &[usize], dim: i64) -> Result<(usize, usize, usize, usize)> {
     let ndim = shape.len() as i64;
     let d = if dim < 0 { ndim + dim } else { dim };
     if d < 0 || d >= ndim {
         return Err(ferrum_core::FerrumError::InvalidAxis { axis: dim, ndim: shape.len() });
     }
-    let dim = d as usize;
+    let d = d as usize;
+    let outer: usize = shape[..d].iter().product();
+    let inner: usize = shape[d + 1..].iter().product();
+    Ok((d, outer, shape[d], inner))
+}
+
+/// Softmax function along specified dimension (negative `dim` counts from the end).
+/// Numerically stable: subtracts max before exp.
+pub fn softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
+    let shape = input.shape();
+    let (dim, outer, dim_size, inner) = reduction_layout(shape, dim)?;
 
     let data = input.to_vec::<f32>()?;
     let mut output = vec![0.0f32; data.len()];
-    let dim_size = shape[dim];
-    let outer: usize = shape[..dim].iter().product();
-    let inner: usize = shape[dim + 1..].iter().product();
     for o in 0..outer {
         for i in 0..inner {
             let idx = |d: usize| o * dim_size * inner + d * inner + i;
@@ -269,10 +275,32 @@ pub fn softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
     ferrum_core::autograd_ops::record_softmax(input, out, dim)
 }
 
-/// Log softmax function along specified dimension.
+/// Log softmax along `dim` (negative `dim` counts from the end).
+///
+/// Computed as `x - m - log(Σ exp(x - m))` with `m` the max along `dim`
+/// (log-sum-exp), not as `log(softmax(x))`: when one logit dominates, the
+/// softmax of the others underflows to 0 and its log would be `-inf`. The sum
+/// is accumulated in f64. The backward is `grad - softmax * Σ grad`, which
+/// stays finite for the same inputs.
 pub fn log_softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
-    let sm = softmax(input, dim)?;
-    sm.log()
+    let shape = input.shape();
+    let (dim, outer, dim_size, inner) = reduction_layout(shape, dim)?;
+
+    let data = input.to_vec::<f32>()?;
+    let mut output = vec![0.0f32; data.len()];
+    for o in 0..outer {
+        for i in 0..inner {
+            let idx = |d: usize| o * dim_size * inner + d * inner + i;
+            let max_val = (0..dim_size).map(|d| data[idx(d)]).fold(f32::NEG_INFINITY, f32::max);
+            let sum: f64 = (0..dim_size).map(|d| ((data[idx(d)] - max_val) as f64).exp()).sum();
+            let log_sum = sum.ln();
+            for d in 0..dim_size {
+                output[idx(d)] = ((data[idx(d)] - max_val) as f64 - log_sum) as f32;
+            }
+        }
+    }
+    let out = Tensor::from_slice(&output, shape.to_vec(), input.device())?;
+    ferrum_core::autograd_ops::record_log_softmax(input, out, dim)
 }
 
 /// GELU activation function.

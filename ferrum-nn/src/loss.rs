@@ -148,10 +148,11 @@ pub fn softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
 
 /// Log Softmax function along a dimension.
 ///
-/// Computes: log_softmax(x_i) = x_i - log(Σ exp(x_j))
+/// Computes `log_softmax(x_i) = x_i - log(Σ exp(x_j))` with log-sum-exp, so it
+/// stays finite for large logit gaps. Same function as
+/// [`crate::activation::log_softmax`], including its backward.
 pub fn log_softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
-    let sm = softmax(input, dim)?;
-    sm.log()
+    crate::activation::log_softmax(input, dim)
 }
 
 #[cfg(test)]
