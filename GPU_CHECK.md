@@ -35,6 +35,13 @@ What it runs, in order:
 
 The summary ends with the wall time of each step.
 
+On a GPU below compute capability 8.0 (a T4 is 7.5), the three TF32 matmul
+rows are SKIP, because the GPU has no TF32. The RESULT line then reads
+`NOT PASSED (0 failed, 3 skipped)`, as in the a5d1eb0 T4 log. What counts is
+`failed: 0`: a run with no failures and only those three skips is a passing
+run. The script will be changed later so that the RESULT line says this
+itself.
+
 ### Settings on each side
 
 The log prints both near the top, as `PYTORCH_SETTINGS` and
