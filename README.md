@@ -97,7 +97,8 @@ GPU. Nothing else here is a GPU claim.
 
 Both sides run in float32 with TF32 off, in eager mode, with no
 `torch.compile` and no CUDA graphs; [GPU_CHECK.md](GPU_CHECK.md#settings-on-each-side)
-lists the settings.
+lists the settings. The 6be8679 logs predate the settings line; PyTorch's
+defaults were assumed for them, and later logs print the settings.
 
 ### A100, 6be8679 (two runs)
 
@@ -208,11 +209,10 @@ Read this before choosing FERRUM for anything real:
 1. **GPU training costs 2.53–2.54 µs per token against PyTorch's 0.53–0.55 µs**
    on an A100 at 6be8679: about parity at batch 16,
    0.54–0.55× at batch 64, 0.34–0.35× at batch 256 (see
-   [GPU status](#gpu-status)). Some ops still run on the host for CUDA tensors: `cat`,
-   `argmax`/`argmin`, `max_dim`/`min_dim`, conv, the older
-   `MultiHeadAttention`, and `clip_grad_value_`; the causal mask and RoPE
-   tables are built on the host and uploaded on every forward. They give
-   correct results but copy data between host and device. The 0.3.0 fixes for
+   [GPU status](#gpu-status)). Conv, the older `MultiHeadAttention` and
+   `clip_grad_value_` also run on the host for CUDA tensors, and the causal
+   mask and RoPE tables are built on the host and uploaded on every forward
+   (see also item 11). The 0.3.0 fixes for
    aliased and strided in-place ops are CPU-only; on GPU, an in-place op
    whose source overlaps its target is a race.
 2. **The raw `ferrum-cuda` matmul is not gradient-guarded.**
@@ -288,6 +288,12 @@ Read this before choosing FERRUM for anything real:
       `unresolved imports cudarc::driver::CudaDevice, CudaDeviceBuilder`
       (E0432); `no method named launch found for struct CudaFunction` (3) and
       `no method named device found for &CudaSlice<f32>` (E0599).
+11. **Six ops copy through the host for CUDA tensors.** `cat`, `argmax`,
+    `argmin`, `max_dim`, `min_dim` and `to_dtype` have no GPU kernel: each
+    copies its input to the host with `cuMemcpyDtoH`, computes there and
+    uploads the result (`gpu_smoke` counts one copy per input). They are not
+    on the training path (a training step makes 2 device-to-host copies), but
+    generation, sampling and user code that call them pay a host round trip.
 
 ---
 
