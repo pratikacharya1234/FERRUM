@@ -34,6 +34,19 @@ type CublasSgemmFn = unsafe extern "C" fn(
     *mut f32, i32,         // C, ldc
 ) -> i32;
 
+// SGEMM over `batch` matrices at fixed strides (in elements), one call.
+type CublasSgemmStridedBatchedFn = unsafe extern "C" fn(
+    *mut c_void,           // handle
+    i32, i32,              // transa, transb
+    i32, i32, i32,         // m, n, k
+    *const f32,            // alpha
+    *const f32, i32, i64,  // A, lda, strideA
+    *const f32, i32, i64,  // B, ldb, strideB
+    *const f32,            // beta
+    *mut f32, i32, i64,    // C, ldc, strideC
+    i32,                   // batchCount
+) -> i32;
+
 // GemmEx: Generic matmul with type support (FP16, BF16, TF32)
 type CublasGemmExFn = unsafe extern "C" fn(
     *mut c_void,           // handle
@@ -60,6 +73,7 @@ struct CublasFns {
     set_stream: CublasSetStreamFn,
     set_math_mode: CublasSetMathModeFn,
     sgemm: CublasSgemmFn,
+    sgemm_strided_batched: CublasSgemmStridedBatchedFn,
     gemm_ex: CublasGemmExFn,
     hgemm: CublasHgemmFn,
 }
@@ -112,6 +126,7 @@ fn get_cublas_fns() -> CudaResult<&'static CublasFns> {
             set_stream: res!("cublasSetStream_v2", CublasSetStreamFn),
             set_math_mode: res!("cublasSetMathMode", CublasSetMathModeFn),
             sgemm: res!("cublasSgemm_v2", CublasSgemmFn),
+            sgemm_strided_batched: res!("cublasSgemmStridedBatched", CublasSgemmStridedBatchedFn),
             gemm_ex: res!("cublasGemmEx", CublasGemmExFn),
             hgemm: res!("cublasHgemm", CublasHgemmFn),
         })
@@ -269,6 +284,58 @@ impl CublasHandle {
         if result != 0 {
             return Err(CudaError::DriverError {
                 message: format!("cublasSgemm failed: {result}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// `batch` row-major SGEMMs in one call: for each `i`,
+    /// `C_i = alpha * A_i @ B_i + beta * C_i` with `A_i = a_ptr + i * stride_a`
+    /// (strides in elements), `A_i` `m×k`, `B_i` `k×n`, `C_i` `m×n`, no
+    /// transposes. Same operand order as [`Self::sgemm`]: cuBLAS is
+    /// column-major, so it computes `C_iᵀ = B_iᵀ A_iᵀ`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sgemm_strided_batched(
+        &self,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a_ptr: u64,
+        stride_a: i64,
+        b_ptr: u64,
+        stride_b: i64,
+        beta: f32,
+        c_ptr: u64,
+        stride_c: i64,
+        batch: i32,
+    ) -> CudaResult<()> {
+        let fns = get_cublas_fns()?;
+        let result = unsafe {
+            (fns.sgemm_strided_batched)(
+                self.handle,
+                0,
+                0,
+                n,
+                m,
+                k,
+                &alpha,
+                b_ptr as *const f32,
+                n,
+                stride_b,
+                a_ptr as *const f32,
+                k,
+                stride_a,
+                &beta,
+                c_ptr as *mut f32,
+                n,
+                stride_c,
+                batch,
+            )
+        };
+        if result != 0 {
+            return Err(CudaError::DriverError {
+                message: format!("cublasSgemmStridedBatched failed: {result}"),
             });
         }
         Ok(())

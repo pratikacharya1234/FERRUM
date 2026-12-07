@@ -65,6 +65,34 @@ pub enum GpuActivation {
 /// Compute backend for `Device::Cuda` tensors.
 pub trait GpuBackend: Send + Sync {
     /// Row-major matmul: `c[m,n] = a[m,k] @ b[k,n]`, all contiguous.
+    /// `batch` contiguous row-major matmuls: matrix `i` of `a` (`m×k`), `b`
+    /// (`k×n`) and `c` (`m×n`) starts `i·m·k`, `i·k·n`, `i·m·n` elements in.
+    /// The default runs [`Self::matmul_f32`] per matrix; a backend should
+    /// override it with one batched call.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_batched_f32(
+        &self,
+        a: u64,
+        b: u64,
+        c: u64,
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        for i in 0..batch as u64 {
+            self.matmul_f32(
+                a + i * (m * k * 4) as u64,
+                b + i * (k * n * 4) as u64,
+                c + i * (m * n * 4) as u64,
+                m,
+                k,
+                n,
+            )?;
+        }
+        Ok(())
+    }
+
     fn matmul_f32(
         &self,
         a: u64,
@@ -189,22 +217,181 @@ pub fn backend() -> Option<&'static dyn GpuBackend> {
     GPU_BACKEND.get().map(|b| b.as_ref())
 }
 
-static D2H_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static D2H_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// ── Call counters and the profiling mode ──────────────────────────────
 
-/// Count one device-to-host copy of `bytes` (called by `Storage::copy_to_host`).
-pub(crate) fn note_device_to_host(bytes: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    D2H_COPIES.fetch_add(1, Relaxed);
-    D2H_BYTES.fetch_add(bytes as u64, Relaxed);
+/// A kind of CUDA call counted by [`stats`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuEvent {
+    /// `cuLaunchKernel` (an NVRTC kernel: elementwise, softmax, embedding...).
+    Launch = 0,
+    /// A cuBLAS GEMM call.
+    Cublas = 1,
+    /// `cuMemAlloc` (a new device buffer from the driver).
+    Alloc = 2,
+    /// `cuMemFree`. The driver may synchronize the device here.
+    Free = 3,
+    /// `cuMemcpyHtoD`.
+    HostToDevice = 4,
+    /// `cuMemcpyDtoH`. Blocks the host until the device has finished.
+    DeviceToHost = 5,
+    /// `cuMemcpyDtoD`.
+    DeviceToDevice = 6,
+    /// `cuMemset`.
+    Memset = 7,
+    /// An explicit `cuCtxSynchronize`/`cuStreamSynchronize`.
+    Sync = 8,
+    /// A `dlopen`+`dlsym` made to find a driver function for one call.
+    SymbolLookup = 9,
+    /// An allocation served from the caching allocator (no `cuMemAlloc`).
+    CachedAlloc = 10,
+}
+
+/// Number of [`GpuEvent`] kinds.
+pub const N_EVENTS: usize = 11;
+/// Display names, indexed by `GpuEvent as usize`.
+pub const EVENT_NAMES: [&str; N_EVENTS] = [
+    "kernel launches", "cuBLAS calls", "cuMemAlloc", "cuMemFree", "copies H2D", "copies D2H",
+    "copies D2D", "memsets", "explicit syncs", "dlopen/dlsym lookups", "cached allocs",
+];
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
+
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO: AtomicU64 = AtomicU64::new(0);
+static COUNTS: [AtomicU64; N_EVENTS] = [ZERO; N_EVENTS];
+static BYTES: [AtomicU64; N_EVENTS] = [ZERO; N_EVENTS];
+static NANOS: [AtomicU64; N_EVENTS] = [ZERO; N_EVENTS];
+/// 0: read `FERRUM_GPU_PROFILE` on first use, 1: off, 2: on.
+static PROFILING: AtomicU8 = AtomicU8::new(0);
+static IN_TIMED: AtomicBool = AtomicBool::new(false);
+
+/// Turn the profiling mode on or off. In profiling mode every counted call
+/// synchronizes the device before and after itself, so the time recorded for
+/// it includes the GPU work it queued (like `CUDA_LAUNCH_BLOCKING=1`). That
+/// makes the program slower; use it to attribute time, not to measure speed.
+/// Also enabled by `FERRUM_GPU_PROFILE=1`.
+pub fn set_profiling(on: bool) {
+    PROFILING.store(if on { 2 } else { 1 }, Relaxed);
+}
+
+/// Whether the profiling mode is on.
+pub fn profiling() -> bool {
+    match PROFILING.load(Relaxed) {
+        0 => {
+            let on = std::env::var("FERRUM_GPU_PROFILE").as_deref() == Ok("1");
+            let _ = PROFILING.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed);
+            PROFILING.load(Relaxed) == 2
+        }
+        v => v == 2,
+    }
+}
+
+/// Count one `event` moving `bytes`, without running anything.
+pub fn note(event: GpuEvent, bytes: usize) {
+    COUNTS[event as usize].fetch_add(1, Relaxed);
+    BYTES[event as usize].fetch_add(bytes as u64, Relaxed);
+}
+
+/// Count one `event` and run `call`, the CUDA call it stands for. In
+/// profiling mode, also synchronize around it and add the elapsed time to the
+/// event's total. A call made while another is being timed is counted but
+/// not timed twice.
+pub fn record<R>(event: GpuEvent, bytes: usize, call: impl FnOnce() -> R) -> R {
+    note(event, bytes);
+    if !profiling() || IN_TIMED.swap(true, Relaxed) {
+        return call();
+    }
+    #[cfg(feature = "cuda")]
+    crate::storage::cuda_synchronize();
+    let start = std::time::Instant::now();
+    let out = call();
+    #[cfg(feature = "cuda")]
+    crate::storage::cuda_synchronize();
+    NANOS[event as usize].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    IN_TIMED.store(false, Relaxed);
+    out
+}
+
+/// Totals of every [`GpuEvent`] since the process started. Subtract two
+/// snapshots to get the calls made in between.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuStats {
+    /// Calls per event, indexed by `GpuEvent as usize`.
+    pub counts: [u64; N_EVENTS],
+    /// Bytes per event (copies, allocations, memsets).
+    pub bytes: [u64; N_EVENTS],
+    /// Nanoseconds per event; nonzero only in profiling mode.
+    pub nanos: [u64; N_EVENTS],
+}
+
+impl GpuStats {
+    /// Calls of `event`.
+    pub fn count(&self, event: GpuEvent) -> u64 {
+        self.counts[event as usize]
+    }
+    /// Bytes moved or allocated by `event`.
+    pub fn bytes(&self, event: GpuEvent) -> u64 {
+        self.bytes[event as usize]
+    }
+    /// Time spent in `event` calls, in seconds (profiling mode only).
+    pub fn seconds(&self, event: GpuEvent) -> f64 {
+        self.nanos[event as usize] as f64 * 1e-9
+    }
+}
+
+impl std::ops::Sub for GpuStats {
+    type Output = GpuStats;
+    fn sub(self, rhs: GpuStats) -> GpuStats {
+        GpuStats {
+            counts: std::array::from_fn(|i| self.counts[i].saturating_sub(rhs.counts[i])),
+            bytes: std::array::from_fn(|i| self.bytes[i].saturating_sub(rhs.bytes[i])),
+            nanos: std::array::from_fn(|i| self.nanos[i].saturating_sub(rhs.nanos[i])),
+        }
+    }
+}
+
+/// Snapshot of the counters.
+pub fn stats() -> GpuStats {
+    GpuStats {
+        counts: std::array::from_fn(|i| COUNTS[i].load(Relaxed)),
+        bytes: std::array::from_fn(|i| BYTES[i].load(Relaxed)),
+        nanos: std::array::from_fn(|i| NANOS[i].load(Relaxed)),
+    }
 }
 
 /// `(copies, bytes)` read from CUDA memory to the host so far, process-wide.
 /// Take the difference around an op to see whether it left the device:
 /// `gpu_smoke` does this to check that GPU ops make no host round trip.
 pub fn device_to_host_transfers() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (D2H_COPIES.load(Relaxed), D2H_BYTES.load(Relaxed))
+    let s = stats();
+    (s.count(GpuEvent::DeviceToHost), s.bytes(GpuEvent::DeviceToHost))
+}
+
+/// Return every block held by the CUDA caching allocator to the driver
+/// (`cuMemFree`); returns the bytes released. Tensors still alive keep their
+/// memory. Without the `cuda` feature this does nothing.
+pub fn empty_cache() -> u64 {
+    #[cfg(feature = "cuda")]
+    {
+        crate::storage::cuda_empty_cache()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        0
+    }
+}
+
+/// Bytes of device memory parked in the CUDA caching allocator (freed by
+/// tensors, kept for reuse).
+pub fn cached_bytes() -> u64 {
+    #[cfg(feature = "cuda")]
+    {
+        crate::storage::cuda_cache::cached_bytes()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        0
+    }
 }
 
 /// True once a GPU compute backend has been registered.

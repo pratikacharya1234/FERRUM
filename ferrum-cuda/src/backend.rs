@@ -92,7 +92,7 @@ impl GpuBackend for CudaComputeBackend {
         n: usize,
     ) -> Result<(), String> {
         let handle = cublas_for_matmul()?;
-        handle
+        ferrum_core::gpu::record(ferrum_core::gpu::GpuEvent::Cublas, 0, || handle
             .sgemm(
                 false,
                 false,
@@ -107,8 +107,40 @@ impl GpuBackend for CudaComputeBackend {
                 0.0,
                 c,
                 n as i32,
-            )
+            ))
             .map_err(|e| format!("cublasSgemm: {e}"))
+    }
+
+    fn matmul_batched_f32(
+        &self,
+        a: u64,
+        b: u64,
+        c: u64,
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        let as_i32 = |v: usize, what: &str| i32::try_from(v).map_err(|_| format!("{what} {v} exceeds i32"));
+        let handle = cublas_for_matmul()?;
+        let (bi, mi, ki, ni) = (as_i32(batch, "batch")?, as_i32(m, "m")?, as_i32(k, "k")?, as_i32(n, "n")?);
+        ferrum_core::gpu::record(ferrum_core::gpu::GpuEvent::Cublas, 0, || {
+            handle.sgemm_strided_batched(
+                mi,
+                ni,
+                ki,
+                1.0,
+                a,
+                (m * k) as i64,
+                b,
+                (k * n) as i64,
+                0.0,
+                c,
+                (m * n) as i64,
+                bi,
+            )
+        })
+        .map_err(|e| format!("cublasSgemmStridedBatched: {e}"))
     }
 
     fn binary_f32(

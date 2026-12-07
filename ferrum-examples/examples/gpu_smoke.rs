@@ -917,6 +917,41 @@ fn main() -> Result<()> {
         }
     });
 
+    // ── Per-step overhead fixes (counted, not timed) ────────────────
+    h.check_ok("batched matmul: one cuBLAS call for the whole batch", || {
+        use ferrum::core::gpu::{stats, GpuEvent};
+        let a = Tensor::from_slice(&det(2 * 3 * 4 * 5, 30), [2, 3, 4, 5], gpu)?;
+        let b = Tensor::from_slice(&det(2 * 3 * 5 * 6, 31), [2, 3, 5, 6], gpu)?;
+        let before = stats();
+        let _ = a.matmul(&b)?;
+        let calls = (stats() - before).count(GpuEvent::Cublas);
+        match (gpu, calls) {
+            (Device::Cpu, _) => Ok("self-test: no cuBLAS on the CPU".into()),
+            (_, 1) => Ok("1 call for 6 matrices".into()),
+            (_, n) => Err(FerrumError::InternalError { message: format!("{n} cuBLAS calls for 6 matrices") }),
+        }
+    });
+    h.check_ok("caching allocator: a repeated op makes no cuMemAlloc", || {
+        use ferrum::core::gpu::{stats, GpuEvent};
+        let x = Tensor::from_slice(&det(1000, 32), [10, 100], gpu)?;
+        let _ = x.add(&x)?; // first output: may come from the driver
+        let before = stats();
+        for _ in 0..10 {
+            let _ = x.add(&x)?;
+        }
+        let d = stats() - before;
+        let (fresh, cached) = (d.count(GpuEvent::Alloc), d.count(GpuEvent::CachedAlloc));
+        if gpu == Device::Cpu {
+            Ok("self-test: no device memory on the CPU".into())
+        } else if std::env::var("FERRUM_CUDA_CACHE").as_deref() == Ok("0") {
+            Ok(format!("cache off (FERRUM_CUDA_CACHE=0): {fresh} cuMemAlloc"))
+        } else if fresh == 0 && cached >= 10 {
+            Ok(format!("10 outputs, {cached} from the cache, 0 cuMemAlloc"))
+        } else {
+            Err(FerrumError::InternalError { message: format!("{fresh} cuMemAlloc, {cached} cached for 10 outputs") })
+        }
+    });
+
     // ── Optimizer and checkpoint on GPU parameters ──────────────────
     h.group(&["adamw+clip: weight", "adamw+clip: bias", "adamw+clip: grad norms"], || {
         both(gpu, |d| adamw_run(d, 6, None))

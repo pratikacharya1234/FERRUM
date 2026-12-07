@@ -3434,7 +3434,7 @@ impl Tensor {
 
     /// `[..., m, k] @ [..., k, n]` on the GPU, with broadcast batch
     /// dimensions: each operand is expanded to the full batch and made
-    /// contiguous, then each matrix is one cuBLAS GEMM. When `other` is 2-D
+    /// contiguous, then all matrices are one strided-batched GEMM. When `other` is 2-D
     /// the whole batch is a single `[batch·m, k] @ [k, n]` GEMM.
     #[cfg(feature = "cuda")]
     fn cuda_matmul_batched(&self, other: &Tensor) -> Result<Self> {
@@ -3465,7 +3465,6 @@ impl Tensor {
             return Ok(Self::zeros(out_shape, self.dtype, self.device));
         }
         let err = |e: String| FerrumError::InternalError { message: format!("CUDA matmul failed: {e}") };
-        let elem = self.dtype.size_of() as u64;
         // Detached: these copies are inputs to the GEMMs only; the caller
         // records one MatMulBackward on the original operands.
         let mut a_full = batch.clone();
@@ -3483,18 +3482,11 @@ impl Tensor {
         let mut b_full = batch;
         b_full.extend([k, n]);
         let b = other.detach().expand(b_full)?.contiguous()?;
-        for i in 0..nb as u64 {
-            backend
-                .matmul_f32(
-                    a.cuda_elem_ptr() + i * (m * k) as u64 * elem,
-                    b.cuda_elem_ptr() + i * (k * n) as u64 * elem,
-                    result.cuda_elem_ptr() + i * (m * n) as u64 * elem,
-                    m,
-                    k,
-                    n,
-                )
-                .map_err(err)?;
-        }
+        // One strided-batched GEMM for all `nb` matrices (it used to be one
+        // cuBLAS call per matrix: 160 per sample per step in train_shakespeare).
+        backend
+            .matmul_batched_f32(a.cuda_elem_ptr(), b.cuda_elem_ptr(), result.cuda_elem_ptr(), nb, m, k, n)
+            .map_err(err)?;
         Ok(result)
     }
 
