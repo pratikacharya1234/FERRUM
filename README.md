@@ -35,7 +35,7 @@ FERRUM is an **experimental** deep learning framework written entirely in Rust:
    there and trains at 0.20–0.32× PyTorch's tokens/s. See
    [GPU status](#gpu-status).
 
-This README describes FERRUM 0.5.1 (unreleased). What changed in
+This README describes FERRUM 0.5.1 (2026-12-07). What changed in
 each release, including breaking changes and the 0.3.0 bugs that 0.4.0 fixes,
 is in [CHANGELOG.md](CHANGELOG.md).
 

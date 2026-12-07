@@ -3,7 +3,7 @@
 All notable changes to FERRUM. Versions follow [SemVer](https://semver.org/);
 while the version is 0.x, a minor release may break the API.
 
-## 0.5.1 (unreleased)
+## 0.5.1 — 2026-12-07
 
 GPU fixes and GPU training. Run on an NVIDIA A100 at 6be8679 (two
 `colab_gpu_check.sh` logs, 17 of 17 checks passed in each) and on a Tesla T4
