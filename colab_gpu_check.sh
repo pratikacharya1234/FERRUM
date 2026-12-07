@@ -52,7 +52,7 @@ export FERRUM_REQUIRE_GPU=1
 # Defaults only: full-FP32 matmul and a real GPU run of gpu_smoke.
 unset FERRUM_ALLOW_TF32 FERRUM_SMOKE_SELFTEST
 # gpu_smoke checks in this commit; fewer passing means some did not run.
-SMOKE_CHECKS=113
+SMOKE_CHECKS=124
 export CARGO_TERM_COLOR=never
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
 

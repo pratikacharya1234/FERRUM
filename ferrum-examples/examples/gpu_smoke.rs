@@ -185,6 +185,28 @@ fn on_device<T>(what: &str, allowed: u64, f: impl FnOnce() -> Result<T>) -> Resu
     Ok(out)
 }
 
+/// Run `f` and require exactly `n` device-to-host copies when `dev` is a GPU
+/// (0 on the CPU). For ops that copy through the host on purpose: the count
+/// shows the data moves with `cuMemcpyDtoH`, not by reading device memory.
+fn copies_exactly<T>(what: &str, dev: Device, n: u64, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let want = if dev.is_cuda() { n } else { 0 };
+    let (c0, _) = ferrum::core::gpu::device_to_host_transfers();
+    let out = f()?;
+    let (c1, _) = ferrum::core::gpu::device_to_host_transfers();
+    if c1 - c0 != want {
+        return Err(FerrumError::InternalError {
+            message: format!("{what}: {} device-to-host copies, expected {want}", c1 - c0),
+        });
+    }
+    Ok(out)
+}
+
+/// I64 indices as an F32 CPU tensor, for comparison (read after counting).
+fn indices_f32(t: &Tensor) -> Result<Tensor> {
+    let v: Vec<f32> = t.to_vec::<i64>()?.iter().map(|&i| i as f32).collect();
+    Tensor::from_slice(&v, t.shape().to_vec(), Device::Cpu)
+}
+
 /// [`both`], with the GPU run allowed at most `allowed` device-to-host
 /// copies (results are read for comparison only after it returns).
 fn both_on_device(
@@ -830,6 +852,60 @@ fn main() -> Result<()> {
             let idx: Vec<f32> = x.argmax(-1, false)?.to_vec::<i64>()?.iter().map(|&v| v as f32).collect();
             Ok(vec![Tensor::from_slice(&idx, [5], Device::Cpu)?])
         })
+    });
+
+    // ── Ops that copy through the host, and ops built on the host ───
+    // cat, argmax, argmin, max_dim, min_dim and to_dtype have no GPU kernel:
+    // they copy their input to the host with cuMemcpyDtoH (one copy per input,
+    // counted exactly) and upload the result. eye, arange and linspace are
+    // built on the host and uploaded: no device-to-host copy at all.
+    h.group(&["cat dim 0: one D2H copy per input"], || {
+        both(gpu, |d| {
+            let x = Tensor::from_slice(&det(6, 40), [2, 3], d)?;
+            let y = Tensor::from_slice(&det(3, 41), [1, 3], d)?;
+            Ok(vec![copies_exactly("cat", d, 2, || Tensor::cat(&[&x, &y], 0))?])
+        })
+    });
+    h.group(&["argmax(-1): one D2H copy"], || {
+        both(gpu, |d| {
+            let x = Tensor::from_slice(&det(30, 42), [5, 6], d)?;
+            Ok(vec![indices_f32(&copies_exactly("argmax", d, 1, || x.argmax(-1, false))?)?])
+        })
+    });
+    h.group(&["argmin(0): one D2H copy"], || {
+        both(gpu, |d| {
+            let x = Tensor::from_slice(&det(30, 43), [5, 6], d)?;
+            Ok(vec![indices_f32(&copies_exactly("argmin", d, 1, || x.argmin(0, false))?)?])
+        })
+    });
+    h.group(&["max_dim(1): values, one D2H copy", "max_dim(1): indices"], || {
+        both(gpu, |d| {
+            let x = Tensor::from_slice(&det(24, 44), [2, 3, 4], d)?;
+            let (v, i) = copies_exactly("max_dim", d, 1, || x.max_dim(1, true))?;
+            Ok(vec![v, indices_f32(&i)?])
+        })
+    });
+    h.group(&["min_dim(0): values, one D2H copy", "min_dim(0): indices"], || {
+        both(gpu, |d| {
+            let x = Tensor::from_slice(&det(24, 45), [2, 3, 4], d)?;
+            let (v, i) = copies_exactly("min_dim", d, 1, || x.min_dim(0, false))?;
+            Ok(vec![v, indices_f32(&i)?])
+        })
+    });
+    h.group(&["to_dtype F32 -> F64 -> F32: one D2H copy each way"], || {
+        both(gpu, |d| {
+            let x = Tensor::from_slice(&det(12, 46), [3, 4], d)?;
+            Ok(vec![copies_exactly("to_dtype", d, 2, || x.to_dtype(DType::F64)?.to_dtype(DType::F32))?])
+        })
+    });
+    h.group(&["eye(4): no D2H copy"], || {
+        both(gpu, |d| Ok(vec![copies_exactly("eye", d, 0, || Ok(Tensor::eye(4, DType::F32, d)))?]))
+    });
+    h.group(&["arange(-1, 2, 0.25): no D2H copy"], || {
+        both(gpu, |d| Ok(vec![copies_exactly("arange", d, 0, || Ok(Tensor::arange(-1.0, 2.0, 0.25, DType::F32, d)))?]))
+    });
+    h.group(&["linspace(-1, 1, 7): no D2H copy"], || {
+        both(gpu, |d| Ok(vec![copies_exactly("linspace", d, 0, || Ok(Tensor::linspace(-1.0, 1.0, 7, DType::F32, d)))?]))
     });
 
     // ── Device kernels: more shapes, GELU, ReLU mask, embedding variants ─

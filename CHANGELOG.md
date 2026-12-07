@@ -23,8 +23,14 @@ at f39a901; see the README's "GPU status".
 - **`norm::LayerNorm` and `BatchNorm1d` weights now train**: their weight and
   bias were created without `requires_grad`.
 - Batched/broadcast `Tensor::matmul`, RoPE and the causal mask on CUDA
-  tensors; `cat`, `argmax`, `argmin`, `max_dim`, `min_dim`, `to_dtype`,
-  `eye`, `arange` and `linspace` no longer read CUDA memory on the host.
+  tensors.
+- `cat`, `argmax`, `argmin`, `max_dim`, `min_dim` and `to_dtype` read CUDA
+  memory directly from the host, which is invalid. They have no GPU kernel:
+  they now copy each input to the host with `cuMemcpyDtoH`, compute there
+  and upload the result. `eye`, `arange` and `linspace` are built on the
+  host and uploaded, with no device-to-host copy. `gpu_smoke` checks each
+  against the CPU and counts its device-to-host copies exactly (one per
+  input for the first six, none for the last three).
 
 ### Changed
 
@@ -52,7 +58,7 @@ at f39a901; see the README's "GPU status".
   calls without a GPU.
 - `train_shakespeare --device cuda`, and `--device` in its PyTorch twin.
 - `colab_gpu_check.sh` and `GPU_CHECK.md`: one command that builds and runs
-  `gpu_smoke` (113 checks, GPU against CPU with gradients), the `ferrum-cuda`
+  `gpu_smoke` (124 checks, GPU against CPU with gradients), the `ferrum-cuda`
   GPU tests, a matmul benchmark, 200 Shakespeare training steps and a batch
   sweep in FERRUM and PyTorch on the same GPU, a one-step profile and
   CIFAR-10 (`FERRUM_SKIP_CIFAR=1` turns it off), and writes one log.
