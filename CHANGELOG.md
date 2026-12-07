@@ -3,111 +3,69 @@
 All notable changes to FERRUM. Versions follow [SemVer](https://semver.org/);
 while the version is 0.x, a minor release may break the API.
 
-## Unreleased (0.5.0)
+## 0.5.1 (unreleased)
+
+GPU fixes and GPU training. Run on an NVIDIA A100 at 6be8679 (two
+`colab_gpu_check.sh` logs, 17 of 17 checks passed in each) and on a Tesla T4
+at f39a901; see the README's "GPU status".
+
+### Fixed
+
+- **`neg` on CUDA**: `Tensor::neg` went through `scalar_op` with an op name
+  the CUDA dispatch did not handle, and returned an error.
+- **FP16 GEMM**: `gemm_ex`/`hgemm` passed the operands in the wrong order for
+  row-major data; they now use the same order as `sgemm`, with
+  `CUBLAS_COMPUTE_32F`.
+- **CUDA graph capture**: it resolved `cuStreamEndCapture_v2`, which does not
+  exist; it now uses `cuStreamEndCapture` and `cuGraphInstantiateWithFlags`.
+- **Fused-kernel codegen**: a generated kernel declared a local with the same
+  name as a parameter (NVRTC: `"input_0" has already been declared`).
+- **`norm::LayerNorm` and `BatchNorm1d` weights now train**: their weight and
+  bias were created without `requires_grad`.
+- Batched/broadcast `Tensor::matmul`, RoPE and the causal mask on CUDA
+  tensors; `cat`, `argmax`, `argmin`, `max_dim`, `min_dim`, `to_dtype`,
+  `eye`, `arange` and `linspace` no longer read CUDA memory on the host.
+
+### Changed
+
+- `Tensor::matmul` on CUDA is full FP32 by default. It used to set cuBLAS's
+  deprecated `CUBLAS_TENSOR_OP_MATH`, which allows FP16 down-conversion.
+  TF32 is opt-in: `ferrum_cuda::set_allow_tf32(true)` or
+  `FERRUM_ALLOW_TF32=1`.
+
+### Added
+
+- `Module::to_device` for every `ferrum-nn` layer, `Sequential` and the
+  transformer blocks; `Module::device()` errors when parameters are on more
+  than one device. Optimizers check gradient devices; checkpoints load onto
+  a chosen device (`load_checkpoint_to`).
+- On-device CUDA kernels for softmax, log_softmax, GELU, SiLU and embedding
+  (forward and backward), with no host round trip.
+- Strided batched GEMM: both-batched `Tensor::matmul` on CUDA is one
+  `cublasSgemmStridedBatched` call instead of one cuBLAS call per matrix.
+- A caching allocator for CUDA tensor storage: freed blocks are reused by
+  size. `FERRUM_CUDA_CACHE=0` disables it; `ferrum_core::gpu::empty_cache()`
+  releases the cached blocks.
+- CUDA call counters (`ferrum_core::gpu::stats()`, with an optional timing
+  mode, `FERRUM_GPU_PROFILE=1`) and the `gpu_profile` example, which reports
+  calls, bytes and time per training step; `tools/cuda_stub` for counting
+  calls without a GPU.
+- `train_shakespeare --device cuda`, and `--device` in its PyTorch twin.
+- `colab_gpu_check.sh` and `GPU_CHECK.md`: one command that builds and runs
+  `gpu_smoke` (113 checks, GPU against CPU with gradients), the `ferrum-cuda`
+  GPU tests, a matmul benchmark, 200 Shakespeare training steps and a batch
+  sweep in FERRUM and PyTorch on the same GPU, a one-step profile and
+  CIFAR-10 (`FERRUM_SKIP_CIFAR=1` turns it off), and writes one log.
+
+## 0.5.0
 
 This release trains a small language model end to end on the CPU: a
 1M-parameter character-level decoder on Tiny Shakespeare, with checkpoints
 that resume bit-for-bit and a PyTorch twin that starts from the same weights
 and sees the same batches. It also makes CPU training 3.4× faster.
 
-### GPU: per-step overhead (after bb747d0; not yet run on a GPU)
-
-On an A100, bb747d0 trained the Shakespeare model at 22,539 tokens/s against
-PyTorch's 130,588 (0.17×). Counted per step with the new `gpu_profile`, the
-two largest sources of overhead were:
-
-- **One cuBLAS call per matrix in batched matmul** (128 + 160 × batch calls
-  per step, 2,688 at batch 16). Both-batched `Tensor::matmul` now makes one
-  `cublasSgemmStridedBatched` call (`GpuBackend::matmul_batched_f32`; 168
-  cuBLAS calls per step at any batch).
-- **No caching allocator for tensors**: 1,701 `cuMemAlloc` and 1,701
-  `cuMemFree` per step. CUDA storage now reuses freed blocks from per-size
-  free lists (0 driver allocations per step after the first).
-  `FERRUM_CUDA_CACHE=0` turns it off; `ferrum_core::gpu::empty_cache()` and
-  `cached_bytes()` manage it. A failed allocation empties the cache and
-  retries once.
-
-Also:
-
-- `ferrum_core::gpu::stats()` counts every CUDA call by kind (launches,
-  cuBLAS, alloc, free, copies and bytes each way, memsets, syncs, symbol
-  lookups). `FERRUM_GPU_PROFILE=1` / `gpu::set_profiling(true)` syncs around
-  each call to time it.
-- `gpu_profile` example: calls and bytes per training step, and with
-  `--profile` the time split.
-- `tools/cuda_stub`: stand-in CUDA libraries for counting calls without a
-  GPU.
-- `gpu_smoke`: 113 checks; new: a batched matmul is one cuBLAS call, and a
-  repeated op makes no `cuMemAlloc`.
-- `colab_gpu_check.sh`: Shakespeare runs before CIFAR-10, and
-  `FERRUM_SKIP_CIFAR=1` turns CIFAR-10 off. Every `curl` uses `-sS`. New
-  steps profile one training step and sweep batch 16/64/256 in FERRUM and
-  PyTorch. The summary lists each step's wall time.
-
-### GPU: training on CUDA (after f39a901; run on an A100 at bb747d0)
-
-Commit f39a901 passed `gpu_smoke` 76/76 on a Tesla T4, with one failing
-`ferrum-cuda` unit test (`fusion::tests::test_fuse_and_compile`). Since then:
-
-- **Fused-kernel codegen**: the generated kernel declared a local with the
-  same name as a parameter (NVRTC: `"input_0" has already been declared`).
-  Parameters, loaded values and intermediates now have distinct names, the
-  parameter list's commas are right for several outputs, a graph with a
-  reduction is refused instead of compiled to a placeholder, and a CPU test
-  checks every generated kernel for duplicate identifiers. No training path
-  uses fusion.
-- **GPU kernels without a host round trip**: softmax, log_softmax, GELU and
-  SiLU (with derivatives), the ReLU backward mask, embedding forward and
-  backward. The broadcast-gradient reduction uses `sum_dim` on the device.
-- **`Module::to_device`** for every `ferrum-nn` layer, `Sequential`, the
-  transformer blocks, ResNet/VGG/MLP; `Module::device()` errors when the
-  parameters are on more than one device. Adam and SGD check each gradient's
-  device; `Adam::load_state` moves moments to the parameter's device;
-  `Checkpoint::to_device` and `load_checkpoint_to`; `clip_grad_norm_` reduces
-  on the device and reads back one scalar.
-- **`train_shakespeare --device cuda`** (and `--device` in the PyTorch twin);
-  both end with a `RESULT ... tokens_per_sec=...` line.
-- `gpu_smoke` has 111 checks, including these kernels with gradients and a
-  device-to-host copy count, `to_device` per layer, AdamW + clipping, a
-  checkpoint resumed on the GPU, and 20 `train_shakespeare` steps on GPU vs
-  CPU from identical weights and batches.
-- `colab_gpu_check.sh`: 200 `train_shakespeare` steps on the GPU in FERRUM
-  and PyTorch with a loss threshold and tokens/s; command output is captured
-  through a file with NUL bytes removed (the T4 log had bash's "ignored null
-  byte" warning, from NVRTC logs passed on with their NUL terminator, now
-  trimmed in Rust as well).
-- Fixed: `norm::LayerNorm` and `BatchNorm1d` created weight and bias without
-  `requires_grad`, so they never trained. `MemoryPool::alloc` indexed past
-  its last bucket for blocks over 256 MB.
-- The workspace builds with no compiler warnings; unused dependencies
-  (`crossbeam-channel`, `memmap2`, `once_cell` in the workspace table) are
-  removed.
-
-### GPU fixes (run on a T4 at f39a901)
-
-This branch failed `gpu_smoke` on an L4 at `neg`; commit 19c9231 passes
-41/41 on a T4 once its version pins are removed. See the README's
-"GPU status" for the full list. In short:
-
-- `neg`, batched/broadcast `Tensor::matmul`, RoPE and the causal mask now
-  work on CUDA tensors. `cat`, `argmax`, `argmin`, `max_dim`, `min_dim`,
-  `to_dtype`, `eye`, `arange` and `linspace` copy through the host instead
-  of reading CUDA memory on the host.
-- `ferrum-cuda`: fusion chains count inputs per binary op; graph capture
-  resolves `cuStreamEndCapture` and `cuGraphInstantiateWithFlags` and
-  captures thread-locally; FP16 `gemm_ex`/`hgemm` are row-major like `sgemm`,
-  with `CUBLAS_COMPUTE_32F`; `enable_tf32` sets TF32 math and returns its
-  error; GPU op outputs are no longer zero-filled from the host.
-- `gpu_smoke` runs every check and lists all failures; 76 checks (41 kept).
-  New: `gpu_matmul_bench` (+ PyTorch twin), `colab_gpu_check.sh`,
-  `GPU_CHECK.md`, `FERRUM_REQUIRE_GPU=1` for the `ferrum-cuda` GPU tests.
-
 ### Changed behaviour
 
-- **`Tensor::matmul` on CUDA is full FP32 by default**, like PyTorch. It
-  used to set cuBLAS's deprecated `CUBLAS_TENSOR_OP_MATH`, which allows FP16
-  down-conversion. TF32 is opt-in: `ferrum_cuda::set_allow_tf32(true)` or
-  `FERRUM_ALLOW_TF32=1`.
 - **Gradients are bit-reproducible.** The autograd engine visited nodes in
   `HashMap` order, so when several gradients reached one tensor (residual
   streams, shared weights) they were summed in a different order on each
