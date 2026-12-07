@@ -31,7 +31,8 @@ FERRUM is an **experimental** deep learning framework written entirely in Rust:
    Commit 6be8679 passed every GPU check on an A100 in two runs. Training
    the 1M-parameter Shakespeare model is about at parity with PyTorch at
    batch 16 (0.93–1.04×), where both are overhead-bound, and 0.34–0.55× at
-   batch 64 and 256. Commit f39a901 passed the smoke test on a T4. See
+   batch 64 and 256. On a T4, commit a5d1eb0 passed every check that can run
+   there and trains at 0.20–0.32× PyTorch's tokens/s. See
    [GPU status](#gpu-status).
 
 This README describes FERRUM 0.5.1 (unreleased). What changed in
@@ -90,6 +91,7 @@ GPU. Nothing else here is a GPU claim.
 
 | Log | Commit | GPU | Summary |
 |---|---|---|---|
+| `gpu_check_20261207-094356Z.log` | a5d1eb0 | Tesla T4 (Colab) | 14 passed, 0 failed, 3 skipped (TF32, not on a T4), CIFAR-10 turned off |
 | `gpu_check_20261207-090022Z.log` | 6be8679 | NVIDIA A100-SXM4-80GB (Colab) | 17 passed, 0 failed (CIFAR-10 turned off) |
 | `gpu_check_20261207-090518Z.log` | 6be8679 | NVIDIA A100-SXM4-80GB (Colab) | 17 passed, 0 failed (CIFAR-10 turned off) |
 | `gpu_check_20261207-074758Z.log` | bb747d0 | NVIDIA A100-SXM4-80GB (Colab) | 16 passed, 0 failed |
@@ -98,7 +100,13 @@ GPU. Nothing else here is a GPU claim.
 Both sides run in float32 with TF32 off, in eager mode, with no
 `torch.compile` and no CUDA graphs; [GPU_CHECK.md](GPU_CHECK.md#settings-on-each-side)
 lists the settings. The 6be8679 logs predate the settings line; PyTorch's
-defaults were assumed for them, and later logs print the settings.
+defaults were assumed for them. The a5d1eb0 T4 log prints them: float32
+matmul precision `highest`, `cuda.matmul.allow_tf32=False`,
+`cudnn.allow_tf32=False`, eager mode, `torch.compile` off, no autocast.
+
+The A100 logs are at 6be8679 and the T4 log is at a5d1eb0. a5d1eb0 differs
+from 6be8679 in documentation, scripts, the PyTorch twin's pinned settings
+and 11 `gpu_smoke` checks; the FERRUM library code is the same.
 
 ### A100, 6be8679 (two runs)
 
@@ -116,7 +124,10 @@ batches on both sides; tokens/s is FERRUM / PyTorch on the same GPU.
 | fit, PyTorch | 15.114 ms + **0.53 µs/token** | 13.879 ms + **0.55 µs/token** |
 
 - **Batch 16 is about parity (0.93–1.04×), and only in the overhead-bound
-  regime.** At 2,048 tokens per step both frameworks spend most of a step on
+  regime.** It is a launch-bound effect: the A100 runs FERRUM's kernels fast
+  enough that both frameworks are limited by per-step overhead, not by GPU
+  work. On a T4 the same step is GPU-bound and FERRUM is 3–5× slower (see
+  below). At 2,048 tokens per step both frameworks spend most of a step on
   fixed per-step cost, not math. Across the four batch-16 measurements
   PyTorch ranged from 114,126 to 131,194 tokens/s and FERRUM from 119,234 to
   122,623.
@@ -139,6 +150,33 @@ batches on both sides; tokens/s is FERRUM / PyTorch on the same GPU.
   | copies | 0.710 ms (1.9%) | 0.747 ms (2.0%) |
   | alloc + free + memset | 0.015 ms (0.0%) | 0.018 ms (0.0%) |
   | host (the rest) | 8.224 ms (22.1%) | 9.173 ms (24.0%) |
+
+### T4, a5d1eb0
+
+`gpu_smoke` 124 passed, 0 failed (including the 11 device-to-host copy-count
+checks added in 5c0940d); `ferrum-cuda` unit tests 48 passed, all 19 GPU tests
+ran. The three TF32 matmul rows are SKIP: the T4 (compute capability 7.5) has
+no TF32.
+
+| | FERRUM tokens/s | PyTorch tokens/s | ratio |
+|---|---|---|---|
+| 200-step training, batch 16 | 44,252 | 136,164 | **0.32×** |
+| sweep, batch 16 | 43,821 | 137,062 | **0.32×** |
+| sweep, batch 64 | 48,801 | 218,973 | **0.22×** |
+| sweep, batch 256 | 47,982 | 238,336 | **0.20×** |
+| fit: step ms = fixed + per token | 1.269 ms + **20.78 µs/token** | 5.752 ms + **4.01 µs/token** | |
+
+- **On a T4, FERRUM is GPU-bound and about 3–5× slower than PyTorch**
+  (0.32× to 0.20× tokens/s). Its tokens/s barely grows with batch (43,821 to
+  48,801), and almost all of a step is per-token cost: 20.78 µs/token against
+  a 1.269 ms fixed term.
+- One step at batch 16: 46.603 ms, with the same per-step counts as on the
+  A100 (1,612 kernel launches, 168 cuBLAS calls, 0 `cuMemAlloc`, 28 + 2
+  copies, 0 syncs). With a sync around every call (62.97 ms), the time
+  splits as NVRTC kernels 48.228 ms (76.6%), cuBLAS 7.063 ms (11.2%), host
+  7.038 ms (11.2%), copies 0.626 ms (1.0%), alloc + free + memset 0.012 ms.
+- Losses: the mean of steps 191–200 is 2.0265 (FERRUM) against 2.0210
+  (PyTorch); per-step losses differ by at most 1.4e-2.
 
 ### A100, bb747d0 (history: 0.17×)
 
@@ -208,7 +246,8 @@ Read this before choosing FERRUM for anything real:
 
 1. **GPU training costs 2.53–2.54 µs per token against PyTorch's 0.53–0.55 µs**
    on an A100 at 6be8679: about parity at batch 16,
-   0.54–0.55× at batch 64, 0.34–0.35× at batch 256 (see
+   0.54–0.55× at batch 64, 0.34–0.35× at batch 256. On a T4 at a5d1eb0 it is
+   20.78 µs against 4.01 µs, 0.20–0.32× at every batch size (see
    [GPU status](#gpu-status)). Conv, the older `MultiHeadAttention` and
    `clip_grad_value_` also run on the host for CUDA tensors, and the causal
    mask and RoPE tables are built on the host and uploaded on every forward

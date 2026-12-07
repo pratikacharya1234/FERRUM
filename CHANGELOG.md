@@ -7,7 +7,9 @@ while the version is 0.x, a minor release may break the API.
 
 GPU fixes and GPU training. Run on an NVIDIA A100 at 6be8679 (two
 `colab_gpu_check.sh` logs, 17 of 17 checks passed in each) and on a Tesla T4
-at f39a901; see the README's "GPU status".
+at a5d1eb0 (14 passed, 0 failed, the 3 TF32 checks skipped because a T4 has
+no TF32; `gpu_smoke` 124 of 124), and earlier on a T4 at f39a901; see the
+README's "GPU status".
 
 ### Fixed
 
