@@ -28,10 +28,10 @@ FERRUM is an **experimental** deep learning framework written entirely in Rust:
    references.
 2. **A CUDA compute layer** — the CUDA Driver API, cuBLAS, and NVRTC loaded
    at runtime via `dlopen`, so no CUDA toolkit is needed at compile time.
-   Commit f39a901 of this branch passed the GPU smoke test (76/76) on a
-   Tesla T4, with one failing `ferrum-cuda` unit test, fixed since but not yet
-   rerun on a GPU. No other GPU has been tested; nothing here is a claim about
-   A100 or other GPUs. See [GPU status](#gpu-status).
+   Commit bb747d0 passed every GPU check on an A100. It trains the 1M-parameter
+   Shakespeare model at 0.17× PyTorch's tokens/s on the same GPU, with
+   matching losses. Commit f39a901 passed the smoke test on a T4. See
+   [GPU status](#gpu-status).
 
 This README describes the `ferrum-0.5.0` branch (unreleased). What changed in
 each release, including breaking changes and the 0.3.0 bugs that 0.4.0 fixes,
@@ -74,93 +74,93 @@ is in [CHANGELOG.md](CHANGELOG.md).
 - **CUDA via dlopen**: driver API (`libcuda.so.1`), cuBLAS (`libcublas.so`),
   NVRTC-compiled kernels, a GPU memory pool. See [GPU status](#gpu-status).
 - **Data utilities**: `Dataset`, `DataLoader`, samplers, transforms.
-- **Tests** (clean clone of the commit after f39a901, `cargo test
+- **Tests** (clean clone of the commit after bb747d0, `cargo test
   --workspace --locked --no-fail-fast`, Linux x86_64, no GPU, 2026-12-07):
-  **305 passed, 0 failed, 28 ignored, 19 GPU-skipped**, no compiler
+  **307 passed, 0 failed, 28 ignored, 19 GPU-skipped**, no compiler
   warnings. The 28 ignored are doc examples marked `ignore`. The 19
   GPU-skipped are `ferrum-cuda` unit tests that return early when no CUDA
-  device is found: libtest reports them as `ok`, so its own total is 324
+  device is found: libtest reports them as `ok`, so its own total is 326
   passed, but they test nothing without a GPU.
 
 ## GPU status
 
-What has been run on a GPU, and what has not:
+Results come only from `colab_gpu_check.sh` logs, each for one commit on one
+GPU. Nothing else here is a GPU claim.
 
-- **Commit 19c9231 (0.2.0)** passes `gpu_smoke` 41/41 on a Colab T4, but only
-  after its version pins were removed so that it builds there.
-- **This branch (0.5.0 and later) failed `gpu_smoke` on an L4** at the
-  `neg` check, the 14th of 41. `Tensor::neg` had been changed to
-  compute through `scalar_op` with the op name `"neg"`, which the CUDA
-  dispatch in `scalar_op` did not handle, so it returned an error. In
-  that version `gpu_smoke` stopped at the first error, so the checks after
-  `neg` did not run. Runs on this branch also reported three failing
-  `ferrum-cuda` unit tests (a fusion index out of bounds and two
-  `CudaGraph::capture` failures) and a failing FP16 matmul at 128×3072×256.
-- **Fixed since, not yet run on a GPU:**
-  - `neg` on CUDA.
-  - Batched and broadcast `Tensor::matmul` on CUDA, which used to return an
-    error. Attention needs it.
-  - RoPE and the causal mask: they built their tensors on the CPU, a device
-    mismatch for GPU input.
-  - `cat`, `argmax`, `argmin`, `max_dim`, `min_dim`, `to_dtype`, `eye`,
-    `arange` and `linspace` read or wrote storage on the host, which is
-    invalid for CUDA memory. They now copy through the host.
-  - The fusion chain builder now counts inputs per binary op. It used to
-    index them by op position.
-  - Graph capture used the driver symbol `cuStreamEndCapture_v2`, which
-    does not exist. It now uses `cuStreamEndCapture` and
-    `cuGraphInstantiateWithFlags`.
-  - FP16 `gemm_ex`/`hgemm`: they now use the same row-major operand order as
-    `sgemm`, and FP16 uses the `CUBLAS_COMPUTE_32F` compute type.
-  - GPU ops no longer upload a buffer of zeros for every output.
-- **FP32 matmul precision:** `Tensor::matmul` on CUDA now computes in full
-  FP32 by default, like PyTorch. TF32 is opt-in through
-  `ferrum_cuda::set_allow_tf32(true)` or `FERRUM_ALLOW_TF32=1`. Up to 0.5.0 it
-  set the deprecated `CUBLAS_TENSOR_OP_MATH` mode, which allows FP16
-  down-conversion of FP32 GEMM.
-- **Commit f39a901 on a Tesla T4 (Colab, 2026-12-07)**, the fixes above
-  included:
-  - `gpu_smoke`: **76 passed, 0 failed** (the original 41 checks plus batched
-    matmul, softmax, log_softmax, SiLU, embedding, RMSNorm, RoPE, cat, argmax
-    and a tiny transformer training step, each compared with the CPU
-    including gradients).
-  - `ferrum-cuda` unit tests: **one failure**, `fusion::tests::test_fuse_and_compile`.
-    NVRTC rejected the fused kernel with `"input_0" has already been
-    declared`: the generator named a local after the kernel parameter it
-    loaded. **Fixed since, not yet rerun on a GPU**: parameters, loaded
-    values and intermediates now have distinct names, and a CPU test checks
-    every generated kernel for duplicate identifiers. Fusion is not used by
-    any training path (nothing outside `ferrum-cuda/src/fusion` calls it).
-  - That is the only GPU tested. There is no A100 result and no claim about
-    other GPUs.
-- **Added since f39a901, not yet run on a GPU:**
-  - GPU kernels with no host round trip for softmax, log_softmax, GELU, SiLU
-    (forward and derivative), the ReLU backward mask, and embedding forward
-    and backward (`padding_idx`, out-of-range indices are an error).
-  - `Module::to_device` for every `ferrum-nn` layer, `Sequential` and the
-    transformer blocks, and a check that all of a module's parameters are on
-    one device; optimizers check that each gradient is on its parameter's
-    device, and checkpoints load onto a chosen device (`load_checkpoint_to`).
-  - `train_shakespeare --device cuda`.
-  - `gpu_smoke` has 111 checks: the 76 above plus these kernels (gradients
-    included, and a count of device-to-host copies), `to_device` for 11
-    layers, AdamW with clipping, a checkpoint resumed on the GPU, and 20
-    `train_shakespeare` steps on GPU and CPU from identical weights and
-    batches (losses within 1e-4 relative at step 1 and 1e-3 after).
-  - Run CPU against CPU (`FERRUM_SMOKE_SELFTEST=1`), all 111 pass. That tests
-    the program, not the GPU.
-  - `colab_gpu_check.sh` runs `gpu_smoke`, the GPU unit tests, a matmul
-    benchmark against PyTorch, CIFAR-10, and 200 steps of `train_shakespeare`
-    on the GPU in FERRUM and in PyTorch, with a loss threshold and tokens/s
-    for both. See [GPU_CHECK.md](GPU_CHECK.md).
+| Log | Commit | GPU | Summary |
+|---|---|---|---|
+| `gpu_check_20261207-074758Z.log` | bb747d0 | NVIDIA A100-SXM4-80GB (Colab) | 16 passed, 0 failed |
+| `gpu_check_20261207-001443Z.log` | f39a901 | Tesla T4 (Colab) | 10 passed, 1 failed, 3 skipped |
+
+**A100, bb747d0:**
+- `gpu_smoke`: 111 passed, 0 failed (every dispatched op against the CPU,
+  gradients included, and 20 `train_shakespeare` steps GPU against CPU).
+- `ferrum-cuda` unit tests: 48 passed, all 19 GPU tests ran. This includes
+  `fusion::tests::test_fuse_and_compile`, the test that failed on the T4.
+- `train_shakespeare`, 200 steps, 1.0M parameters, batch 16 × 128 tokens:
+  **FERRUM 22,539 tokens/s, PyTorch 2.14.1 130,588 tokens/s on the same
+  GPU: 0.17×.** Same weights and batches. The mean loss of steps 191–200 is
+  2.0225 (FERRUM) and 2.0283 (PyTorch); the pass threshold is 2.15. The
+  per-step losses differ by at most 1.2e-2.
+- Matmul alone is not the gap. Raw cuBLAS SGEMM through FERRUM runs at
+  1.00–1.27× PyTorch's GFLOP/s for the five shapes tested. `Tensor::matmul`
+  runs at 0.62× (FP32) and 0.34× (TF32) at 1024³, and 0.99× and 0.97× at
+  8192³: a fixed cost per call that large matrices hide.
+- CIFAR-10, 3 epochs on 5,000 images: 39.5% test accuracy.
+
+**T4, f39a901:** `gpu_smoke` 76 passed, 0 failed. One `ferrum-cuda` unit
+test failed: `fusion::tests::test_fuse_and_compile`, NVRTC error `"input_0"
+has already been declared`. It was fixed in bb747d0 and passed on the A100.
+The three skipped checks are TF32 matmuls; the T4 has no TF32. CIFAR-10:
+39.8% test accuracy.
+
+**Older runs:** commit 19c9231 (0.2.0) passed `gpu_smoke` 41/41 on a T4.
+Early 0.5.0 failed on an L4 at `neg`. Both were fixed before f39a901.
+
+### Why training is 0.17× PyTorch (after bb747d0, not yet run on a GPU)
+
+The model is small (5 layers, 128 wide), so a step is mostly overhead. Per
+training step, counted with `gpu_profile` against `tools/cuda_stub`. The stub
+is a stand-in for the CUDA libraries that does no math, so these are call
+counts, not timings:
+
+| Per step | batch 16 | batch 64 | batch 256 |
+|---|---|---|---|
+| cuBLAS calls, bb747d0 | 2,688 | 10,368 | 41,088 |
+| cuBLAS calls, now | 168 | 168 | 168 |
+| `cuMemAlloc` + `cuMemFree`, bb747d0 | 1,701 + 1,701 | same | same |
+| `cuMemAlloc` + `cuMemFree`, now | 0 + 0 (1,701 from the cache) | same | same |
+| NVRTC kernel launches | about 1,600 | about 1,600 | about 1,600 |
+| host-to-device copies | 28 (1.2 MB) | 28 (2.9 MB) | 28 (9.4 MB) |
+| device-to-host copies | 2 (8 B) | 2 | 2 |
+| explicit syncs | 0 | 0 | 0 |
+
+- **Batched matmul made one cuBLAS call per matrix** (128 + 160 × batch
+  calls per step), so this cost grew with every token. It is now one
+  `cublasSgemmStridedBatched` call.
+- **There was no caching allocator for tensors.** Every tensor was a
+  `cuMemAlloc`, and every drop was a `cuMemFree`, which can synchronize the
+  device. `ferrum-cuda`'s `MemoryPool` existed but tensor storage did not use
+  it. Storage now keeps freed blocks on per-size free lists
+  (`FERRUM_CUDA_CACHE=0` turns this off; `ferrum_core::gpu::empty_cache()`
+  releases them).
+- Not changed yet: about 1,600 kernel launches per step (a few more when
+  gradient clipping scales), each of which looks up
+  `cuLaunchKernel` with `dlopen`/`dlsym`; and the causal mask and RoPE
+  tables, uploaded on every forward pass (most of the 28 copies).
+
+How much time each fix saves is not known until the next GPU log.
+`colab_gpu_check.sh` now times one step by category (cuBLAS, NVRTC kernels,
+copies, alloc/free, host; `gpu_profile --profile`). It also runs FERRUM and
+PyTorch at batch 16, 64 and 256 and fits step time = fixed + per-token cost
+for each.
 
 ## Known Limitations
 
 Read this before choosing FERRUM for anything real:
 
-1. **The GPU path has been run on one GPU (a T4) at one commit** (see
-   [GPU status](#gpu-status)); the GPU code added after it has not run on any
-   GPU yet. Some ops still run on the host for CUDA tensors: `cat`,
+1. **GPU training is 0.17× PyTorch's speed** on the A100 at bb747d0 (see
+   [GPU status](#gpu-status)); the fixes since have not run on a GPU yet. Some ops still run on the host for CUDA tensors: `cat`,
    `argmax`/`argmin`, `max_dim`/`min_dim`, conv, the older
    `MultiHeadAttention`, and `clip_grad_value_`; the causal mask and RoPE
    tables are built on the host and uploaded on every forward. They give
@@ -332,13 +332,14 @@ threads runs at 12,762 tokens/s and takes 6.5 minutes, so FERRUM is 2.8×
 slower. At the start of 0.5.0 work FERRUM took 58 minutes (1,315 tokens/s);
 see the 0.5.0 changelog for what changed.
 
-### GPU check (requires NVIDIA GPU; tested on a T4 only, see GPU status)
+### GPU check (requires NVIDIA GPU; logs from an A100 and a T4, see GPU status)
 
 ```bash
 cargo run --release --example gpu_smoke          # correctness gate: run this first
 cargo run --release --example gpu_matmul_bench   # vs gpu_matmul_bench.py (PyTorch)
 cargo run --release --example train_shakespeare -- --data input.txt --device cuda
-bash colab_gpu_check.sh                          # all of the above + CIFAR-10 + PyTorch LM, one log
+cargo run --release --example gpu_profile -- --data input.txt --profile   # calls and time per step
+bash colab_gpu_check.sh                          # all of the above + PyTorch, batch sweep, CIFAR-10; one log
 ```
 
 ### CPU matmul performance

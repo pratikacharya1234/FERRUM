@@ -5,23 +5,44 @@
 a check that did not run is never PASS. With no GPU the script stops with exit
 code 2.
 
-What it runs: `nvidia-smi` and the git commit; Rust 1.83+ (installed if
-missing); a release build with `ferrum-core`'s `cuda` feature; the `gpu_smoke`
-example (all 111 checks must pass; it runs every check and lists each
-failure); the `ferrum-cuda` unit tests with `FERRUM_REQUIRE_GPU=1`, so the 19
-GPU tests fail instead of returning early; `gpu_matmul_bench` (F32, TF32, FP16,
-and `Tensor::matmul` in full FP32 and with TF32 allowed, each checked against
-an f64 reference) against `gpu_matmul_bench.py` (PyTorch) on the same GPU; and
-a 3-epoch CIFAR-10 run on `cuda:0`; and 200 steps of `train_shakespeare` on
-the GPU, in FERRUM (`--device cuda`) and in its PyTorch twin
-(`train_shakespeare.py --device cuda`) from the same weights and batches. Each
-must bring the mean training loss of steps 191-200 to `LM_MAX_LOSS` or below
-(set in the script, with the CPU value it was derived from); the log prints
-tokens/s for both and the per-step loss difference. It runs with the
-defaults: full-FP32 matmul (`FERRUM_ALLOW_TF32` unset).
+What it runs, in order:
+
+1. `nvidia-smi` and the git commit.
+2. Rust 1.83+, installed if missing.
+3. A release build with `ferrum-core`'s `cuda` feature.
+4. The `gpu_smoke` example: all 113 checks must pass. It runs every check and
+   lists each failure.
+5. The `ferrum-cuda` unit tests with `FERRUM_REQUIRE_GPU=1`, so the 19 GPU
+   tests fail instead of returning early.
+6. `gpu_matmul_bench` (F32, TF32, FP16, and `Tensor::matmul` in full FP32 and
+   with TF32 allowed, each checked against an f64 reference) against
+   `gpu_matmul_bench.py` (PyTorch) on the same GPU.
+7. 200 steps of `train_shakespeare` on the GPU, in FERRUM (`--device cuda`)
+   and in its PyTorch twin (`train_shakespeare.py --device cuda`), from the
+   same weights and batches. Each must bring the mean training loss of steps
+   191–200 to `LM_MAX_LOSS` or below (set in the script, with the CPU value
+   it was derived from). The log prints tokens/s for both and the per-step
+   loss difference.
+8. `gpu_profile --profile` at batch 16: per training step, kernel launches,
+   cuBLAS calls, `cuMemAlloc`/`cuMemFree` calls, copies and bytes each way,
+   syncs, and the time spent in cuBLAS, NVRTC kernels, copies, alloc/free and
+   host. Timing syncs the device around every call, so that step is slower
+   than a normal one; its speed comes from the untimed steps.
+9. A batch sweep: FERRUM and PyTorch tokens/s at batch 16, 64 and 256
+   (sequence 128), and a fit of step time = fixed + per-token cost for each.
+10. A 3-epoch CIFAR-10 run on `cuda:0`, unless `FERRUM_SKIP_CIFAR=1`; then it
+    is reported as turned off, not as failed or skipped.
+
+It runs with the defaults: full-FP32 matmul (`FERRUM_ALLOW_TF32` unset) and the
+caching allocator on (`FERRUM_CUDA_CACHE` unset). The summary ends with the
+wall time of each step.
 
 A log is a result for the GPU it names (the `nvidia-smi` line) and the commit
-it names, nothing else. The only GPU log so far is from a Tesla T4.
+it names, nothing else. The README's GPU status lists the logs so far.
+
+Without a GPU, `tools/cuda_stub/build.sh` builds stand-in CUDA libraries that
+do no math. With them on `LD_LIBRARY_PATH`, `gpu_profile` gives the same call
+counts per step (not timings) on any Linux machine.
 
 ## 1. Start a GPU session
 

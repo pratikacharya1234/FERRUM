@@ -631,8 +631,10 @@ pub fn cuda_launch_kernel(
         }
     };
 
+    use ferrum_core::gpu::{note, record, GpuEvent};
+    note(GpuEvent::SymbolLookup, 0);
     let launch = resolve("cuLaunchKernel")?;
-    let result = unsafe {
+    let result = record(GpuEvent::Launch, 0, || unsafe {
         launch(
             f,
             grid.0, grid.1, grid.2,
@@ -642,7 +644,7 @@ pub fn cuda_launch_kernel(
             args.as_mut_ptr(),
             std::ptr::null_mut(),
         )
-    };
+    });
     if result != 0 {
         return Err(CudaError::DriverError {
             message: format!("cuLaunchKernel failed: {result}"),

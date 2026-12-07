@@ -42,6 +42,8 @@ struct CudaFns {
     cu_ctx_create: unsafe extern "C" fn(*mut *mut std::ffi::c_void, u32, i32) -> i32,
     cu_ctx_get_current: unsafe extern "C" fn(*mut *mut std::ffi::c_void) -> i32,
     cu_mem_alloc: unsafe extern "C" fn(*mut u64, usize) -> i32,
+    cu_ctx_synchronize: unsafe extern "C" fn() -> i32,
+    cu_mem_free: unsafe extern "C" fn(u64) -> i32,
 }
 
 // SAFETY: CUDA function pointers are process-wide constants after dlopen.
@@ -74,9 +76,103 @@ fn init_cuda_fns() -> Option<&'static CudaFns> {
                 cu_ctx_create: resolve!(b"cuCtxCreate_v2\0"),
                 cu_ctx_get_current: resolve!(b"cuCtxGetCurrent\0"),
                 cu_mem_alloc: resolve!(b"cuMemAlloc_v2\0"),
+                cu_ctx_synchronize: resolve!(b"cuCtxSynchronize\0"),
+                cu_mem_free: resolve!(b"cuMemFree_v2\0"),
             }
         }
     }).into()
+}
+
+/// Wait for all queued work on the current context (the profiling mode of
+/// [`crate::gpu::record`] calls this around each timed call). Does nothing
+/// before CUDA has been initialized.
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_synchronize() {
+    if let Some(fns) = CUDA_FNS.get() {
+        if CUDA_INIT.is_completed() && !fns._lib.is_null() {
+            unsafe {
+                (fns.cu_ctx_synchronize)();
+            }
+        }
+    }
+}
+
+/// Caching allocator for CUDA tensor storage.
+///
+/// A training step allocates and frees the same buffers every step (1,701
+/// `cuMemAlloc` + `cuMemFree` per step in `train_shakespeare`, counted with
+/// `gpu_profile`). `cuMemFree` can synchronize the device, and both are
+/// driver calls. Instead, a dropped buffer goes on a free list keyed by
+/// device and rounded size, and the next allocation of that size reuses it.
+///
+/// Reuse in host order is safe because all tensor work is issued to the
+/// legacy default stream (kernels are launched on stream 0, the shared
+/// cuBLAS handle has no stream set, copies are synchronous): work that read
+/// or wrote a buffer before it was freed runs before any work queued after
+/// it is handed out again. Set `FERRUM_CUDA_CACHE=0` to call
+/// `cuMemAlloc`/`cuMemFree` directly instead.
+#[cfg(feature = "cuda")]
+pub(crate) mod cuda_cache {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    type FreeLists = HashMap<(usize, usize), Vec<u64>>;
+    static FREE: Mutex<Option<FreeLists>> = Mutex::new(None);
+    static CACHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    pub(crate) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("FERRUM_CUDA_CACHE").as_deref() != Ok("0"))
+    }
+
+    /// Bytes actually allocated for a request of `size`: a multiple of 512 B
+    /// up to 1 MiB, of 1 MiB above, so near sizes share a free list.
+    pub(crate) fn round(size: usize) -> usize {
+        const SMALL: usize = 512;
+        const LARGE: usize = 1 << 20;
+        if size <= LARGE {
+            size.div_ceil(SMALL) * SMALL
+        } else {
+            size.div_ceil(LARGE) * LARGE
+        }
+    }
+
+    pub(crate) fn take(device: usize, bytes: usize) -> Option<u64> {
+        let mut free = FREE.lock();
+        let ptr = free.as_mut()?.get_mut(&(device, bytes))?.pop()?;
+        CACHED_BYTES.fetch_sub(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        Some(ptr)
+    }
+
+    pub(crate) fn put(device: usize, bytes: usize, ptr: u64) {
+        FREE.lock().get_or_insert_with(HashMap::new).entry((device, bytes)).or_default().push(ptr);
+        CACHED_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Remove every cached block, returning `(bytes, pointer)` pairs to free.
+    pub(crate) fn drain() -> Vec<(usize, u64)> {
+        let lists = FREE.lock().take().unwrap_or_default();
+        CACHED_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+        lists.into_iter().flat_map(|((_, b), v)| v.into_iter().map(move |p| (b, p))).collect()
+    }
+
+    pub(crate) fn cached_bytes() -> u64 {
+        CACHED_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Free every block held by the CUDA caching allocator; returns the bytes
+/// released. Buffers still in use are not affected.
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_empty_cache() -> u64 {
+    let Some(fns) = CUDA_FNS.get() else { return 0 };
+    let mut total = 0u64;
+    for (bytes, ptr) in cuda_cache::drain() {
+        crate::gpu::record(crate::gpu::GpuEvent::Free, bytes, || unsafe { (fns.cu_mem_free)(ptr) });
+        total += bytes as u64;
+    }
+    total
 }
 
 /// Raw storage buffer for tensor data.
@@ -142,12 +238,33 @@ impl StorageInner {
                         (fns.cu_ctx_create)(&mut ctx, 0, dev);
                     }
 
+                    let cache = cuda_cache::enabled();
+                    let bytes = if cache { cuda_cache::round(size) } else { size };
+                    if let Some(p) = cache.then(|| cuda_cache::take(device_id, bytes)).flatten() {
+                        crate::gpu::note(crate::gpu::GpuEvent::CachedAlloc, bytes);
+                        return Ok(Self { ptr: NonNull::new(p as *mut u8).unwrap(), size, capacity: bytes, device });
+                    }
+                    let alloc = |out: &mut u64| {
+                        crate::gpu::record(crate::gpu::GpuEvent::Alloc, bytes, || (fns.cu_mem_alloc)(out, bytes))
+                    };
                     let mut device_ptr: u64 = 0;
-                    let result = (fns.cu_mem_alloc)(&mut device_ptr, size);
+                    let mut result = alloc(&mut device_ptr);
+                    if (result != 0 || device_ptr == 0) && cache && cuda_cache::cached_bytes() > 0 {
+                        // Out of memory with blocks parked in the cache: give
+                        // them back to the driver and try once more.
+                        cuda_empty_cache();
+                        device_ptr = 0;
+                        result = alloc(&mut device_ptr);
+                    }
                     if result != 0 || device_ptr == 0 {
                         return Err(FerrumError::AllocationError { bytes: size, device });
                     }
-                    device_ptr as *mut u8
+                    return Ok(Self {
+                        ptr: NonNull::new(device_ptr as *mut u8).unwrap(),
+                        size,
+                        capacity: bytes,
+                        device,
+                    });
                 }
             }
             #[cfg(feature = "metal")]
@@ -236,9 +353,10 @@ impl StorageInner {
                     }
                     std::mem::transmute(ptr)
                 };
-                unsafe {
+                crate::gpu::note(crate::gpu::GpuEvent::SymbolLookup, 0);
+                crate::gpu::record(crate::gpu::GpuEvent::Memset, self.size, || unsafe {
                     (memset_fn)(self.ptr.as_ptr() as *mut c_void, 0, self.size);
-                }
+                });
             }
             #[cfg(feature = "metal")]
             Device::Metal(_) => {
@@ -289,9 +407,10 @@ impl StorageInner {
                     }
                     std::mem::transmute(ptr)
                 };
-                unsafe {
+                crate::gpu::note(crate::gpu::GpuEvent::SymbolLookup, 0);
+                crate::gpu::record(crate::gpu::GpuEvent::HostToDevice, self.size, || unsafe {
                     (copy_fn)(self.ptr.as_ptr() as u64, data.as_ptr() as *const c_void, self.size);
-                }
+                });
             }
             #[cfg(feature = "metal")]
             Device::Metal(_) => {
@@ -341,9 +460,10 @@ impl StorageInner {
                         }
                         std::mem::transmute(ptr)
                     };
-                    unsafe {
+                    crate::gpu::note(crate::gpu::GpuEvent::SymbolLookup, 0);
+                    crate::gpu::record(crate::gpu::GpuEvent::DeviceToDevice, self.size, || unsafe {
                         (copy_fn)(new_storage.ptr.as_ptr() as u64, self.ptr.as_ptr() as u64, self.size);
-                    }
+                    });
                 }
                 #[cfg(feature = "metal")]
                 Device::Metal(_) => {
@@ -375,24 +495,15 @@ impl Drop for StorageInner {
                 }
             }
             #[cfg(feature = "cuda")]
-            Device::Cuda(_) => {
-                // CUDA memory deallocation via cuMemFree
-                use std::ffi::c_void;
-                type CuMemFreeFn = unsafe extern "C" fn(*mut c_void) -> i32;
-                let free_fn: CuMemFreeFn = unsafe {
-                    let lib_name = std::ffi::CString::new("libcuda.so.1").unwrap();
-                    let lib = libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW);
-                    if lib.is_null() {
-                        return;
-                    }
-                    let ptr = libc::dlsym(lib, std::ffi::CString::new("cuMemFree_v2").unwrap().as_ptr());
-                    if ptr.is_null() {
-                        return;
-                    }
-                    std::mem::transmute(ptr)
-                };
-                unsafe {
-                    (free_fn)(self.ptr.as_ptr() as *mut c_void);
+            Device::Cuda(device_id) => {
+                let ptr = self.ptr.as_ptr() as u64;
+                if cuda_cache::enabled() {
+                    // Back to the free list for the next buffer of this size.
+                    cuda_cache::put(device_id, self.capacity, ptr);
+                } else if let Some(fns) = CUDA_FNS.get() {
+                    crate::gpu::record(crate::gpu::GpuEvent::Free, self.capacity, || unsafe {
+                        (fns.cu_mem_free)(ptr)
+                    });
                 }
             }
             #[cfg(feature = "metal")]
@@ -595,10 +706,11 @@ impl Storage {
                     std::mem::transmute(ptr)
                 };
                 let src = inner.ptr.as_ptr() as u64 + byte_offset as u64;
-                crate::gpu::note_device_to_host(dst.len());
-                let result = unsafe {
-                    (copy_fn)(dst.as_mut_ptr() as *mut std::ffi::c_void, src, dst.len())
-                };
+                crate::gpu::note(crate::gpu::GpuEvent::SymbolLookup, 0);
+                let len = dst.len();
+                let result = crate::gpu::record(crate::gpu::GpuEvent::DeviceToHost, len, || unsafe {
+                    (copy_fn)(dst.as_mut_ptr() as *mut std::ffi::c_void, src, len)
+                });
                 if result != 0 {
                     return Err(FerrumError::InternalError {
                         message: format!("cuMemcpyDtoH failed: {result}"),
@@ -665,9 +777,10 @@ impl Storage {
                     std::mem::transmute(ptr)
                 };
                 let dst = inner.ptr.as_ptr() as u64 + byte_offset as u64;
-                let result = unsafe {
+                crate::gpu::note(crate::gpu::GpuEvent::SymbolLookup, 0);
+                let result = crate::gpu::record(crate::gpu::GpuEvent::HostToDevice, src.len(), || unsafe {
                     (copy_fn)(dst, src.as_ptr() as *const std::ffi::c_void, src.len())
-                };
+                });
                 if result != 0 {
                     return Err(FerrumError::InternalError {
                         message: format!("cuMemcpyHtoD failed: {result}"),
@@ -828,6 +941,33 @@ impl<'a, T: bytemuck::Pod> std::ops::DerefMut for StorageWriteGuard<'a, T> {
 #[allow(clippy::approx_constant)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_cache_rounds_sizes_into_shared_free_lists() {
+        use super::cuda_cache::round;
+        assert_eq!(round(1), 512);
+        assert_eq!(round(512), 512);
+        assert_eq!(round(513), 1024);
+        assert_eq!(round(1 << 20), 1 << 20);
+        assert_eq!(round((1 << 20) + 1), 2 << 20);
+        for size in [1usize, 4, 1000, 65_536, 532_480, 3_000_000] {
+            assert!(round(size) >= size);
+            assert_eq!(round(round(size)), round(size), "rounding is idempotent");
+        }
+    }
+
+    #[test]
+    fn gpu_stats_subtract_per_event() {
+        use crate::gpu::{note, stats, GpuEvent};
+        let before = stats();
+        note(GpuEvent::HostToDevice, 100);
+        note(GpuEvent::HostToDevice, 28);
+        let d = stats() - before;
+        // Other tests may run concurrently and add their own events.
+        assert!(d.count(GpuEvent::HostToDevice) >= 2);
+        assert!(d.bytes(GpuEvent::HostToDevice) >= 128);
+    }
 
     #[test]
     fn test_storage_creation() {

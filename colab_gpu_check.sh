@@ -52,7 +52,7 @@ export FERRUM_REQUIRE_GPU=1
 # Defaults only: full-FP32 matmul and a real GPU run of gpu_smoke.
 unset FERRUM_ALLOW_TF32 FERRUM_SMOKE_SELFTEST
 # gpu_smoke checks in this commit; fewer passing means some did not run.
-SMOKE_CHECKS=111
+SMOKE_CHECKS=113
 export CARGO_TERM_COLOR=never
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
 
@@ -67,11 +67,18 @@ run_capture() {
     out="$(tr -d '\000' <"$f")"
     rm -f "$f"
 }
-section() { echo; echo "=================================================================="; echo "== $*"; echo "=================================================================="; }
+# Wall time of each section, for the summary.
+STEP_NAMES=(); STEP_SECS=(); CUR_STEP=""; CUR_T0=0
+section() {
+    local now; now="$(date +%s)"
+    if [ -n "$CUR_STEP" ]; then STEP_NAMES+=("$CUR_STEP"); STEP_SECS+=($((now - CUR_T0))); fi
+    CUR_STEP="$*"; CUR_T0="$now"
+    echo; echo "=================================================================="; echo "== $*"; echo "=================================================================="
+}
 
 summary() {
     section "SUMMARY"
-    local pass=0 fail=0 skip=0 c status name detail
+    local pass=0 fail=0 skip=0 off=0 c status name detail
     echo "commit:  ${COMMIT:-unknown}${DIRTY:+ (working tree has uncommitted changes)}"
     echo "GPU:     ${GPU_NAME:-none}"
     echo "log:     $LOG"
@@ -79,12 +86,21 @@ summary() {
     for c in "${CHECKS[@]}"; do
         IFS='|' read -r status name detail <<<"$c"
         printf '%-5s %s%s\n' "$status" "$name" "${detail:+  -- $detail}"
-        case "$status" in PASS) pass=$((pass+1));; FAIL) fail=$((fail+1));; *) skip=$((skip+1));; esac
+        case "$status" in PASS) pass=$((pass+1));; FAIL) fail=$((fail+1));; OFF) off=$((off+1));; *) skip=$((skip+1));; esac
     done
     echo
-    echo "passed: $pass   failed: $fail   skipped: $skip"
+    echo "Time per step:"
+    local i total=0
+    for i in "${!STEP_NAMES[@]}"; do
+        printf '  %6ss  %s\n' "${STEP_SECS[$i]}" "${STEP_NAMES[$i]}"
+        total=$((total + STEP_SECS[i]))
+    done
+    printf '  %6ss  total\n' "$total"
+    echo
+    echo "passed: $pass   failed: $fail   skipped: $skip   turned off: $off"
     if [ "$fail" -eq 0 ] && [ "$skip" -eq 0 ] && [ "$pass" -gt 0 ]; then
-        echo "RESULT: ALL $pass CHECKS PASSED"
+        if [ "$off" -gt 0 ]; then echo "RESULT: ALL $pass CHECKS PASSED ($off turned off)"
+        else echo "RESULT: ALL $pass CHECKS PASSED"; fi
         return 0
     fi
     echo "RESULT: NOT PASSED ($fail failed, $skip skipped)"
@@ -150,7 +166,8 @@ ldconfig -p 2>/dev/null | grep -E 'libcuda\.so|libcublas\.so|libnvrtc\.so' | hea
 section "Build (release, ferrum-core feature \"cuda\")"
 BUILT=0
 if cargo build --release --locked -p ferrum-examples -p ferrum-core --features ferrum-core/cuda \
-        --example gpu_smoke --example gpu_matmul_bench --example cifar10 --example train_shakespeare; then
+        --example gpu_smoke --example gpu_matmul_bench --example cifar10 --example train_shakespeare \
+        --example gpu_profile; then
     if cargo tree --locked -p ferrum-examples -e features -i ferrum-core | grep -q 'ferrum-core feature "cuda"'; then
         record PASS "build with cuda feature" ""
         BUILT=1
@@ -274,51 +291,7 @@ done
 echo "tensor_* is Tensor::matmul (the training path), compared with PyTorch f32 / tf32."
 echo "rel_err per FERRUM line is against an f64 reference; see gpu_matmul_bench.rs for tolerances."
 
-# ── 7. CIFAR-10 on GPU ────────────────────────────────────────────────
-section "CIFAR-10 short run on GPU"
-CIFAR_DIR="$REPO/data/cifar-10-batches-bin"
-cifar_ok() { [ -f "$1/data_batch_1.bin" ] && [ -f "$1/test_batch.bin" ]; }
-if [ -n "$CIFAR_ARG" ]; then
-    echo "Pre-downloaded CIFAR-10: $CIFAR_ARG"
-    if [ -f "$CIFAR_ARG" ]; then
-        mkdir -p "$REPO/data" && tar xzf "$CIFAR_ARG" -C "$REPO/data" || echo "could not extract $CIFAR_ARG"
-    elif cifar_ok "$CIFAR_ARG"; then
-        CIFAR_DIR="$CIFAR_ARG"
-    elif cifar_ok "$CIFAR_ARG/cifar-10-batches-bin"; then
-        CIFAR_DIR="$CIFAR_ARG/cifar-10-batches-bin"
-    else
-        echo "no data_batch_1.bin and test_batch.bin in $CIFAR_ARG or $CIFAR_ARG/cifar-10-batches-bin"
-    fi
-fi
-if [ -n "$CIFAR_ARG" ] && ! cifar_ok "$CIFAR_DIR"; then
-    :   # a given path that does not work is a failure, not a silent download
-elif ! cifar_ok "$CIFAR_DIR"; then
-    echo "Downloading CIFAR-10 (~170 MB, resumable)..."
-    mkdir -p "$REPO/data"
-    curl -fL -C - --retry 3 -o "$REPO/data/cifar-10-binary.tar.gz" \
-        https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz \
-        && tar xzf "$REPO/data/cifar-10-binary.tar.gz" -C "$REPO/data"
-fi
-if [ "$BUILT" != 1 ]; then
-    record SKIP "CIFAR-10 on GPU" "build failed"
-elif ! cifar_ok "$CIFAR_DIR"; then
-    if [ -n "$CIFAR_ARG" ]; then why="no dataset at $CIFAR_ARG"; else why="dataset download failed"; fi
-    record FAIL "CIFAR-10 on GPU" "$why"
-else
-    run_capture env CIFAR10_DEVICE=cuda CIFAR10_DIR="$CIFAR_DIR" CIFAR10_TRAIN=5000 CIFAR10_TEST=1000 \
-        CIFAR10_EPOCHS=3 CIFAR10_MIN_ACC=0.25 "$EX/cifar10"
-    echo "$out"
-    last="$(echo "$out" | grep -E '^Epoch [0-9]+/[0-9]+:' | tail -1)"
-    if ! echo "$out" | grep -qx 'Device: cuda:0'; then
-        record FAIL "CIFAR-10 on GPU" "did not run on cuda:0"
-    elif [ $rc -eq 0 ] && echo "$last" | grep -q '^Epoch 3/3:'; then
-        record PASS "CIFAR-10 on GPU" "$last"
-    else
-        record FAIL "CIFAR-10 on GPU" "exit $rc${last:+; $last}"
-    fi
-fi
-
-# ── 8. train_shakespeare on GPU: FERRUM and PyTorch ───────────────────
+# ── 7. train_shakespeare on GPU: FERRUM and PyTorch ───────────────────
 section "train_shakespeare on GPU: 200 steps, FERRUM and PyTorch"
 SHAKES_URL="https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
 SHAKES_SHA256="86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed"
@@ -335,7 +308,7 @@ LM_CPU_LOSS=2.0289
 if [ -z "$SHAKES_ARG" ] && [ ! -f "$SHAKES" ]; then
     echo "Downloading Tiny Shakespeare (1.1 MB)..."
     mkdir -p "$(dirname "$SHAKES")"
-    curl -fL --retry 3 -o "$SHAKES" "$SHAKES_URL" || rm -f "$SHAKES"
+    curl -fsSL --retry 3 -o "$SHAKES" "$SHAKES_URL" || rm -f "$SHAKES"
 fi
 SHAKES_OK=0
 if [ -f "$SHAKES" ]; then
@@ -404,6 +377,132 @@ if common:
           f"step 1 {d[0]:.2e}, max {max(d):.2e}, mean {sum(d) / len(d):.2e}")
 PYEOF
 fi
+
+# ── 8. Profile one training step ──────────────────────────────────────
+section "Profile: one train_shakespeare step on GPU (batch 16)"
+# Counts per step (kernel launches, cuBLAS calls, cuMemAlloc/cuMemFree, copies
+# and bytes, syncs) from ferrum_core::gpu::stats; then the same steps with a
+# device sync around every call, to split the time into cuBLAS, NVRTC
+# kernels, copies, alloc/free and host.
+if [ "$BUILT" != 1 ]; then
+    record SKIP "profile one step" "build failed"
+elif [ "$SHAKES_OK" != 1 ]; then
+    record FAIL "profile one step" "no Tiny Shakespeare at $SHAKES"
+else
+    run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch 16 --warmup 5 --steps 20 --profile
+    echo "$out"
+    line="$(echo "$out" | grep -E '^PROFILE ' | tail -1)"
+    if [ $rc -eq 0 ] && [ -n "$line" ]; then
+        pf() { echo "$line" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+        record PASS "profile one step" "$(pf step_ms) ms/step; $(pf launches) launches, $(pf cublas) cuBLAS, $(pf alloc) cuMemAlloc, $(pf free) cuMemFree, $(pf h2d)+$(pf d2h) H2D+D2H copies, $(pf syncs) syncs"
+    else
+        record FAIL "profile one step" "exit $rc"
+    fi
+fi
+
+# ── 9. Batch sweep: fixed per-step cost or per-token cost? ────────────
+section "Batch sweep: tokens/s at batch 16, 64, 256 (seq 128), FERRUM and PyTorch"
+# step time = fixed + per_token * tokens. A gap that shrinks as the batch
+# grows is a fixed per-step cost; one that stays is a per-token cost.
+SWEEP=()   # "batch|ferrum_tps|ferrum_ms|torch_tps|torch_ms"
+if [ "$BUILT" != 1 ] || [ "$SHAKES_OK" != 1 ]; then
+    record SKIP "batch sweep" "build failed or no Tiny Shakespeare"
+else
+    sweep_ok=1
+    for B in 16 64 256; do
+        run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20
+        echo "$out" | grep -E '^(step time|PROFILE )'
+        fl="$(echo "$out" | grep -E '^PROFILE ' | tail -1)"
+        [ $rc -eq 0 ] && [ -n "$fl" ] || { echo "FERRUM batch $B: exit $rc"; sweep_ok=0; }
+        ftps="$(echo "$fl" | tr ' ' '\n' | sed -n 's/^tokens_per_sec=//p')"
+        fms="$(echo "$fl" | tr ' ' '\n' | sed -n 's/^step_ms=//p')"
+        ttps=""; tms=""
+        if [ -n "$PY" ] && "$PY" -c 'import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)' 2>/dev/null; then
+            run_capture "$PY" ferrum-examples/examples/train_shakespeare.py --data "$SHAKES" \
+                --out "$REPO/target/sweep_torch_$B" --device cuda --batch "$B" --steps 30 --warmup 5 \
+                --eval-every 1000 --eval-batches 1 --sample-len 0
+            ttps="$(result_field "$out" tokens_per_sec)"
+            [ $rc -eq 0 ] && [ -n "$ttps" ] || { echo "PyTorch batch $B: exit $rc"; echo "$out" | tail -5; sweep_ok=0; }
+            [ -n "$ttps" ] && tms="$(awk -v t="$ttps" -v b="$B" 'BEGIN{ if (t>0) printf "%.3f", b*128*1000/t }')"
+        else
+            sweep_ok=0
+        fi
+        SWEEP+=("$B|${ftps:-}|${fms:-}|${ttps:-}|${tms:-}")
+    done
+    echo
+    printf '%6s %8s %14s %12s %14s %12s %7s\n' batch tokens ferrum_tok/s ferrum_ms pytorch_tok/s pytorch_ms ratio
+    for row in "${SWEEP[@]}"; do
+        IFS='|' read -r B ftps fms ttps tms <<<"$row"
+        r="-"; [[ "$ftps" =~ ^[0-9.]+$ && "$ttps" =~ ^[0-9.]+$ ]] && r="$(awk -v a="$ftps" -v b="$ttps" 'BEGIN{ if (b>0) printf "%.2f", a/b }')"
+        printf '%6s %8s %14s %12s %14s %12s %7s\n' "$B" "$((B * 128))" "${ftps:--}" "${fms:--}" "${ttps:--}" "${tms:--}" "$r"
+    done
+    # Least-squares fit of step_ms = fixed + per_token * tokens, per framework.
+    printf '%s\n' "${SWEEP[@]}" | awk -F'|' '
+        function fit(name, col,   i, n, sx, sy, sxx, sxy, x, y, b, a) {
+            n = 0; sx = sy = sxx = sxy = 0
+            for (i = 1; i <= N; i++) { x = B[i] * 128; y = V[i, col]; if (y == "") continue
+                n++; sx += x; sy += y; sxx += x * x; sxy += x * y }
+            if (n < 2) { printf "%-8s fit: not enough points\n", name; return }
+            b = (n * sxy - sx * sy) / (n * sxx - sx * sx); a = (sy - b * sx) / n
+            printf "%-8s step_ms = %.3f fixed + %.5f per token (%.2f us/token)\n", name, a, b, b * 1000
+        }
+        { N++; B[N] = $1; V[N, 3] = $3; V[N, 5] = $5 }
+        END { fit("FERRUM", 3); fit("PyTorch", 5) }'
+    if [ "$sweep_ok" = 1 ]; then
+        record PASS "batch sweep" "$(for row in "${SWEEP[@]}"; do IFS='|' read -r B f _ t _ <<<"$row"; printf 'b%s %s/%s ' "$B" "$f" "$t"; done)tok/s FERRUM/PyTorch"
+    else
+        record FAIL "batch sweep" "a run failed; see the section above"
+    fi
+fi
+
+# ── 10. CIFAR-10 on GPU (FERRUM_SKIP_CIFAR=1 turns it off) ────────────
+section "CIFAR-10 short run on GPU"
+if [ "${FERRUM_SKIP_CIFAR:-0}" = 1 ]; then
+    record OFF "CIFAR-10 on GPU" "FERRUM_SKIP_CIFAR=1"
+else
+CIFAR_DIR="$REPO/data/cifar-10-batches-bin"
+cifar_ok() { [ -f "$1/data_batch_1.bin" ] && [ -f "$1/test_batch.bin" ]; }
+if [ -n "$CIFAR_ARG" ]; then
+    echo "Pre-downloaded CIFAR-10: $CIFAR_ARG"
+    if [ -f "$CIFAR_ARG" ]; then
+        mkdir -p "$REPO/data" && tar xzf "$CIFAR_ARG" -C "$REPO/data" || echo "could not extract $CIFAR_ARG"
+    elif cifar_ok "$CIFAR_ARG"; then
+        CIFAR_DIR="$CIFAR_ARG"
+    elif cifar_ok "$CIFAR_ARG/cifar-10-batches-bin"; then
+        CIFAR_DIR="$CIFAR_ARG/cifar-10-batches-bin"
+    else
+        echo "no data_batch_1.bin and test_batch.bin in $CIFAR_ARG or $CIFAR_ARG/cifar-10-batches-bin"
+    fi
+fi
+if [ -n "$CIFAR_ARG" ] && ! cifar_ok "$CIFAR_DIR"; then
+    :   # a given path that does not work is a failure, not a silent download
+elif ! cifar_ok "$CIFAR_DIR"; then
+    echo "Downloading CIFAR-10 (~170 MB, resumable)..."
+    mkdir -p "$REPO/data"
+    curl -fsSL -C - --retry 3 -o "$REPO/data/cifar-10-binary.tar.gz" \
+        https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz \
+        && tar xzf "$REPO/data/cifar-10-binary.tar.gz" -C "$REPO/data"
+fi
+if [ "$BUILT" != 1 ]; then
+    record SKIP "CIFAR-10 on GPU" "build failed"
+elif ! cifar_ok "$CIFAR_DIR"; then
+    if [ -n "$CIFAR_ARG" ]; then why="no dataset at $CIFAR_ARG"; else why="dataset download failed"; fi
+    record FAIL "CIFAR-10 on GPU" "$why"
+else
+    run_capture env CIFAR10_DEVICE=cuda CIFAR10_DIR="$CIFAR_DIR" CIFAR10_TRAIN=5000 CIFAR10_TEST=1000 \
+        CIFAR10_EPOCHS=3 CIFAR10_MIN_ACC=0.25 "$EX/cifar10"
+    echo "$out"
+    last="$(echo "$out" | grep -E '^Epoch [0-9]+/[0-9]+:' | tail -1)"
+    if ! echo "$out" | grep -qx 'Device: cuda:0'; then
+        record FAIL "CIFAR-10 on GPU" "did not run on cuda:0"
+    elif [ $rc -eq 0 ] && echo "$last" | grep -q '^Epoch 3/3:'; then
+        record PASS "CIFAR-10 on GPU" "$last"
+    else
+        record FAIL "CIFAR-10 on GPU" "exit $rc${last:+; $last}"
+    fi
+fi
+fi   # FERRUM_SKIP_CIFAR
+
 
 summary
 exit $?

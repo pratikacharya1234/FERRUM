@@ -10,7 +10,41 @@ This release trains a small language model end to end on the CPU: a
 that resume bit-for-bit and a PyTorch twin that starts from the same weights
 and sees the same batches. It also makes CPU training 3.4× faster.
 
-### GPU: training on CUDA (after f39a901; not yet run on a GPU)
+### GPU: per-step overhead (after bb747d0; not yet run on a GPU)
+
+On an A100, bb747d0 trained the Shakespeare model at 22,539 tokens/s against
+PyTorch's 130,588 (0.17×). Counted per step with the new `gpu_profile`, the
+two largest sources of overhead were:
+
+- **One cuBLAS call per matrix in batched matmul** (128 + 160 × batch calls
+  per step, 2,688 at batch 16). Both-batched `Tensor::matmul` now makes one
+  `cublasSgemmStridedBatched` call (`GpuBackend::matmul_batched_f32`; 168
+  cuBLAS calls per step at any batch).
+- **No caching allocator for tensors**: 1,701 `cuMemAlloc` and 1,701
+  `cuMemFree` per step. CUDA storage now reuses freed blocks from per-size
+  free lists (0 driver allocations per step after the first).
+  `FERRUM_CUDA_CACHE=0` turns it off; `ferrum_core::gpu::empty_cache()` and
+  `cached_bytes()` manage it. A failed allocation empties the cache and
+  retries once.
+
+Also:
+
+- `ferrum_core::gpu::stats()` counts every CUDA call by kind (launches,
+  cuBLAS, alloc, free, copies and bytes each way, memsets, syncs, symbol
+  lookups). `FERRUM_GPU_PROFILE=1` / `gpu::set_profiling(true)` syncs around
+  each call to time it.
+- `gpu_profile` example: calls and bytes per training step, and with
+  `--profile` the time split.
+- `tools/cuda_stub`: stand-in CUDA libraries for counting calls without a
+  GPU.
+- `gpu_smoke`: 113 checks; new: a batched matmul is one cuBLAS call, and a
+  repeated op makes no `cuMemAlloc`.
+- `colab_gpu_check.sh`: Shakespeare runs before CIFAR-10, and
+  `FERRUM_SKIP_CIFAR=1` turns CIFAR-10 off. Every `curl` uses `-sS`. New
+  steps profile one training step and sweep batch 16/64/256 in FERRUM and
+  PyTorch. The summary lists each step's wall time.
+
+### GPU: training on CUDA (after f39a901; run on an A100 at bb747d0)
 
 Commit f39a901 passed `gpu_smoke` 76/76 on a Tesla T4, with one failing
 `ferrum-cuda` unit test (`fusion::tests::test_fuse_and_compile`). Since then:
