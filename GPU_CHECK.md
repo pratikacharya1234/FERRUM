@@ -10,7 +10,7 @@ What it runs, in order:
 1. `nvidia-smi` and the git commit.
 2. Rust 1.83+, installed if missing.
 3. A release build with `ferrum-core`'s `cuda` feature.
-4. The `gpu_smoke` example: all 113 checks must pass. It runs every check and
+4. The `gpu_smoke` example: all 124 checks must pass. It runs every check and
    lists each failure.
 5. The `ferrum-cuda` unit tests with `FERRUM_REQUIRE_GPU=1`, so the 19 GPU
    tests fail instead of returning early.
@@ -33,9 +33,28 @@ What it runs, in order:
 10. A 3-epoch CIFAR-10 run on `cuda:0`, unless `FERRUM_SKIP_CIFAR=1`; then it
     is reported as turned off, not as failed or skipped.
 
-It runs with the defaults: full-FP32 matmul (`FERRUM_ALLOW_TF32` unset) and the
-caching allocator on (`FERRUM_CUDA_CACHE` unset). The summary ends with the
-wall time of each step.
+The summary ends with the wall time of each step.
+
+### Settings on each side
+
+The log prints both near the top, as `PYTORCH_SETTINGS` and
+`FERRUM_SETTINGS` lines, and each PyTorch training run prints its
+`PYTORCH_SETTINGS` again.
+
+| | FERRUM | PyTorch (`train_shakespeare.py`) |
+|---|---|---|
+| dtype | float32 throughout | float32 throughout, no autocast |
+| matmul precision | full FP32 (`FERRUM_ALLOW_TF32` unset) | full FP32: `set_float32_matmul_precision("highest")`, `cuda.matmul.allow_tf32 = False` |
+| TF32 | off | off (`cudnn.allow_tf32 = False` too; this model has no convolutions) |
+| execution | eager: one kernel or cuBLAS call per op, no graph capture | eager mode; `torch.compile` is never called; no CUDA graphs |
+| attention | separate matmul, mask, softmax and matmul ops | `F.scaled_dot_product_attention`, which picks its own kernel among the enabled backends |
+| optimizer | `AdamW`, one update per parameter tensor | `torch.optim.AdamW` with PyTorch's default implementation (`foreach=None`, `fused=None`) |
+| allocator | caching allocator on (`FERRUM_CUDA_CACHE` unset) | PyTorch's caching allocator |
+
+`train_shakespeare.py` sets these itself (`apply_settings`) instead of relying
+on PyTorch's defaults; for float32 matmuls the pinned values are PyTorch's
+defaults. `gpu_matmul_bench.py` is separate: it turns TF32 on only for its
+`tf32` rows and back off afterwards.
 
 A log is a result for the GPU it names (the `nvidia-smi` line) and the commit
 it names, nothing else. The README's GPU status lists the logs so far.

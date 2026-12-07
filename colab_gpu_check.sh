@@ -52,7 +52,7 @@ export FERRUM_REQUIRE_GPU=1
 # Defaults only: full-FP32 matmul and a real GPU run of gpu_smoke.
 unset FERRUM_ALLOW_TF32 FERRUM_SMOKE_SELFTEST
 # gpu_smoke checks in this commit; fewer passing means some did not run.
-SMOKE_CHECKS=113
+SMOKE_CHECKS=124
 export CARGO_TERM_COLOR=never
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
 
@@ -134,6 +134,19 @@ nvidia-smi
 nvidia-smi --query-gpu=name,memory.total,compute_cap,driver_version --format=csv
 GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)"
 record PASS "GPU present" "$GPU_NAME"
+
+section "PyTorch settings (the comparison side)"
+# What every PyTorch run below uses. train_shakespeare.py pins these itself;
+# gpu_matmul_bench.py turns TF32 on only for its own "tf32" rows.
+PY="$(command -v python3 || command -v python)"
+if [ -n "$PY" ] && "$PY" -c 'import torch' 2>/dev/null; then
+    "$PY" ferrum-examples/examples/train_shakespeare.py --print-settings 2>&1 | tr -d '\000'
+    tf32="full FP32"; [ "${FERRUM_ALLOW_TF32:-}" = 1 ] && tf32="TF32 allowed (FERRUM_ALLOW_TF32=1)"
+    cache="on"; [ "${FERRUM_CUDA_CACHE:-}" = 0 ] && cache="off (FERRUM_CUDA_CACHE=0)"
+    echo "FERRUM_SETTINGS Tensor::matmul=$tf32 dtype=float32 caching_allocator=$cache"
+else
+    echo "PyTorch is not importable; the PyTorch checks below will fail."
+fi
 
 # ── 2. Rust ───────────────────────────────────────────────────────────
 section "Rust (need >= $MIN_RUST)"
@@ -241,7 +254,6 @@ if [ "$BUILT" = 1 ]; then
     echo "$FERRUM_BENCH"; echo "(exit $frc)"
 fi
 section "Matmul benchmark: PyTorch"
-PY="$(command -v python3 || command -v python)"
 TORCH_BENCH=""
 if [ -n "$PY" ] && "$PY" -c 'import torch' 2>/dev/null; then
     run_capture "$PY" ferrum-examples/examples/gpu_matmul_bench.py; TORCH_BENCH="$out"; trc=$rc

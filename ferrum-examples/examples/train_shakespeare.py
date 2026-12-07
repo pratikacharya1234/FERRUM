@@ -7,7 +7,16 @@ metrics.jsonl format, so the two loss curves can be compared step by step.
 
 Defaults match the Rust example. `--device cuda` trains on the GPU (the weights
 are still drawn on the host, so they equal the Rust run's), and the last line
-printed is the same `RESULT ...` summary as the Rust example's. Data: Tiny Shakespeare,
+printed is the same `RESULT ...` summary as the Rust example's.
+
+Numerics are pinned, not left to PyTorch's defaults (`apply_settings`):
+float32 throughout, matmuls in full FP32 (`set_float32_matmul_precision
+("highest")`, `allow_tf32 = False`; TF32 off, like FERRUM's default), no
+autocast, eager mode (no `torch.compile`). Attention is
+`F.scaled_dot_product_attention`, which picks its own kernel among the
+enabled backends; AdamW uses PyTorch's default implementation
+(`foreach=None`, `fused=None`). Every run prints a `PYTORCH_SETTINGS` line;
+`--print-settings` prints it and exits. Data: Tiny Shakespeare,
 https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
 (SHA-256 86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed; a
 different file only prints a warning).
@@ -178,9 +187,36 @@ def sample(p, a, chars, prompt_ids, n, temperature, seed):
     return "".join(chars[i] for i in ids[len(prompt_ids) :])
 
 
+def apply_settings():
+    """Pin the numerics the comparison with FERRUM depends on, instead of
+    relying on PyTorch's defaults: float32 matmuls in full FP32 (no TF32,
+    like FERRUM's default), no TF32 in cuDNN, eager mode (torch.compile is
+    never called), and AdamW with PyTorch's default implementation."""
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+
+
+def settings_line():
+    def flag(name):
+        f = getattr(torch.backends.cuda, name, None)
+        return "n/a" if f is None else str(f())
+    return (
+        f"PYTORCH_SETTINGS torch={torch.__version__} cuda={torch.version.cuda} "
+        f"float32_matmul_precision={torch.get_float32_matmul_precision()} "
+        f"cuda.matmul.allow_tf32={torch.backends.cuda.matmul.allow_tf32} "
+        f"cudnn.allow_tf32={torch.backends.cudnn.allow_tf32} mode=eager torch.compile=off "
+        f"dtype=float32 autocast=off sdpa_flash={flag('flash_sdp_enabled')} "
+        f"sdpa_mem_efficient={flag('mem_efficient_sdp_enabled')} sdpa_math={flag('math_sdp_enabled')} "
+        f"sdpa_cudnn={flag('cudnn_sdp_enabled')}"
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", required=True)
+    ap.add_argument("--data")
+    ap.add_argument("--print-settings", action="store_true",
+                    help="print the PyTorch settings this script runs with, then exit")
     ap.add_argument("--out", default="run-torch")
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--steps", type=int, default=2000)
@@ -199,6 +235,12 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", default="cpu", help="cpu, cuda or cuda:N")
     a = ap.parse_args()
+    apply_settings()
+    if a.print_settings:
+        print(settings_line())
+        return
+    if not a.data:
+        ap.error("--data is required")
     cuda = a.device.startswith("cuda")
     if cuda and not torch.cuda.is_available():
         raise SystemExit(f"--device {a.device}: torch.cuda.is_available() is False")
@@ -224,6 +266,8 @@ def main():
     log = open(os.path.join(a.out, "metrics.jsonl"), "w")
     print(f"{len(text)} chars, vocab {len(chars)}, {sum(t.numel() for t in p.values())} parameters, "
           f"torch {torch.__version__}, threads {torch.get_num_threads()}, device {a.device}")
+    d = opt.defaults
+    print(settings_line() + f" adamw_foreach={d.get('foreach')} adamw_fused={d.get('fused')}")
 
     def log_eval(step):
         v, tr = evaluate(p, a, val, VAL_SEED), evaluate(p, a, train, TRAIN_EVAL_SEED)
