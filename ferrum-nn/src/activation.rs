@@ -1,5 +1,6 @@
 //! Activation function layers.
 
+use ferrum_core::gpu::GpuActivation;
 use ferrum_core::{Result, Tensor};
 
 use crate::module::Module;
@@ -253,6 +254,10 @@ fn reduction_layout(shape: &[usize], dim: i64) -> Result<(usize, usize, usize, u
 pub fn softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
     let shape = input.shape();
     let (dim, outer, dim_size, inner) = reduction_layout(shape, dim)?;
+    if input.device().is_cuda() {
+        let out = input.cuda_softmax(dim, false)?;
+        return ferrum_core::autograd_ops::record_softmax(input, out, dim);
+    }
 
     let data = input.to_vec::<f32>()?;
     let mut output = vec![0.0f32; data.len()];
@@ -285,6 +290,11 @@ pub fn softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
 pub fn log_softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
     let shape = input.shape();
     let (dim, outer, dim_size, inner) = reduction_layout(shape, dim)?;
+    if input.device().is_cuda() {
+        // f32 accumulation on the device (the host loop sums in f64).
+        let out = input.cuda_softmax(dim, true)?;
+        return ferrum_core::autograd_ops::record_log_softmax(input, out, dim);
+    }
 
     let data = input.to_vec::<f32>()?;
     let mut output = vec![0.0f32; data.len()];
@@ -308,6 +318,9 @@ pub fn log_softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
 /// Exact (erf) form, PyTorch's default: `x * Φ(x) = 0.5 * x * (1 + erf(x / √2))`.
 /// The gradient is `Φ(x) + x * φ(x)`, with `φ` the standard normal density.
 pub fn gelu(input: &Tensor) -> Result<Tensor> {
+    if input.device().is_cuda() {
+        return device_activation("gelu_backward", input, GpuActivation::Gelu);
+    }
     let data = input.to_vec::<f32>()?;
     // Φ(x) = erfc(-x/√2) / 2, which unlike (1 + erf(x/√2)) / 2 keeps its
     // precision for large negative x.
@@ -331,6 +344,9 @@ pub fn gelu(input: &Tensor) -> Result<Tensor> {
 ///
 /// The gradient is `σ(x) * (1 + x * (1 - σ(x)))`.
 pub fn silu(input: &Tensor) -> Result<Tensor> {
+    if input.device().is_cuda() {
+        return device_activation("silu_backward", input, GpuActivation::Silu);
+    }
     let data = input.to_vec::<f32>()?;
     let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
     let output: Vec<f32> = data.iter().map(|&x| x * sigmoid(x)).collect();
@@ -341,6 +357,18 @@ pub fn silu(input: &Tensor) -> Result<Tensor> {
                 s * (1.0 + x * (1.0 - s))
             })
             .collect()
+    })
+}
+
+/// GELU / SiLU on a CUDA tensor: value and derivative from one kernel, the
+/// derivative only when the op is recorded.
+fn device_activation(op: &'static str, input: &Tensor, act: GpuActivation) -> Result<Tensor> {
+    let need = ferrum_core::autograd_ops::needs_grad(input);
+    let (out, deriv) = input.cuda_activation(act, need)?;
+    ferrum_core::autograd_ops::record_elementwise(op, input, out, || {
+        deriv.ok_or_else(|| ferrum_core::FerrumError::InternalError {
+            message: format!("{op}: derivative was not computed"),
+        })
     })
 }
 

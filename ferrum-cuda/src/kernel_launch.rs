@@ -29,6 +29,12 @@ const REDUCE_SUM_KERNEL: &str = "reduce_sum_kernel";
 const STRIDED_BINARY_KERNEL: &str = "strided_binary_kernel";
 const STRIDED_COPY_KERNEL: &str = "strided_copy_kernel";
 const REDUCE_DIM_KERNEL: &str = "reduce_dim_kernel";
+const SOFTMAX_KERNEL: &str = "softmax_kernel";
+const ACTIVATION_KERNEL: &str = "activation_kernel";
+const RELU_BACKWARD_KERNEL: &str = "relu_backward_kernel";
+const EMBEDDING_KERNEL: &str = "embedding_kernel";
+const EMBEDDING_BACKWARD_KERNEL: &str = "embedding_backward_kernel";
+const FILL_KERNEL: &str = "fill_kernel";
 
 /// Maximum tensor rank supported by the strided kernels. Matches
 /// `MAX_INLINE_DIMS` in ferrum-core.
@@ -264,6 +270,141 @@ extern "C" __global__ void reduce_dim_kernel(
 }
 "#;
 
+/// Softmax or log-softmax of a contiguous `[outer, dim, inner]` tensor along
+/// the middle axis. One thread per `(outer, inner)` row; the row max is
+/// subtracted before `exp`, as on the CPU. A row that is all `-inf` gives
+/// NaN, as on the CPU.
+const SRC_SOFTMAX: &str = r#"
+extern "C" __global__ void softmax_kernel(
+    const float* __restrict__ in,
+    float* __restrict__ out,
+    unsigned int outer,
+    unsigned int dim,
+    unsigned int inner,
+    unsigned int log_out
+) {
+    unsigned int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= outer * inner) return;
+    unsigned int o = row / inner;
+    unsigned int i = row % inner;
+    const float* x = in + (size_t)o * dim * inner + i;
+    float* y = out + (size_t)o * dim * inner + i;
+    float m = __int_as_float(0xff800000);  // -inf
+    for (unsigned int d = 0; d < dim; ++d) m = fmaxf(m, x[(size_t)d * inner]);
+    float s = 0.0f;
+    for (unsigned int d = 0; d < dim; ++d) s += expf(x[(size_t)d * inner] - m);
+    if (log_out) {
+        float ls = logf(s);
+        for (unsigned int d = 0; d < dim; ++d) y[(size_t)d * inner] = x[(size_t)d * inner] - m - ls;
+    } else {
+        for (unsigned int d = 0; d < dim; ++d) y[(size_t)d * inner] = expf(x[(size_t)d * inner] - m) / s;
+    }
+}
+"#;
+
+/// GELU (exact, erf form; op 0) or SiLU (op 1) over `n` elements, and the
+/// local derivative into `deriv` unless it is null. Same formulas as the
+/// CPU path in `ferrum_nn::activation`.
+const SRC_ACTIVATION: &str = r#"
+extern "C" __global__ void activation_kernel(
+    const float* __restrict__ in,
+    float* __restrict__ out,
+    float* __restrict__ deriv,
+    unsigned int op,
+    unsigned int n
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float x = in[i];
+    float y, d;
+    if (op == 0) {
+        // Phi(x) = erfc(-x / sqrt 2) / 2 keeps its precision for large negative x.
+        float cdf = 0.5f * erfcf(-x * 0.70710678118654752f);
+        y = x * cdf;
+        d = cdf + x * 0.39894228040143268f * expf(-0.5f * x * x);
+    } else {
+        float s = 1.0f / (1.0f + expf(-x));
+        y = x * s;
+        d = s * (1.0f + x * (1.0f - s));
+    }
+    out[i] = y;
+    if (deriv) deriv[i] = d;
+}
+"#;
+
+/// ReLU backward: the upstream gradient where the input is positive, else 0.
+const SRC_RELU_BACKWARD: &str = r#"
+extern "C" __global__ void relu_backward_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ g,
+    float* __restrict__ out,
+    unsigned int n
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = x[i] > 0.0f ? g[i] : 0.0f;
+}
+"#;
+
+/// Embedding lookup: `out[r, :] = weight[idx[r], :]` for I64 indices. An
+/// out-of-range index writes zeros and sets `*status = 1` (when `status`
+/// is not null) instead of reading out of bounds.
+const SRC_EMBEDDING: &str = r#"
+extern "C" __global__ void embedding_kernel(
+    const float* __restrict__ w,
+    const long long* __restrict__ idx,
+    float* __restrict__ out,
+    unsigned int rows,
+    unsigned int num,
+    unsigned int dim,
+    unsigned int* status
+) {
+    unsigned int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= rows * dim) return;
+    unsigned int r = t / dim;
+    unsigned int c = t % dim;
+    long long k = idx[r];
+    if (k < 0 || k >= (long long)num) {
+        out[t] = 0.0f;
+        if (status) *status = 1u;
+        return;
+    }
+    out[t] = w[(size_t)k * dim + c];
+}
+"#;
+
+/// Embedding backward: scatter-add each gradient row into the weight row it
+/// was looked up from (`gw` must start zeroed). The padding row (when
+/// `padding >= 0`) and out-of-range indices get nothing. Repeated indices
+/// add up through `atomicAdd`, so the summation order is not fixed.
+const SRC_EMBEDDING_BACKWARD: &str = r#"
+extern "C" __global__ void embedding_backward_kernel(
+    const float* __restrict__ g,
+    const long long* __restrict__ idx,
+    float* gw,
+    unsigned int rows,
+    unsigned int num,
+    unsigned int dim,
+    long long padding
+) {
+    unsigned int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= rows * dim) return;
+    unsigned int r = t / dim;
+    unsigned int c = t % dim;
+    long long k = idx[r];
+    if (k < 0 || k >= (long long)num || k == padding) return;
+    atomicAdd(&gw[(size_t)k * dim + c], g[t]);
+}
+"#;
+
+/// `out[i] = value` over `n` elements.
+const SRC_FILL: &str = r#"
+extern "C" __global__ void fill_kernel(float* __restrict__ out, float value, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = value;
+}
+"#;
+
 fn kernel_source(name: &str) -> &'static str {
     match name {
         SCALAR_KERNEL => SRC_SCALAR,
@@ -273,6 +414,12 @@ fn kernel_source(name: &str) -> &'static str {
         STRIDED_BINARY_KERNEL => SRC_STRIDED_BINARY,
         STRIDED_COPY_KERNEL => SRC_STRIDED_COPY,
         REDUCE_DIM_KERNEL => SRC_REDUCE_DIM,
+        SOFTMAX_KERNEL => SRC_SOFTMAX,
+        ACTIVATION_KERNEL => SRC_ACTIVATION,
+        RELU_BACKWARD_KERNEL => SRC_RELU_BACKWARD,
+        EMBEDDING_KERNEL => SRC_EMBEDDING,
+        EMBEDDING_BACKWARD_KERNEL => SRC_EMBEDDING_BACKWARD,
+        FILL_KERNEL => SRC_FILL,
         _ => unreachable!("unknown kernel: {name}"),
     }
 }
@@ -342,7 +489,7 @@ fn nvrtc_compile_source(source: &str, name: &str) -> CudaResult<Vec<u8>> {
                 (log_size_fn)(prog, &mut log_size);
                 let mut buf = vec![0u8; log_size];
                 (log_fn)(prog, buf.as_mut_ptr() as *mut i8);
-                log = String::from_utf8_lossy(&buf).to_string();
+                log = crate::fusion::compiler::nvrtc_log_text(&buf);
             }
             (destroy_fn)(&mut prog);
             return Err(CudaError::DriverError {
@@ -749,6 +896,125 @@ pub fn launch_reduce_dim(
     ];
 
     cuda_launch_kernel(f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
+}
+
+/// Grid of 256-thread blocks covering `n` threads (at least one block).
+fn grid_for(n: u32) -> u32 {
+    n.div_ceil(256).max(1)
+}
+
+/// `usize` to the `u32` the kernels index with, or an error.
+fn to_u32(v: usize, what: &str) -> CudaResult<u32> {
+    u32::try_from(v).map_err(|_| CudaError::InvalidArgument {
+        message: format!("{what} = {v} does not fit the kernels' 32-bit indexing"),
+    })
+}
+
+/// Pointers to each argument, in order, for `cuLaunchKernel`.
+macro_rules! kernel_args {
+    ($($a:ident),* $(,)?) => {
+        [$(&mut $a as *mut _ as *mut c_void),*]
+    };
+}
+
+/// Softmax (`log_out` false) or log-softmax along the middle axis of a
+/// contiguous `[outer, dim, inner]` tensor.
+pub fn launch_softmax(in_ptr: u64, out_ptr: u64, outer: usize, dim: usize, inner: usize, log_out: bool) -> CudaResult<()> {
+    let rows = to_u32(outer * inner, "softmax rows")?;
+    to_u32(outer * dim * inner, "softmax elements")?;
+    if rows == 0 || dim == 0 {
+        return Ok(());
+    }
+    let f = get_kernel(SOFTMAX_KERNEL)?;
+    let (mut i, mut o) = (in_ptr as *mut c_void, out_ptr as *mut c_void);
+    let (mut a, mut d, mut b, mut l) = (outer as u32, dim as u32, inner as u32, log_out as u32);
+    let mut args = kernel_args!(i, o, a, d, b, l);
+    cuda_launch_kernel(f, (grid_for(rows), 1, 1), (256, 1, 1), 0, &mut args)
+}
+
+/// GELU (`op` 0) or SiLU (`op` 1); `deriv_ptr` 0 skips the derivative.
+pub fn launch_activation(in_ptr: u64, out_ptr: u64, deriv_ptr: u64, op: u32, n: usize) -> CudaResult<()> {
+    let n = to_u32(n, "activation elements")?;
+    if n == 0 {
+        return Ok(());
+    }
+    let f = get_kernel(ACTIVATION_KERNEL)?;
+    let (mut i, mut o, mut dv) = (in_ptr as *mut c_void, out_ptr as *mut c_void, deriv_ptr as *mut c_void);
+    let (mut op, mut count) = (op, n);
+    let mut args = kernel_args!(i, o, dv, op, count);
+    cuda_launch_kernel(f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
+}
+
+/// `out = x > 0 ? g : 0` over `n` elements.
+pub fn launch_relu_backward(x_ptr: u64, g_ptr: u64, out_ptr: u64, n: usize) -> CudaResult<()> {
+    let n = to_u32(n, "relu_backward elements")?;
+    if n == 0 {
+        return Ok(());
+    }
+    let f = get_kernel(RELU_BACKWARD_KERNEL)?;
+    let (mut x, mut g, mut o) = (x_ptr as *mut c_void, g_ptr as *mut c_void, out_ptr as *mut c_void);
+    let mut count = n;
+    let mut args = kernel_args!(x, g, o, count);
+    cuda_launch_kernel(f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
+}
+
+/// Gather `rows` rows of `dim` floats by I64 index; `status_ptr` 0 skips
+/// the out-of-range flag.
+pub fn launch_embedding(
+    w_ptr: u64,
+    idx_ptr: u64,
+    out_ptr: u64,
+    rows: usize,
+    num: usize,
+    dim: usize,
+    status_ptr: u64,
+) -> CudaResult<()> {
+    let total = to_u32(rows * dim, "embedding output elements")?;
+    if total == 0 {
+        return Ok(());
+    }
+    let f = get_kernel(EMBEDDING_KERNEL)?;
+    let (mut w, mut ix, mut o, mut st) =
+        (w_ptr as *mut c_void, idx_ptr as *mut c_void, out_ptr as *mut c_void, status_ptr as *mut c_void);
+    let (mut r, mut nm, mut d) = (rows as u32, to_u32(num, "num_embeddings")?, dim as u32);
+    let mut args = kernel_args!(w, ix, o, r, nm, d, st);
+    cuda_launch_kernel(f, (grid_for(total), 1, 1), (256, 1, 1), 0, &mut args)
+}
+
+/// Zero `[num, dim]` at `gw_ptr`, then scatter-add the `[rows, dim]`
+/// gradient into it by index, skipping `padding` (negative: none).
+pub fn launch_embedding_backward(
+    g_ptr: u64,
+    idx_ptr: u64,
+    gw_ptr: u64,
+    rows: usize,
+    num: usize,
+    dim: usize,
+    padding: i64,
+) -> CudaResult<()> {
+    launch_fill(gw_ptr, 0.0, num * dim)?;
+    let total = to_u32(rows * dim, "embedding gradient elements")?;
+    if total == 0 {
+        return Ok(());
+    }
+    let f = get_kernel(EMBEDDING_BACKWARD_KERNEL)?;
+    let (mut g, mut ix, mut gw) = (g_ptr as *mut c_void, idx_ptr as *mut c_void, gw_ptr as *mut c_void);
+    let (mut r, mut nm, mut d, mut pad) = (rows as u32, to_u32(num, "num_embeddings")?, dim as u32, padding);
+    let mut args = kernel_args!(g, ix, gw, r, nm, d, pad);
+    cuda_launch_kernel(f, (grid_for(total), 1, 1), (256, 1, 1), 0, &mut args)
+}
+
+/// `out[i] = value` over `n` floats.
+pub fn launch_fill(out_ptr: u64, value: f32, n: usize) -> CudaResult<()> {
+    let n = to_u32(n, "fill elements")?;
+    if n == 0 {
+        return Ok(());
+    }
+    let f = get_kernel(FILL_KERNEL)?;
+    let mut o = out_ptr as *mut c_void;
+    let (mut v, mut count) = (value, n);
+    let mut args = kernel_args!(o, v, count);
+    cuda_launch_kernel(f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
 }
 
 /// Check whether GPU kernel launch is available.

@@ -107,8 +107,6 @@ pub struct ComputationGraph {
     nodes: RwLock<HashMap<NodeId, Node>>,
     /// Mapping from tensor ID to the node that produced it.
     tensor_to_node: RwLock<HashMap<u64, NodeId>>,
-    /// Counter for tensor IDs.
-    tensor_counter: AtomicU64,
 }
 
 impl ComputationGraph {
@@ -117,7 +115,6 @@ impl ComputationGraph {
         Self {
             nodes: RwLock::new(HashMap::new()),
             tensor_to_node: RwLock::new(HashMap::new()),
-            tensor_counter: AtomicU64::new(0),
         }
     }
 

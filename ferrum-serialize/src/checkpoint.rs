@@ -31,6 +31,19 @@ impl Checkpoint {
         })
     }
 
+    /// The same checkpoint with every tensor on `device` (scalars are host
+    /// values and stay as they are). Saving works from any device, since
+    /// each tensor is read back for writing, but loading gives CPU tensors:
+    /// use this, or [`load_checkpoint_to`], to resume a GPU run.
+    pub fn to_device(&self, device: Device) -> Result<Checkpoint> {
+        let mut tensors = BTreeMap::new();
+        for (name, t) in &self.tensors {
+            let moved = if t.device() == device { t.clone() } else { t.detach().to_device(device)? };
+            tensors.insert(name.clone(), moved);
+        }
+        Ok(Checkpoint { tensors, scalars: self.scalars.clone() })
+    }
+
     /// The scalar `name`, or an error naming what is missing.
     pub fn scalar(&self, name: &str) -> Result<u64> {
         self.scalars.get(name).copied().ok_or_else(|| FerrumError::SerializationError {
@@ -60,6 +73,11 @@ pub fn save_checkpoint<P: AsRef<Path>>(ck: &Checkpoint, path: P) -> Result<()> {
     std::fs::rename(&tmp, path).map_err(|e| FerrumError::SerializationError {
         message: format!("could not move checkpoint into place at {}: {e}", path.display()),
     })
+}
+
+/// [`load_checkpoint`], with every tensor moved to `device`.
+pub fn load_checkpoint_to<P: AsRef<Path>>(path: P, device: Device) -> Result<Checkpoint> {
+    load_checkpoint(path)?.to_device(device)
 }
 
 pub fn load_checkpoint<P: AsRef<Path>>(path: P) -> Result<Checkpoint> {

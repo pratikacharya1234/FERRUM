@@ -5,7 +5,9 @@ metrics.jsonl format, so the two loss curves can be compared step by step.
 
     python ferrum-examples/examples/train_shakespeare.py --data input.txt --out run-torch --threads 4
 
-Defaults match the Rust example. Data: Tiny Shakespeare,
+Defaults match the Rust example. `--device cuda` trains on the GPU (the weights
+are still drawn on the host, so they equal the Rust run's), and the last line
+printed is the same `RESULT ...` summary as the Rust example's. Data: Tiny Shakespeare,
 https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
 (SHA-256 86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed; a
 different file only prints a warning).
@@ -58,15 +60,16 @@ def normal(rng):
 
 
 class Windows:
-    def __init__(self, tokens, batch, seq, seed):
+    def __init__(self, tokens, batch, seq, seed, device="cpu"):
         self.tokens, self.batch, self.seq, self.rng = tokens, batch, seq, SplitMix64(seed)
+        self.device = device
 
     def next_batch(self):
         n = len(self.tokens) - self.seq
         offs = [self.rng.below(n) for _ in range(self.batch)]
         x = torch.stack([self.tokens[s : s + self.seq] for s in offs])
         y = torch.stack([self.tokens[s + 1 : s + self.seq + 1] for s in offs])
-        return x, y
+        return x.to(self.device), y.to(self.device)
 
 
 def param_names(layers):
@@ -114,8 +117,8 @@ def rotate_half(x):
 
 def rope(x):
     hd = x.shape[-1]
-    inv_freq = 1.0 / (ROPE_BASE ** (torch.arange(0, hd, 2, dtype=torch.int64).float() / hd))
-    freqs = torch.outer(torch.arange(x.shape[-2]).float(), inv_freq)
+    inv_freq = 1.0 / (ROPE_BASE ** (torch.arange(0, hd, 2, dtype=torch.int64, device=x.device).float() / hd))
+    freqs = torch.outer(torch.arange(x.shape[-2], device=x.device).float(), inv_freq)
     emb = torch.cat((freqs, freqs), dim=-1)
     return x * emb.cos() + rotate_half(x) * emb.sin()
 
@@ -152,7 +155,7 @@ def lm_loss(p, a, x, y):
 
 @torch.no_grad()
 def evaluate(p, a, tokens, seed):
-    w = Windows(tokens, a.batch, a.seq, seed)
+    w = Windows(tokens, a.batch, a.seq, seed, a.device)
     return sum(lm_loss(p, a, *w.next_batch()).item() for _ in range(a.eval_batches)) / a.eval_batches
 
 
@@ -161,7 +164,7 @@ def sample(p, a, chars, prompt_ids, n, temperature, seed):
     rng = SplitMix64(seed)
     ids = list(prompt_ids)
     for _ in range(n):
-        ctx = torch.tensor([ids[-a.seq :]])
+        ctx = torch.tensor([ids[-a.seq :]], device=a.device)
         last = forward(p, a, ctx)[0, -1].double()
         w = torch.exp((last - last.max()) / temperature).tolist()
         r = rng.next_f64() * sum(w)
@@ -194,7 +197,11 @@ def main():
     ap.add_argument("--stop-at", type=int, default=None)
     ap.add_argument("--sample-len", type=int, default=500)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--device", default="cpu", help="cpu, cuda or cuda:N")
     a = ap.parse_args()
+    cuda = a.device.startswith("cuda")
+    if cuda and not torch.cuda.is_available():
+        raise SystemExit(f"--device {a.device}: torch.cuda.is_available() is False")
 
     torch.set_num_threads(a.threads)
     raw = open(a.data, "rb").read()
@@ -208,14 +215,15 @@ def main():
     cut = int(len(ids) * 0.9)
     train, val = ids[:cut], ids[cut:]
 
-    p = init_params(a, len(chars))
+    # Drawn on the host (same weights as the Rust run), then moved as leaves.
+    p = {n: t.detach().to(a.device).requires_grad_(True) for n, t in init_params(a, len(chars)).items()}
     names = param_names(a.layers)
     opt = torch.optim.AdamW([p[n] for n in names], lr=a.lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1)
-    windows = Windows(train, a.batch, a.seq, a.seed + 1)
+    windows = Windows(train, a.batch, a.seq, a.seed + 1, a.device)
     os.makedirs(a.out, exist_ok=True)
     log = open(os.path.join(a.out, "metrics.jsonl"), "w")
     print(f"{len(text)} chars, vocab {len(chars)}, {sum(t.numel() for t in p.values())} parameters, "
-          f"torch {torch.__version__}, threads {torch.get_num_threads()}")
+          f"torch {torch.__version__}, threads {torch.get_num_threads()}, device {a.device}")
 
     def log_eval(step):
         v, tr = evaluate(p, a, val, VAL_SEED), evaluate(p, a, train, TRAIN_EVAL_SEED)
@@ -226,6 +234,7 @@ def main():
     log_eval(0)
     start = time.perf_counter()
     end = min(a.stop_at or a.steps, a.steps)
+    losses, timed_steps, timed_secs = [], 0, 0.0
     for step in range(end):
         t0 = time.perf_counter()
         lr = lr_at(a, step)
@@ -237,8 +246,14 @@ def main():
         for g in opt.param_groups:
             g["lr"] = lr
         opt.step()
+        if cuda:
+            torch.cuda.synchronize()  # count the queued kernels in this step's time
         secs = time.perf_counter() - t0
         s = step + 1
+        losses.append(loss.item())
+        if s > 10:  # same window as the Rust RESULT line: after the first 10 steps
+            timed_steps += 1
+            timed_secs += secs
         log.write(json.dumps({"step": s, "loss": round(loss.item(), 6), "lr": lr, "grad_norm": round(norm, 4),
                               "tokens_per_sec": round(a.batch * a.seq / secs, 1),
                               "elapsed_s": round(time.perf_counter() - start, 2)}) + "\n")
@@ -251,6 +266,10 @@ def main():
         txt = sample(p, a, chars, [index["\n"]], a.sample_len, 0.8, SAMPLE_SEED)
         open(os.path.join(a.out, "sample.txt"), "w").write(txt)
         print("--- sample ---\n" + txt)
+    last = losses[-10:]
+    tps = timed_steps * a.batch * a.seq / timed_secs if timed_steps else float("nan")
+    print(f"RESULT device={a.device} steps={end} final_loss={losses[-1]:.4f} "
+          f"mean_loss_last10={sum(last) / len(last):.4f} tokens_per_sec={tps:.0f}")
 
 
 if __name__ == "__main__":

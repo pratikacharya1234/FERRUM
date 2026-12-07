@@ -4,8 +4,18 @@
 //! results: every op the CUDA dispatch path implements, then the layers a
 //! small decoder uses (batched matmul, softmax, log_softmax, SiLU,
 //! embedding, RMSNorm, RoPE) with their gradients, then one training step
-//! of a tiny transformer. Run this on a GPU machine BEFORE trusting GPU
-//! training output:
+//! of a tiny transformer, then `Module::to_device` for the nn layers, AdamW
+//! with gradient clipping and a checkpoint resume on GPU parameters, and 20
+//! steps of the `train_shakespeare` trainer on GPU against CPU.
+//!
+//! The device kernels for softmax, log_softmax, GELU, SiLU, the embedding
+//! lookup and gradient, and the ReLU backward mask are also checked to make
+//! no host round trip: their forward and backward on the GPU may not read
+//! anything back to the host (`ferrum_core::gpu::device_to_host_transfers`),
+//! except the one 4-byte bounds flag of an embedding lookup whose indices
+//! are already on the GPU.
+//!
+//! Run this on a GPU machine BEFORE trusting GPU training output:
 //!
 //! ```sh
 //! cargo run --release --example gpu_smoke
@@ -90,6 +100,18 @@ impl Harness {
         }
     }
 
+    /// A check with no tensors to compare: passes when `f` returns `Ok`.
+    fn check_ok(&mut self, name: &str, f: impl FnOnce() -> Result<String>) {
+        match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(Ok(note)) => {
+                println!("ok   {name} ({note})");
+                self.passes += 1;
+            }
+            Ok(Err(e)) => self.fail(name, &format!("error: {e}")),
+            Err(p) => self.fail(name, &format!("panic: {}", panic_message(&*p))),
+        }
+    }
+
     /// Several checks from one computation: `f` returns one (CPU, GPU) pair
     /// per name. If it errors or panics, every name fails.
     fn group(&mut self, names: &[&str], f: impl FnOnce() -> Result<Vec<(Tensor, Tensor)>>) {
@@ -143,6 +165,41 @@ fn grad(t: &Tensor, what: &str) -> Result<Tensor> {
     t.grad().ok_or_else(|| FerrumError::InternalError {
         message: format!("no gradient for {what}"),
     })
+}
+
+/// Run `f` and fail if it read more than `allowed` copies back from CUDA
+/// memory to the host.
+fn on_device<T>(what: &str, allowed: u64, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let (c0, b0) = ferrum::core::gpu::device_to_host_transfers();
+    let out = f()?;
+    let (c1, b1) = ferrum::core::gpu::device_to_host_transfers();
+    if c1 - c0 > allowed {
+        return Err(FerrumError::InternalError {
+            message: format!(
+                "{what}: {} device-to-host copies ({} bytes), {allowed} allowed: the op left the GPU",
+                c1 - c0,
+                b1 - b0
+            ),
+        });
+    }
+    Ok(out)
+}
+
+/// [`both`], with the GPU run allowed at most `allowed` device-to-host
+/// copies (results are read for comparison only after it returns).
+fn both_on_device(
+    gpu: Device,
+    allowed: u64,
+    f: impl Fn(Device) -> Result<Vec<Tensor>>,
+) -> Result<Vec<(Tensor, Tensor)>> {
+    let c = f(Device::Cpu)?;
+    let g = on_device("GPU forward + backward", allowed, || f(gpu))?;
+    if c.len() != g.len() {
+        return Err(FerrumError::InternalError {
+            message: format!("{} CPU results, {} GPU results", c.len(), g.len()),
+        });
+    }
+    Ok(c.into_iter().zip(g).collect())
 }
 
 /// `f` on the CPU and on the GPU, paired up for [`Harness::group`].
@@ -228,6 +285,205 @@ fn tiny_transformer_step(dev: Device) -> Result<Vec<Tensor>> {
         out.push(grad(t, name)?);
     }
     Ok(out)
+}
+
+/// Layers for the `to_device` checks, each with an input on the CPU.
+fn to_device_cases() -> Result<Vec<(&'static str, Box<dyn Module>, Tensor)>> {
+    let x = |shape: &[usize], seed: u32| Tensor::from_slice(&det(shape.iter().product(), seed), shape.to_vec(), Device::Cpu);
+    let mut bn = ferrum_nn::BatchNorm1d::new(4);
+    bn.eval();
+    Ok(vec![
+        ("Linear", Box::new(Linear::new(5, 4)), x(&[3, 5], 30)?),
+        (
+            "Sequential",
+            Box::new(Sequential::new().add(Linear::new(5, 6)).add(ReLU::new()).add(Linear::new(6, 2))),
+            x(&[3, 5], 31)?,
+        ),
+        (
+            "Embedding",
+            Box::new(ferrum_nn::Embedding::new(9, 4, Device::Cpu)),
+            Tensor::from_slice(&[1i64, 8, 0, 3], [2, 2], Device::Cpu)?,
+        ),
+        ("RMSNorm", Box::new(ferrum_nn::RMSNorm::new(4, 1e-5)), x(&[3, 4], 32)?),
+        ("LayerNorm", Box::new(ferrum_nn::LayerNorm::new(vec![4], 1e-5)), x(&[3, 4], 33)?),
+        ("BatchNorm1d (eval)", Box::new(bn), x(&[3, 4], 34)?),
+        ("MLP", Box::new(ferrum_nn::MLP::new(&[4, 6, 3])), x(&[2, 4], 35)?),
+        ("Conv2d", Box::new(ferrum_nn::Conv2d::new(2, 3, 3)), x(&[1, 2, 5, 5], 36)?),
+        ("CausalSelfAttention", Box::new(ferrum_nn::CausalSelfAttention::new(8, 2)?), x(&[2, 5, 8], 37)?),
+        ("SwiGLU", Box::new(ferrum_nn::SwiGLU::new(8, 16)), x(&[2, 5, 8], 38)?),
+        ("TransformerEncoderLayer", Box::new(ferrum_nn::TransformerEncoderLayer::new(8, 2, 16)), x(&[2, 5, 8], 39)?),
+    ])
+}
+
+/// Forward on the CPU, `to_device(gpu)`, check `device()`, forward again.
+fn moved_forward(mut m: Box<dyn Module>, x: &Tensor, gpu: Device) -> Result<(Tensor, Tensor)> {
+    let cpu = no_grad(|| m.forward(x))?;
+    m.to_device(gpu)?;
+    let dev = m.device()?;
+    if dev != Some(gpu) {
+        return Err(FerrumError::InternalError { message: format!("after to_device({gpu:?}) device() is {dev:?}") });
+    }
+    let g = no_grad(|| m.forward(&x.to_device(gpu)?))?;
+    Ok((cpu, g))
+}
+
+/// `steps` AdamW steps (weight decay, `clip_grad_norm_`) of a linear least
+/// squares fit on `dev`. With `resume = Some((k, path))` the run stops after
+/// step `k`, saves params, moments and step count to `path`, and continues
+/// from a fresh model and optimizer loaded with `load_checkpoint_to(dev)`.
+/// Returns the final weight, bias, and the per-step gradient norms.
+fn adamw_run(dev: Device, steps: usize, resume: Option<(usize, std::path::PathBuf)>) -> Result<Vec<Tensor>> {
+    use ferrum::optim::{clip_grad_norm_, AdamConfig, AdamState, AdamW, Optimizer};
+    use ferrum::serialize::{load_checkpoint_to, save_checkpoint, Checkpoint};
+
+    let x = Tensor::from_slice(&det(8 * 5, 40), [8, 5], dev)?;
+    let t = Tensor::from_slice(&det(8 * 3, 41), [8, 3], dev)?;
+    let fresh = |w: Tensor, b: Tensor| -> Result<(Linear, AdamW)> {
+        let lin = Linear::from_weights(w, Some(b))?;
+        let cfg = AdamConfig::new(0.05).with_betas(0.9, 0.95).with_weight_decay(0.1);
+        let opt = AdamW::new(lin.parameters(), cfg);
+        Ok((lin, opt))
+    };
+    let (mut lin, mut opt) = fresh(leaf(&det(15, 42), &[5, 3], dev)?, leaf(&det(3, 43), &[3], dev)?)?;
+    let mut norms = Vec::new();
+    for step in 1..=steps {
+        opt.zero_grad();
+        GradientTape::with_tape(|_| -> Result<()> {
+            let diff = lin.forward(&x)?.sub(&t)?;
+            diff.mul(&diff)?.mean()?.backward()
+        })?;
+        norms.push(clip_grad_norm_(opt.params(), 0.5)? as f32);
+        opt.step()?;
+        if let Some((k, path)) = &resume {
+            if step == *k {
+                let p = lin.parameters();
+                let st = opt.state();
+                let mut ck = Checkpoint::new();
+                for (i, name) in ["w", "b"].iter().enumerate() {
+                    ck.tensors.insert(format!("param.{name}"), p[i].clone());
+                    ck.tensors.insert(format!("m.{name}"), st.m[i].clone().expect("moment after a step"));
+                    ck.tensors.insert(format!("v.{name}"), st.v[i].clone().expect("moment after a step"));
+                }
+                ck.scalars.insert("adam_step".into(), st.step);
+                save_checkpoint(&ck, path)?;
+                drop((lin, opt));
+                let ck = load_checkpoint_to(path, dev)?;
+                for (n, t) in &ck.tensors {
+                    if t.device() != dev {
+                        return Err(FerrumError::InternalError { message: format!("{n} loaded on {:?}", t.device()) });
+                    }
+                }
+                let param = |n: &str| -> Result<Tensor> { Ok(ck.tensor(n)?.clone().with_requires_grad(true)) };
+                (lin, opt) = fresh(param("param.w")?, param("param.b")?)?;
+                let moment = |n: &str| ck.tensors.get(n).cloned();
+                opt.load_state(AdamState {
+                    step: ck.scalar("adam_step")?,
+                    m: vec![moment("m.w"), moment("m.b")],
+                    v: vec![moment("v.w"), moment("v.b")],
+                })?;
+            }
+        }
+    }
+    let p = lin.parameters();
+    Ok(vec![p[0].detach(), p[1].detach(), Tensor::from_slice(&norms, [norms.len()], Device::Cpu)?])
+}
+
+/// Deterministic text for the training check: lines of words from a fixed
+/// list, chosen by SplitMix64.
+fn smoke_text() -> String {
+    let words = ["the", "king", "and", "queen", "of", "fair", "verona", "speak", "not", "so", "my", "lord", "hath"];
+    let mut rng = ferrum::data::text::SplitMix64::new(7);
+    let mut out = String::new();
+    for _ in 0..600 {
+        for j in 0..8 {
+            if j > 0 {
+                out.push(' ');
+            }
+            out.push_str(words[(rng.next_f64() * words.len() as f64) as usize % words.len()]);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Step-1 loss tolerance, relative (`|cpu - gpu| / max(|cpu|, 1)`): the
+/// first loss is a forward pass on identical weights and batch, so only f32
+/// summation order differs (cuBLAS, f32 softmax sums on the GPU vs f64 on
+/// the CPU).
+const SHAKESPEARE_STEP1_TOL: f32 = 1e-4;
+/// Tolerance, same measure, for every one of the 20 losses. Calibrated on
+/// the CPU: perturbing the initial weights by 1e-5 relative (far more than
+/// one op's f32 rounding) moved these 20 losses by at most 1.8e-6, so this
+/// model does not amplify rounding over 20 steps; 1e-3 leaves ~1000x room
+/// for the per-op differences between devices.
+const SHAKESPEARE_TOL: f32 = 1e-3;
+
+/// 20 steps of `ferrum_examples::lm::Trainer` (the `train_shakespeare`
+/// model, optimizer, clipping and schedule) on the GPU and on the CPU from
+/// the same weights and batches; the 20 losses are compared.
+fn shakespeare_steps(h: &mut Harness, gpu: Device) {
+    use ferrum::data::text::{split_by_position, CharTokenizer, Tokenizer};
+    use ferrum_examples::lm::{LmConfig, Trainer};
+    let losses = |dev: Device| -> Result<Tensor> {
+        let text = smoke_text();
+        let tok = CharTokenizer::from_text(&text);
+        let ids = tok.encode(&text)?;
+        let (train, _) = split_by_position(&ids, 0.9);
+        let cfg = LmConfig {
+            vocab: tok.vocab_size(),
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 2,
+            hidden: 64,
+            seq_len: 32,
+            batch: 4,
+            lr: 3e-3,
+            min_lr: 3e-4,
+            warmup_steps: 5,
+            total_steps: 20,
+            weight_decay: 0.1,
+            beta1: 0.9,
+            beta2: 0.95,
+            grad_clip: 1.0,
+            init_seed: 1,
+            data_seed: 2,
+        };
+        let mut t = Trainer::new_on(cfg, train, dev)?;
+        let got = t.device()?;
+        if got != dev {
+            return Err(FerrumError::InternalError { message: format!("trainer on {got:?}, asked for {dev:?}") });
+        }
+        let mut l = Vec::new();
+        for _ in 0..20 {
+            l.push(t.train_step()?.loss as f32);
+        }
+        Tensor::from_slice(&l, [20], Device::Cpu)
+    };
+    let pair = catch_unwind(AssertUnwindSafe(|| -> Result<(Tensor, Tensor)> { Ok((losses(Device::Cpu)?, losses(gpu)?)) }));
+    let (c, g) = match pair {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            h.fail("train_shakespeare 20 steps: step 1 loss", &format!("error: {e}"));
+            return h.fail("train_shakespeare 20 steps: losses", &format!("error: {e}"));
+        }
+        Err(p) => {
+            let why = format!("panic: {}", panic_message(&*p));
+            h.fail("train_shakespeare 20 steps: step 1 loss", &why);
+            return h.fail("train_shakespeare 20 steps: losses", &why);
+        }
+    };
+    if let (Ok(cv), Ok(gv)) = (c.to_vec::<f32>(), g.to_vec::<f32>()) {
+        println!("train_shakespeare 20 steps (cpu / gpu / rel diff):");
+        for (i, (a, b)) in cv.iter().zip(&gv).enumerate() {
+            println!("  step {:2}  {a:.6}  {b:.6}  {:.2e}", i + 1, (a - b).abs() / a.abs().max(1.0));
+        }
+    }
+    let first = |t: &Tensor| t.narrow(0, 0, 1).and_then(|t| t.contiguous());
+    match (first(&c), first(&g)) {
+        (Ok(c1), Ok(g1)) => h.compare_tol("train_shakespeare 20 steps: step 1 loss", &c1, &g1, SHAKESPEARE_STEP1_TOL),
+        _ => h.fail("train_shakespeare 20 steps: step 1 loss", "narrow failed"),
+    }
+    h.compare_tol("train_shakespeare 20 steps: losses", &c, &g, SHAKESPEARE_TOL);
 }
 
 const TRANSFORMER_CHECKS: [&str; 12] = [
@@ -511,28 +767,29 @@ fn main() -> Result<()> {
         })
     });
     h.group(&["softmax(-1) [2,3,5]", "softmax(-1): grad"], || {
-        both(gpu, |d| {
+        both_on_device(gpu, 0, |d| {
             let x = leaf(&det(30, 9).iter().map(|v| v * 3.0).collect::<Vec<_>>(), &[2, 3, 5], d)?;
             let y = forward_backward(|| ferrum_nn::softmax(&x, -1))?;
             Ok(vec![y, grad(&x, "x")?])
         })
     });
     h.group(&["log_softmax(-1) [2,3,5]", "log_softmax(-1): grad"], || {
-        both(gpu, |d| {
+        both_on_device(gpu, 0, |d| {
             let x = leaf(&det(30, 10).iter().map(|v| v * 3.0).collect::<Vec<_>>(), &[2, 3, 5], d)?;
             let y = forward_backward(|| ferrum_nn::log_softmax(&x, -1))?;
             Ok(vec![y, grad(&x, "x")?])
         })
     });
     h.group(&["silu", "silu: grad"], || {
-        both(gpu, |d| {
+        both_on_device(gpu, 0, |d| {
             let x = leaf(&det(24, 11).iter().map(|v| v * 4.0).collect::<Vec<_>>(), &[4, 6], d)?;
             let y = forward_backward(|| ferrum_nn::silu(&x))?;
             Ok(vec![y, grad(&x, "x")?])
         })
     });
+    // Indices on the GPU: the kernel checks bounds, one 4-byte read-back.
     h.group(&["embedding", "embedding: weight grad"], || {
-        both(gpu, |d| {
+        both_on_device(gpu, 1, |d| {
             let w = leaf(&det(7 * 4, 12), &[7, 4], d)?;
             let emb = ferrum_nn::Embedding::from_pretrained(w.clone(), false)?;
             // Repeated indices: their gradients must add up.
@@ -574,6 +831,107 @@ fn main() -> Result<()> {
             Ok(vec![Tensor::from_slice(&idx, [5], Device::Cpu)?])
         })
     });
+
+    // ── Device kernels: more shapes, GELU, ReLU mask, embedding variants ─
+    h.group(&["softmax(1) [2,3,5]", "softmax(1): grad"], || {
+        both_on_device(gpu, 0, |d| {
+            let x = leaf(&det(30, 21).iter().map(|v| v * 3.0).collect::<Vec<_>>(), &[2, 3, 5], d)?;
+            let y = forward_backward(|| ferrum_nn::softmax(&x, 1))?;
+            Ok(vec![y, grad(&x, "x")?])
+        })
+    });
+    h.group(&["log_softmax(0) [4,6]", "log_softmax(0): grad"], || {
+        both_on_device(gpu, 0, |d| {
+            let x = leaf(&det(24, 22).iter().map(|v| v * 5.0).collect::<Vec<_>>(), &[4, 6], d)?;
+            let y = forward_backward(|| ferrum_nn::log_softmax(&x, 0))?;
+            Ok(vec![y, grad(&x, "x")?])
+        })
+    });
+    // A large logit gap: softmax of the others underflows, log_softmax must
+    // stay finite (and match).
+    h.group(&["log_softmax(-1) gap 80 [3,4]", "log_softmax(-1) gap 80: grad"], || {
+        both_on_device(gpu, 0, |d| {
+            let v: Vec<f32> = (0..12).map(|i| if i % 4 == 0 { 80.0 } else { (i as f32) * 0.1 }).collect();
+            let x = leaf(&v, &[3, 4], d)?;
+            let y = forward_backward(|| ferrum_nn::log_softmax(&x, -1))?;
+            Ok(vec![y, grad(&x, "x")?])
+        })
+    });
+    h.group(&["gelu", "gelu: grad"], || {
+        both_on_device(gpu, 0, |d| {
+            let x = leaf(&det(24, 23).iter().map(|v| v * 4.0).collect::<Vec<_>>(), &[4, 6], d)?;
+            let y = forward_backward(|| ferrum_nn::gelu(&x))?;
+            Ok(vec![y, grad(&x, "x")?])
+        })
+    });
+    h.group(&["relu (backward mask)", "relu: grad"], || {
+        both_on_device(gpu, 0, |d| {
+            let x = leaf(&det(24, 24), &[4, 6], d)?;
+            let y = forward_backward(|| x.relu())?;
+            Ok(vec![y, grad(&x, "x")?])
+        })
+    });
+    // Weight on the GPU, indices on the CPU: checked on the host and
+    // uploaded, nothing read back.
+    h.group(&["embedding (host indices)", "embedding (host indices): weight grad"], || {
+        both_on_device(gpu, 0, |d| {
+            let w = leaf(&det(7 * 4, 25), &[7, 4], d)?;
+            let emb = ferrum_nn::Embedding::from_pretrained(w.clone(), false)?;
+            let idx = Tensor::from_slice(&[3i64, 3, 0, 6, 2, 3], [2, 3], Device::Cpu)?;
+            let y = forward_backward(|| emb.forward(&idx))?;
+            Ok(vec![y, grad(&w, "weight")?])
+        })
+    });
+    h.group(&["embedding padding_idx", "embedding padding_idx: weight grad"], || {
+        both_on_device(gpu, 0, |d| {
+            let w = leaf(&det(5 * 3, 26), &[5, 3], d)?;
+            let mut emb = ferrum_nn::Embedding::from_pretrained(w.clone(), false)?;
+            emb.padding_idx = Some(2);
+            let idx = Tensor::from_slice(&[2i64, 1, 2, 4], [4], Device::Cpu)?;
+            let y = forward_backward(|| emb.forward(&idx))?;
+            Ok(vec![y, grad(&w, "weight")?])
+        })
+    });
+    h.check_ok("embedding: out-of-range GPU index is an error", || {
+        let w = Tensor::from_slice(&det(12, 27), [4, 3], gpu)?;
+        let emb = ferrum_nn::Embedding::from_pretrained(w, true)?;
+        let idx = Tensor::from_slice(&[1i64, 4], [2], gpu)?;
+        match emb.forward(&idx) {
+            Err(e) => Ok(format!("{e}")),
+            Ok(_) => Err(FerrumError::InternalError { message: "index 4 of 4 rows accepted".into() }),
+        }
+    });
+
+    // ── Module::to_device on the nn layers ──────────────────────────
+    for (name, m, x) in to_device_cases()? {
+        h.check(&format!("to_device: {name}"), || moved_forward(m, &x, gpu));
+    }
+    h.check_ok("device(): parameters on two devices is an error", || {
+        let w = Tensor::from_slice(&det(6, 28), [3, 2], gpu)?;
+        let b = Tensor::from_slice(&det(2, 29), [2], Device::Cpu)?;
+        let lin = Linear::from_weights(w, Some(b))?;
+        match lin.device() {
+            Err(e) => Ok(format!("{e}")),
+            Ok(d) if gpu == Device::Cpu => Ok(format!("self-test: one device {d:?}")),
+            Ok(d) => Err(FerrumError::InternalError { message: format!("mixed devices reported as {d:?}") }),
+        }
+    });
+
+    // ── Optimizer and checkpoint on GPU parameters ──────────────────
+    h.group(&["adamw+clip: weight", "adamw+clip: bias", "adamw+clip: grad norms"], || {
+        both(gpu, |d| adamw_run(d, 6, None))
+    });
+    h.group(&["checkpoint resume on GPU: weight", "checkpoint resume on GPU: bias", "checkpoint resume on GPU: grad norms"], || {
+        let path = std::env::temp_dir().join(format!("ferrum_gpu_smoke_{}.ckpt", std::process::id()));
+        let straight = adamw_run(gpu, 6, None)?;
+        let resumed = adamw_run(gpu, 6, Some((3, path.clone())));
+        let _ = std::fs::remove_file(&path);
+        // Same ops on the same device: expected to match exactly.
+        Ok(straight.into_iter().zip(resumed?).collect())
+    });
+
+    // ── train_shakespeare: 20 steps, GPU against CPU ────────────────
+    shakespeare_steps(&mut h, gpu);
 
     // ── Tiny transformer: one training step ─────────────────────────
     h.group(&TRANSFORMER_CHECKS, || both(gpu, tiny_transformer_step));

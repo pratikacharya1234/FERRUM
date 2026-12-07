@@ -39,7 +39,6 @@ pub use partition::{FusionPartitioner, FusionRegion};
 use std::sync::Arc;
 
 use crate::cuda_device::CudaDevice;
-use crate::error::CudaResult;
 
 /// High-level fusion API.
 pub struct FusionEngine {

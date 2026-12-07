@@ -355,6 +355,16 @@ impl RNN {
 }
 
 impl Module for RNN {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut t = Vec::new();
+        for cell in &mut self.cells {
+            t.extend([&mut cell.weight_ih, &mut cell.weight_hh]);
+            t.extend(cell.bias_ih.as_mut());
+            t.extend(cell.bias_hh.as_mut());
+        }
+        t
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let (output, _) = self.forward_seq(input, None)?;
         Ok(output)
@@ -410,6 +420,16 @@ impl LSTM {
 }
 
 impl Module for LSTM {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut t = Vec::new();
+        for cell in &mut self.cells {
+            t.extend([&mut cell.weight_ih, &mut cell.weight_hh]);
+            t.extend(cell.bias_ih.as_mut());
+            t.extend(cell.bias_hh.as_mut());
+        }
+        t
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let shape = input.shape();
         let seq_len = shape[0];
@@ -508,6 +528,16 @@ impl GRU {
 }
 
 impl Module for GRU {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut t = Vec::new();
+        for cell in &mut self.cells {
+            t.extend([&mut cell.weight_ih, &mut cell.weight_hh]);
+            t.extend(cell.bias_ih.as_mut());
+            t.extend(cell.bias_hh.as_mut());
+        }
+        t
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let shape = input.shape();
         let seq_len = shape[0];

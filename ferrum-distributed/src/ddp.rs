@@ -195,6 +195,14 @@ impl GradientHook {
             process_group,
         }
     }
+
+    pub fn num_buckets(&self) -> usize {
+        self.buckets.len()
+    }
+
+    pub fn process_group(&self) -> &Arc<ProcessGroup> {
+        &self.process_group
+    }
 }
 
 #[cfg(test)]

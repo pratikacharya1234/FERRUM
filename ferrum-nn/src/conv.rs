@@ -52,6 +52,12 @@ impl Conv1d {
 }
 
 impl Module for Conv1d {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut t = vec![&mut self.weight];
+        t.extend(self.bias.as_mut());
+        t
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         conv1d_forward(input, &self.weight, self.bias.as_ref(), 
                        self.stride, self.padding, self.dilation, self.groups)
@@ -119,6 +125,12 @@ impl Conv2d {
 }
 
 impl Module for Conv2d {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut t = vec![&mut self.weight];
+        t.extend(self.bias.as_mut());
+        t
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         conv2d_forward(input, &self.weight, self.bias.as_ref(),
                        self.stride, self.padding, self.dilation, self.groups)

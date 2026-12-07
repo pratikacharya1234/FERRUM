@@ -16,5 +16,5 @@ pub mod checkpoint;
 pub mod format;
 pub mod io;
 
-pub use checkpoint::{load_checkpoint, save_checkpoint, Checkpoint};
+pub use checkpoint::{load_checkpoint, load_checkpoint_to, save_checkpoint, Checkpoint};
 pub use io::{load, save};

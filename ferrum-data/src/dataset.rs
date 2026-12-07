@@ -202,7 +202,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrum_core::{DType, Device};
 
     struct SimpleDataset {
         data: Vec<i32>,

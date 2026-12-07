@@ -69,13 +69,11 @@ const CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X: c_int = 5;
 const CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y: c_int = 6;
 const CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z: c_int = 7;
 const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: c_int = 8;
-const CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY: c_int = 9;
 const CU_DEVICE_ATTRIBUTE_WARP_SIZE: c_int = 10;
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 const CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING: c_int = 41;
-const CU_DEVICE_ATTRIBUTE_MAXIMUM_TEXTURE1D_WIDTH: c_int = 11;
 
 // ── Driver Handle ─────────────────────────────────────────────────────
 
@@ -93,8 +91,13 @@ struct CudaDriver {
     cu_ctx_set_current: CuCtxSetCurrentFn,
     cu_ctx_get_current: CuCtxGetCurrentFn,
     cu_ctx_synchronize: CuCtxSynchronizeFn,
+    // Resolved at init so a driver without them fails there; kernel loading
+    // and launches (kernel_launch.rs) resolve their own copies.
+    #[allow(dead_code)]
     cu_module_load_data: CuModuleLoadDataFn,
+    #[allow(dead_code)]
     cu_module_get_function: CuModuleGetFunctionFn,
+    #[allow(dead_code)]
     cu_launch_kernel: CuLaunchKernelFn,
 }
 
@@ -109,7 +112,7 @@ static CUDA_DRIVER: OnceLock<Result<Arc<CudaDriver>, CudaError>> = OnceLock::new
 /// Global CUDA initialization state.
 static CUDA_INITIALIZED: OnceLock<bool> = OnceLock::new();
 
-/// Current device per thread.
+// Current device per thread.
 thread_local! {
     static CURRENT_DEVICE: AtomicUsize = const { AtomicUsize::new(0) };
 }

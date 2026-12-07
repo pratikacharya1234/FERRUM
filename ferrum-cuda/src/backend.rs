@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use once_cell::sync::OnceCell;
 
-use ferrum_core::gpu::{GpuBackend, GpuBinaryOp, GpuScalarOp, GpuUnaryOp};
+use ferrum_core::gpu::{GpuActivation, GpuBackend, GpuBinaryOp, GpuScalarOp, GpuUnaryOp};
 
 use crate::cublas::{CublasHandle, CUBLAS_DEFAULT_MATH, CUBLAS_TF32_TENSOR_OP_MATH};
 use crate::cuda_device::CudaDevice;
@@ -168,6 +168,58 @@ impl GpuBackend for CudaComputeBackend {
     ) -> Result<(), String> {
         kernel_launch::launch_strided_copy(src, dst, dims, src_strides)
             .map_err(|e| format!("strided_copy_kernel: {e}"))
+    }
+
+    fn softmax_f32(
+        &self,
+        input: u64,
+        out: u64,
+        outer: usize,
+        dim: usize,
+        inner: usize,
+        log: bool,
+    ) -> Result<(), String> {
+        kernel_launch::launch_softmax(input, out, outer, dim, inner, log)
+            .map_err(|e| format!("softmax_kernel: {e}"))
+    }
+
+    fn activation_f32(&self, input: u64, out: u64, deriv: u64, n: usize, op: GpuActivation) -> Result<(), String> {
+        kernel_launch::launch_activation(input, out, deriv, op as u32, n)
+            .map_err(|e| format!("activation_kernel: {e}"))
+    }
+
+    fn relu_backward_f32(&self, x: u64, grad: u64, out: u64, n: usize) -> Result<(), String> {
+        kernel_launch::launch_relu_backward(x, grad, out, n)
+            .map_err(|e| format!("relu_backward_kernel: {e}"))
+    }
+
+    fn embedding_f32(
+        &self,
+        weight: u64,
+        idx: u64,
+        out: u64,
+        rows: usize,
+        num: usize,
+        dim: usize,
+        status: u64,
+    ) -> Result<(), String> {
+        kernel_launch::launch_embedding(weight, idx, out, rows, num, dim, status)
+            .map_err(|e| format!("embedding_kernel: {e}"))
+    }
+
+    fn embedding_backward_f32(
+        &self,
+        grad: u64,
+        idx: u64,
+        out: u64,
+        rows: usize,
+        num: usize,
+        dim: usize,
+        padding: Option<usize>,
+    ) -> Result<(), String> {
+        let padding = padding.map_or(-1, |p| p as i64);
+        kernel_launch::launch_embedding_backward(grad, idx, out, rows, num, dim, padding)
+            .map_err(|e| format!("embedding_backward_kernel: {e}"))
     }
 }
 

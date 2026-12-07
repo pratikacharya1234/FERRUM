@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# FERRUM GPU check for a Colab A100 (any NVIDIA GPU works; the log records which).
+# FERRUM GPU check for a Colab GPU runtime (any NVIDIA GPU; the log records which).
 #
-#   bash colab_gpu_check.sh [--cifar10 PATH]
+#   bash colab_gpu_check.sh [--cifar10 PATH] [--shakespeare FILE]
 #
 # PATH (or the CIFAR10_PATH environment variable) is a CIFAR-10 binary
 # dataset already on disk: the cifar-10-batches-bin directory, a directory
 # containing it, or cifar-10-binary.tar.gz. Without it the script uses
 # data/cifar-10-batches-bin, downloading it if missing.
 #
+# FILE (or SHAKESPEARE_PATH) is Tiny Shakespeare's input.txt. Without it the
+# script uses data/tinyshakespeare/input.txt, downloading it if missing.
+#
 # Runs, in order: GPU and commit info, Rust >= 1.83 setup, a release build with
 # ferrum-core's `cuda` feature, the gpu_smoke example, the ferrum-cuda unit tests
 # with FERRUM_REQUIRE_GPU=1 (a test that would skip fails instead), a matmul
-# benchmark of FERRUM against PyTorch on the same GPU (F32, TF32, FP16), and a
-# short CIFAR-10 training run on the GPU.
+# benchmark of FERRUM against PyTorch on the same GPU (F32, TF32, FP16), a
+# short CIFAR-10 training run on the GPU, and 200 steps of train_shakespeare on
+# the GPU in FERRUM and in PyTorch (same model, weights and batches), which
+# must reach the loss in LM_MAX_LOSS; both report tokens/s.
 #
 # Everything goes to gpu_check_<UTC date-time>.log in the repo root. The log
 # ends with one line per check: PASS, FAIL or SKIP. A check that did not run
@@ -22,15 +27,19 @@
 set -uo pipefail
 
 CIFAR_ARG="${CIFAR10_PATH:-}"
+SHAKES_ARG="${SHAKESPEARE_PATH:-}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --cifar10) CIFAR_ARG="${2:-}"; shift 2 ;;
         --cifar10=*) CIFAR_ARG="${1#*=}"; shift ;;
+        --shakespeare) SHAKES_ARG="${2:-}"; shift 2 ;;
+        --shakespeare=*) SHAKES_ARG="${1#*=}"; shift ;;
         -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1 (see --help)" >&2; exit 64 ;;
     esac
 done
 [ -n "$CIFAR_ARG" ] && CIFAR_ARG="$(cd "$(dirname "$CIFAR_ARG")" 2>/dev/null && pwd)/$(basename "$CIFAR_ARG")"
+[ -n "$SHAKES_ARG" ] && SHAKES_ARG="$(cd "$(dirname "$SHAKES_ARG")" 2>/dev/null && pwd)/$(basename "$SHAKES_ARG")"
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO" || exit 1
@@ -43,12 +52,21 @@ export FERRUM_REQUIRE_GPU=1
 # Defaults only: full-FP32 matmul and a real GPU run of gpu_smoke.
 unset FERRUM_ALLOW_TF32 FERRUM_SMOKE_SELFTEST
 # gpu_smoke checks in this commit; fewer passing means some did not run.
-SMOKE_CHECKS=76
+SMOKE_CHECKS=111
 export CARGO_TERM_COLOR=never
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
 
 CHECKS=()   # "STATUS|name|detail"
 record() { CHECKS+=("$1|$2|$3"); echo ">>> $1: $2${3:+ ($3)}"; }
+# Run a command; its combined output goes to $out and its exit status to $rc.
+# Through a file, with NUL bytes dropped: `out="$(cmd)"` makes bash warn
+# "ignored null byte in input" when a program prints one.
+run_capture() {
+    local f; f="$(mktemp)"
+    "$@" >"$f" 2>&1; rc=$?
+    out="$(tr -d '\000' <"$f")"
+    rm -f "$f"
+}
 section() { echo; echo "=================================================================="; echo "== $*"; echo "=================================================================="; }
 
 summary() {
@@ -90,7 +108,7 @@ if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L 2>/dev/null | grep
     echo "##################################################################"
     echo "## FAILED: NO NVIDIA GPU FOUND."
     echo "## nvidia-smi is missing or lists no GPU. Nothing was tested."
-    echo "## In Colab: Runtime > Change runtime type > A100 GPU, then rerun."
+    echo "## In Colab: Runtime > Change runtime type > a GPU, then rerun."
     echo "##################################################################"
     record FAIL "GPU present" "nvidia-smi lists no GPU"
     summary
@@ -100,7 +118,6 @@ nvidia-smi
 nvidia-smi --query-gpu=name,memory.total,compute_cap,driver_version --format=csv
 GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)"
 record PASS "GPU present" "$GPU_NAME"
-case "$GPU_NAME" in *A100*) ;; *) echo "NOTE: this GPU is not an A100.";; esac
 
 # ── 2. Rust ───────────────────────────────────────────────────────────
 section "Rust (need >= $MIN_RUST)"
@@ -133,7 +150,7 @@ ldconfig -p 2>/dev/null | grep -E 'libcuda\.so|libcublas\.so|libnvrtc\.so' | hea
 section "Build (release, ferrum-core feature \"cuda\")"
 BUILT=0
 if cargo build --release --locked -p ferrum-examples -p ferrum-core --features ferrum-core/cuda \
-        --example gpu_smoke --example gpu_matmul_bench --example cifar10; then
+        --example gpu_smoke --example gpu_matmul_bench --example cifar10 --example train_shakespeare; then
     if cargo tree --locked -p ferrum-examples -e features -i ferrum-core | grep -q 'ferrum-core feature "cuda"'; then
         record PASS "build with cuda feature" ""
         BUILT=1
@@ -148,7 +165,7 @@ EX="$REPO/target/release/examples"
 # ── 4. gpu_smoke ──────────────────────────────────────────────────────
 section "gpu_smoke (GPU vs CPU, every dispatched op)"
 if [ "$BUILT" = 1 ]; then
-    out="$("$EX/gpu_smoke" 2>&1)"; rc=$?
+    run_capture "$EX/gpu_smoke"
     echo "$out"
     line="$(echo "$out" | grep -E '^[0-9]+ passed, [0-9]+ failed$' | tail -1)"
     if echo "$out" | grep -qE 'SKIPPED|SELF-TEST'; then
@@ -186,7 +203,7 @@ GPU_TESTS=(
     tensor::tests::test_tensor_creation
     tensor::tests::test_tensor_from_host
 )
-out="$(cargo test --locked -p ferrum-cuda --lib --no-fail-fast -- --test-threads=1 2>&1)"; rc=$?
+run_capture cargo test --locked -p ferrum-cuda --lib --no-fail-fast -- --test-threads=1
 echo "$out"
 result="$(echo "$out" | grep -E '^test result:' | tail -1)"
 missing=()
@@ -203,14 +220,14 @@ fi
 section "Matmul benchmark: FERRUM"
 FERRUM_BENCH=""
 if [ "$BUILT" = 1 ]; then
-    FERRUM_BENCH="$("$EX/gpu_matmul_bench" 2>&1)"; frc=$?
+    run_capture "$EX/gpu_matmul_bench"; FERRUM_BENCH="$out"; frc=$rc
     echo "$FERRUM_BENCH"; echo "(exit $frc)"
 fi
 section "Matmul benchmark: PyTorch"
 PY="$(command -v python3 || command -v python)"
 TORCH_BENCH=""
 if [ -n "$PY" ] && "$PY" -c 'import torch' 2>/dev/null; then
-    TORCH_BENCH="$("$PY" ferrum-examples/examples/gpu_matmul_bench.py 2>&1)"; trc=$?
+    run_capture "$PY" ferrum-examples/examples/gpu_matmul_bench.py; TORCH_BENCH="$out"; trc=$rc
     echo "$TORCH_BENCH"; echo "(exit $trc)"
 else
     echo "PyTorch is not importable (Colab ships it; run: pip install torch)."
@@ -288,8 +305,8 @@ elif ! cifar_ok "$CIFAR_DIR"; then
     if [ -n "$CIFAR_ARG" ]; then why="no dataset at $CIFAR_ARG"; else why="dataset download failed"; fi
     record FAIL "CIFAR-10 on GPU" "$why"
 else
-    out="$(CIFAR10_DEVICE=cuda CIFAR10_DIR="$CIFAR_DIR" CIFAR10_TRAIN=5000 CIFAR10_TEST=1000 \
-           CIFAR10_EPOCHS=3 CIFAR10_MIN_ACC=0.25 "$EX/cifar10" 2>&1)"; rc=$?
+    run_capture env CIFAR10_DEVICE=cuda CIFAR10_DIR="$CIFAR_DIR" CIFAR10_TRAIN=5000 CIFAR10_TEST=1000 \
+        CIFAR10_EPOCHS=3 CIFAR10_MIN_ACC=0.25 "$EX/cifar10"
     echo "$out"
     last="$(echo "$out" | grep -E '^Epoch [0-9]+/[0-9]+:' | tail -1)"
     if ! echo "$out" | grep -qx 'Device: cuda:0'; then
@@ -299,6 +316,93 @@ else
     else
         record FAIL "CIFAR-10 on GPU" "exit $rc${last:+; $last}"
     fi
+fi
+
+# ── 8. train_shakespeare on GPU: FERRUM and PyTorch ───────────────────
+section "train_shakespeare on GPU: 200 steps, FERRUM and PyTorch"
+SHAKES_URL="https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
+SHAKES_SHA256="86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed"
+SHAKES="${SHAKES_ARG:-$REPO/data/tinyshakespeare/input.txt}"
+# Default model (128 wide, 5 layers, 4 heads, batch 16 x 128 tokens), 200 steps.
+LM_ARGS=(--steps 200 --warmup 20 --eval-every 100 --eval-batches 10 --sample-len 200)
+# Pass: the mean training loss of steps 191-200 (one batch is noisy) is at
+# most this. A CPU run of the same command at this commit reached LM_CPU_LOSS.
+# At step 0 the loss is 4.19 (ln 65 = 4.17, uniform over the 65 characters);
+# a model that learned only character frequencies sits near 3.3. 2.15 leaves
+# 0.12 for GPU/CPU float differences, which gpu_smoke bounds far tighter.
+LM_MAX_LOSS=2.15
+LM_CPU_LOSS=2.0289
+if [ -z "$SHAKES_ARG" ] && [ ! -f "$SHAKES" ]; then
+    echo "Downloading Tiny Shakespeare (1.1 MB)..."
+    mkdir -p "$(dirname "$SHAKES")"
+    curl -fL --retry 3 -o "$SHAKES" "$SHAKES_URL" || rm -f "$SHAKES"
+fi
+SHAKES_OK=0
+if [ -f "$SHAKES" ]; then
+    got="$(sha256sum "$SHAKES" | awk '{print $1}')"
+    if [ "$got" = "$SHAKES_SHA256" ]; then SHAKES_OK=1; else echo "SHA-256 of $SHAKES is $got, expected $SHAKES_SHA256"; fi
+fi
+# "RESULT device=.. steps=.. final_loss=.. mean_loss_last10=.. tokens_per_sec=.." -> value of key $2
+result_field() { echo "$1" | grep -E '^RESULT ' | tail -1 | tr ' ' '\n' | sed -n "s/^$2=//p"; }
+lm_status() {  # $1 = output, $2 = rc, $3 = expected device string -> "STATUS|detail"
+    local res loss tps steps dev
+    res="$(echo "$1" | grep -E '^RESULT ' | tail -1)"
+    loss="$(result_field "$1" mean_loss_last10)"; tps="$(result_field "$1" tokens_per_sec)"
+    steps="$(result_field "$1" steps)"; dev="$(result_field "$1" device)"
+    if [ -z "$res" ]; then echo "FAIL|exit $2, no RESULT line"
+    elif [ "$2" -ne 0 ]; then echo "FAIL|exit $2; $res"
+    elif [ "$dev" != "$3" ]; then echo "FAIL|ran on $dev, not $3"
+    elif [ "$steps" != 200 ]; then echo "FAIL|$steps steps, not 200"
+    elif awk -v l="$loss" -v m="$LM_MAX_LOSS" 'BEGIN{ exit !(l != "" && l+0 <= m+0) }'; then
+        echo "PASS|loss(191-200) $loss <= $LM_MAX_LOSS, $tps tokens/s"
+    else echo "FAIL|loss(191-200) $loss > $LM_MAX_LOSS, $tps tokens/s"
+    fi
+}
+FERRUM_LM=""; TORCH_LM=""
+if [ "$BUILT" != 1 ]; then
+    record SKIP "train_shakespeare FERRUM GPU" "build failed"
+elif [ "$SHAKES_OK" != 1 ]; then
+    record FAIL "train_shakespeare FERRUM GPU" "no Tiny Shakespeare at $SHAKES"
+else
+    run_capture "$EX/train_shakespeare" --data "$SHAKES" --out "$REPO/target/shakespeare_ferrum_gpu" \
+        --device cuda --ckpt-every 200 "${LM_ARGS[@]}"
+    echo "$out"; FERRUM_LM="$out"
+    IFS='|' read -r st det <<<"$(lm_status "$out" "$rc" "Cuda(0)")"
+    record "$st" "train_shakespeare FERRUM GPU" "$det"
+fi
+if [ "$SHAKES_OK" != 1 ]; then
+    record FAIL "train_shakespeare PyTorch GPU" "no Tiny Shakespeare at $SHAKES"
+elif [ -z "$PY" ] || ! "$PY" -c 'import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)' 2>/dev/null; then
+    record FAIL "train_shakespeare PyTorch GPU" "PyTorch with CUDA not available"
+else
+    run_capture "$PY" ferrum-examples/examples/train_shakespeare.py --data "$SHAKES" \
+        --out "$REPO/target/shakespeare_torch_gpu" --device cuda "${LM_ARGS[@]}"
+    echo "$out"; TORCH_LM="$out"
+    IFS='|' read -r st det <<<"$(lm_status "$out" "$rc" "cuda")"
+    record "$st" "train_shakespeare PyTorch GPU" "$det"
+fi
+section "train_shakespeare comparison (same GPU; ratio = FERRUM / PyTorch)"
+printf '%-24s %12s %12s %8s\n' metric ferrum pytorch ratio
+for key in tokens_per_sec mean_loss_last10 final_loss; do
+    f="$(result_field "$FERRUM_LM" "$key")"; p="$(result_field "$TORCH_LM" "$key")"
+    r="-"
+    [[ "$f" =~ ^[0-9.]+$ && "$p" =~ ^[0-9.]+$ ]] && r="$(awk -v a="$f" -v b="$p" 'BEGIN{ if (b>0) printf "%.2f", a/b; else print "-" }')"
+    printf '%-24s %12s %12s %8s\n' "$key" "${f:--}" "${p:--}" "$r"
+done
+echo "CPU reference for loss(191-200): $LM_CPU_LOSS. tokens_per_sec counts step time after the first 10 steps."
+if [ -f "$REPO/target/shakespeare_ferrum_gpu/metrics.jsonl" ] && [ -f "$REPO/target/shakespeare_torch_gpu/metrics.jsonl" ]; then
+    # Same weights and batches: the curves should track each other.
+    "$PY" - "$REPO/target/shakespeare_ferrum_gpu/metrics.jsonl" "$REPO/target/shakespeare_torch_gpu/metrics.jsonl" <<'PYEOF'
+import json, sys
+def losses(path):
+    return {r["step"]: r["loss"] for r in map(json.loads, open(path)) if "loss" in r and r["loss"] is not None}
+f, t = losses(sys.argv[1]), losses(sys.argv[2])
+common = sorted(set(f) & set(t))
+if common:
+    d = [abs(f[s] - t[s]) for s in common]
+    print(f"per-step |loss FERRUM - loss PyTorch| over {len(common)} steps: "
+          f"step 1 {d[0]:.2e}, max {max(d):.2e}, mean {sum(d) / len(d):.2e}")
+PYEOF
 fi
 
 summary

@@ -59,6 +59,10 @@ impl Default for Sequential {
 }
 
 impl Module for Sequential {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        self.layers.iter_mut().flat_map(|l| l.tensors_mut()).collect()
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let mut x = input.clone();
         for layer in &self.layers {

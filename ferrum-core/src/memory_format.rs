@@ -67,7 +67,7 @@ impl FormatStrides {
     /// Compute strides for ChannelsLast (NHWC) format.
     pub fn channels_last(shape: &[usize]) -> Vec<usize> {
         assert_eq!(shape.len(), 4, "NHWC requires 4D tensor");
-        let [n, c, h, w] = [shape[0], shape[1], shape[2], shape[3]];
+        let [_n, c, h, w] = [shape[0], shape[1], shape[2], shape[3]];
         // NHWC: strides = [C*H*W, 1, W*C, C]
         vec![c * h * w, 1, w * c, c]
     }
@@ -75,7 +75,7 @@ impl FormatStrides {
     /// Compute strides for ChannelsLast3D (NDHWC) format.
     pub fn channels_last_3d(shape: &[usize]) -> Vec<usize> {
         assert_eq!(shape.len(), 5, "NDHWC requires 5D tensor");
-        let [n, c, d, h, w] = [shape[0], shape[1], shape[2], shape[3], shape[4]];
+        let [_n, c, d, h, w] = [shape[0], shape[1], shape[2], shape[3], shape[4]];
         // NDHWC: strides = [C*D*H*W, 1, W*H*C, W*C, C]
         vec![c * d * h * w, 1, h * w * c, w * c, c]
     }

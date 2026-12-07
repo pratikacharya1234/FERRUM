@@ -10,7 +10,46 @@ This release trains a small language model end to end on the CPU: a
 that resume bit-for-bit and a PyTorch twin that starts from the same weights
 and sees the same batches. It also makes CPU training 3.4× faster.
 
-### GPU fixes (not yet run on a GPU)
+### GPU: training on CUDA (after f39a901; not yet run on a GPU)
+
+Commit f39a901 passed `gpu_smoke` 76/76 on a Tesla T4, with one failing
+`ferrum-cuda` unit test (`fusion::tests::test_fuse_and_compile`). Since then:
+
+- **Fused-kernel codegen**: the generated kernel declared a local with the
+  same name as a parameter (NVRTC: `"input_0" has already been declared`).
+  Parameters, loaded values and intermediates now have distinct names, the
+  parameter list's commas are right for several outputs, a graph with a
+  reduction is refused instead of compiled to a placeholder, and a CPU test
+  checks every generated kernel for duplicate identifiers. No training path
+  uses fusion.
+- **GPU kernels without a host round trip**: softmax, log_softmax, GELU and
+  SiLU (with derivatives), the ReLU backward mask, embedding forward and
+  backward. The broadcast-gradient reduction uses `sum_dim` on the device.
+- **`Module::to_device`** for every `ferrum-nn` layer, `Sequential`, the
+  transformer blocks, ResNet/VGG/MLP; `Module::device()` errors when the
+  parameters are on more than one device. Adam and SGD check each gradient's
+  device; `Adam::load_state` moves moments to the parameter's device;
+  `Checkpoint::to_device` and `load_checkpoint_to`; `clip_grad_norm_` reduces
+  on the device and reads back one scalar.
+- **`train_shakespeare --device cuda`** (and `--device` in the PyTorch twin);
+  both end with a `RESULT ... tokens_per_sec=...` line.
+- `gpu_smoke` has 111 checks, including these kernels with gradients and a
+  device-to-host copy count, `to_device` per layer, AdamW + clipping, a
+  checkpoint resumed on the GPU, and 20 `train_shakespeare` steps on GPU vs
+  CPU from identical weights and batches.
+- `colab_gpu_check.sh`: 200 `train_shakespeare` steps on the GPU in FERRUM
+  and PyTorch with a loss threshold and tokens/s; command output is captured
+  through a file with NUL bytes removed (the T4 log had bash's "ignored null
+  byte" warning, from NVRTC logs passed on with their NUL terminator, now
+  trimmed in Rust as well).
+- Fixed: `norm::LayerNorm` and `BatchNorm1d` created weight and bias without
+  `requires_grad`, so they never trained. `MemoryPool::alloc` indexed past
+  its last bucket for blocks over 256 MB.
+- The workspace builds with no compiler warnings; unused dependencies
+  (`crossbeam-channel`, `memmap2`, `once_cell` in the workspace table) are
+  removed.
+
+### GPU fixes (run on a T4 at f39a901)
 
 This branch failed `gpu_smoke` on an L4 at `neg`; commit 19c9231 passes
 41/41 on a T4 once its version pins are removed. See the README's

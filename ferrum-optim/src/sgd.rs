@@ -84,6 +84,9 @@ impl Optimizer for SGD {
         let weight_decay = self.config.weight_decay;
 
         for (i, param) in self.params.iter().enumerate() {
+            crate::check_grad_device("SGD", i, param)?;
+        }
+        for (i, param) in self.params.iter().enumerate() {
             if let Some(grad) = param.grad() {
                 // Apply weight decay
                 let grad = if weight_decay != 0.0 {

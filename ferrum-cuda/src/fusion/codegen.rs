@@ -30,24 +30,15 @@ impl CodeGen {
             kernel_name
         ));
 
-        // Input parameters
-        for (i, &input_idx) in graph.inputs.iter().enumerate() {
-            source.push_str(&format!(
-                "    const float* __restrict__ input_{},\n",
-                i
-            ));
+        // Parameters. Pointers are `in_ptr_{i}` / `out_ptr_{i}`; the values
+        // loaded from them are `x_{i}` and intermediates `t_{node}`. The
+        // name spaces must stay disjoint: a local named like a parameter
+        // (`float input_0 = input_0[idx];`) is a redeclaration NVRTC rejects.
+        for i in 0..graph.inputs.len() {
+            source.push_str(&format!("    const float* __restrict__ in_ptr_{},\n", i));
         }
-
-        // Output parameters
-        for (i, &output_idx) in graph.outputs.iter().enumerate() {
-            source.push_str(&format!(
-                "    float* __restrict__ output_{}",
-                i
-            ));
-            if i < graph.outputs.len() - 1 || graph.max_inputs() > 0 {
-                source.push(',');
-            }
-            source.push('\n');
+        for i in 0..graph.outputs.len() {
+            source.push_str(&format!("    float* __restrict__ out_ptr_{},\n", i));
         }
 
         // Total elements parameter
@@ -58,19 +49,11 @@ impl CodeGen {
         source.push_str("    int idx = blockIdx.x * blockDim.x + threadIdx.x;\n");
         source.push_str("    if (idx >= n) return;\n\n");
 
-        // Build variable name map
+        // Load inputs from memory (indexed by idx)
         let mut var_names = std::collections::HashMap::new();
         for (i, &input_idx) in graph.inputs.iter().enumerate() {
-            var_names.insert(input_idx, format!("input_{}", i));
-        }
-
-        // Load inputs from memory (indexed by idx)
-        for (i, &input_idx) in graph.inputs.iter().enumerate() {
-            let var = format!("input_{}", i);
-            source.push_str(&format!(
-                "    float {} = input_{}[idx];\n",
-                var, i
-            ));
+            let var = format!("x_{}", i);
+            source.push_str(&format!("    float {} = in_ptr_{}[idx];\n", var, i));
             var_names.insert(input_idx, var);
         }
 
@@ -80,7 +63,7 @@ impl CodeGen {
                 continue;
             }
 
-            let output_var = format!("tmp_{}", node_idx);
+            let output_var = format!("t_{}", node_idx);
 
             match &node.op {
                 op if op.is_binary() => {
@@ -96,12 +79,11 @@ impl CodeGen {
                     let expr = op.cuda_expr(input, "");
                     source.push_str(&format!("    float {} = {};\n", output_var, expr));
                 }
-                _ => {
-                    // Reductions are handled separately (not fused)
-                    source.push_str(&format!(
-                        "    float {} = input_0[idx]; // reduction placeholder\n",
-                        output_var
-                    ));
+                op => {
+                    // The partitioner never puts a reduction in a fused
+                    // region; emitting a stand-in value here would compile
+                    // and silently compute the wrong thing.
+                    panic!("CodeGen::generate: reduction {:?} cannot be fused", op);
                 }
             }
 
@@ -112,7 +94,7 @@ impl CodeGen {
         source.push('\n');
         for (i, &output_idx) in graph.outputs.iter().enumerate() {
             let var = &var_names[&output_idx];
-            source.push_str(&format!("    output_{}[idx] = {};\n", i, var));
+            source.push_str(&format!("    out_ptr_{}[idx] = {};\n", i, var));
         }
 
         source.push_str("}\n");
@@ -189,9 +171,9 @@ mod tests {
         let (source, name) = CodeGen::generate(&graph, "fused_add_relu");
         assert_eq!(name, "fused_add_relu");
         assert!(source.contains("extern \"C\" __global__ void"));
-        assert!(source.contains("input_0[idx]"));
-        assert!(source.contains("input_1[idx]"));
-        assert!(source.contains("output_0[idx]"));
+        assert!(source.contains("in_ptr_0[idx]"));
+        assert!(source.contains("in_ptr_1[idx]"));
+        assert!(source.contains("out_ptr_0[idx]"));
     }
 
     #[test]
@@ -228,9 +210,82 @@ mod tests {
 
         let (source, _) = CodeGen::generate(&graph, "fused_complex");
         // Should have 3 inputs and 1 output
-        assert!(source.contains("const float* __restrict__ input_0"));
-        assert!(source.contains("const float* __restrict__ input_1"));
-        assert!(source.contains("const float* __restrict__ input_2"));
-        assert!(source.contains("float* __restrict__ output_0"));
+        assert!(source.contains("const float* __restrict__ in_ptr_0"));
+        assert!(source.contains("const float* __restrict__ in_ptr_1"));
+        assert!(source.contains("const float* __restrict__ in_ptr_2"));
+        assert!(source.contains("float* __restrict__ out_ptr_0"));
+        assert_no_duplicate_identifiers(&source);
+    }
+
+    /// Every name the kernel declares: the parameters of the signature and
+    /// the `float NAME =` locals of the body. Kernels this generator writes
+    /// declare nothing else.
+    fn declared_identifiers(source: &str) -> Vec<String> {
+        let open = source.find('(').expect("kernel signature");
+        let close = source.find(") {").expect("kernel body");
+        let mut names: Vec<String> = source[open + 1..close]
+            .split(',')
+            .map(|p| p.split_whitespace().last().expect("parameter name").to_string())
+            .collect();
+        for line in source[close..].lines() {
+            let line = line.trim_start();
+            for ty in ["float ", "int "] {
+                if let Some(rest) = line.strip_prefix(ty) {
+                    if let Some((name, _)) = rest.split_once(" =") {
+                        names.push(name.trim().to_string());
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    fn assert_no_duplicate_identifiers(source: &str) {
+        let names = declared_identifiers(source);
+        let mut seen = std::collections::HashSet::new();
+        for name in &names {
+            assert!(seen.insert(name), "`{name}` declared twice in:\n{source}");
+        }
+    }
+
+    #[test]
+    fn test_declared_identifiers_catches_the_t4_shadowing() {
+        // The source NVRTC rejected on the T4 at f39a901.
+        let bad = "extern \"C\" __global__ void k(\n    const float* __restrict__ input_0,\n    \
+                   float* __restrict__ output_0,\n    int n\n) {\n    int idx = 0;\n    \
+                   float input_0 = input_0[idx];\n}\n";
+        let names = declared_identifiers(bad);
+        assert_eq!(names, ["input_0", "output_0", "n", "idx", "input_0"]);
+        assert!(std::panic::catch_unwind(|| assert_no_duplicate_identifiers(bad)).is_err());
+    }
+
+    #[test]
+    fn test_generated_sources_have_no_duplicate_identifiers() {
+        use FusionOp::*;
+        // The chain the failing GPU test compiles, plus unary-only, binary-
+        // only, a single input, and a graph with two outputs.
+        let chains: Vec<(usize, Vec<FusionOp>)> = vec![
+            (4, vec![Add, Mul, Relu, Add]),
+            (1, vec![Gelu, Silu, Tanh]),
+            (3, vec![Sub, Div]),
+            (1, vec![]),
+        ];
+        for (inputs, ops) in chains {
+            let graph =
+                crate::fusion::build_chain_graph(&vec![vec![64]; inputs], &ops, vec![64]).unwrap();
+            let (source, _) = CodeGen::generate(&graph, "fused_kernel");
+            assert_no_duplicate_identifiers(&source);
+            assert!(!source.contains(",\n) {"), "trailing comma:\n{source}");
+        }
+        let mut graph = FusionGraph::new();
+        let a = graph.add_input(vec![8]);
+        let b = graph.add_input(vec![8]);
+        let s = graph.add_op(Add, vec![a, b], vec![8]);
+        let r = graph.add_op(Relu, vec![s], vec![8]);
+        graph.mark_output(s);
+        graph.mark_output(r);
+        let (source, _) = CodeGen::generate(&graph, "two_outputs");
+        assert_no_duplicate_identifiers(&source);
+        assert!(source.contains("out_ptr_1[idx]"));
     }
 }

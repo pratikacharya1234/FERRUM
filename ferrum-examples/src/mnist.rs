@@ -7,7 +7,7 @@
 //! - Evaluation on test set
 
 use ferrum::prelude::*;
-use ferrum_nn::{Module, Linear, ReLU, Dropout, LogSoftmax};
+use ferrum_nn::{Module, Linear, Dropout, LogSoftmax};
 use ferrum_optim::{Adam, AdamConfig};
 
 /// Simple MLP for MNIST classification.
@@ -162,7 +162,7 @@ pub fn main() -> Result<()> {
         eps: 1e-8,
         weight_decay: 0.0,
     };
-    let mut optimizer = Adam::new(model.parameters(), config);
+    let _optimizer = Adam::new(model.parameters(), config);
     
     // Training loop
     let num_epochs = 5;
@@ -181,7 +181,7 @@ pub fn main() -> Result<()> {
         
         for batch_idx in 0..num_batches {
             let start = batch_idx * batch_size;
-            let end = start + batch_size;
+            let _end = start + batch_size;
             
             let x_batch = x_train.narrow(0, start, batch_size)?;
             let y_batch = y_train.narrow(0, start, batch_size)?;

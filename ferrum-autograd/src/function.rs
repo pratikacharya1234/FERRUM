@@ -3,7 +3,7 @@
 //! A `Function` defines both the forward and backward pass for an operation.
 //! The backward pass computes gradients of the inputs given gradients of the outputs.
 
-use ferrum_core::{DType, Result, Shape, Tensor};
+use ferrum_core::{Result, Shape, Tensor};
 
 /// Trait for differentiable functions.
 ///
@@ -220,10 +220,9 @@ impl Function for ReLUBackward {
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
         let input = &saved[0];
 
-        // Gradient is grad_output where input > 0, else 0
-        // We create a mask by checking where input > 0
-        let mask = create_relu_mask(input)?;
-        let grad = grad_output.mul(&mask)?;
+        // grad_output where input > 0, else 0; on CUDA one kernel, no host
+        // round trip.
+        let grad = input.relu_backward(grad_output)?;
 
         Ok(vec![Some(grad)])
     }
@@ -537,42 +536,11 @@ fn compute_broadcast_index(flat_idx: usize, grad_shape: &[usize], target_shape: 
     target_idx
 }
 
-/// Create a mask tensor for ReLU backward.
-fn create_relu_mask(input: &Tensor) -> Result<Tensor> {
-    let mut mask = Tensor::zeros(input.shape_obj().clone(), input.dtype(), input.device());
-
-    // Set mask to 1 where input > 0
-    match input.dtype() {
-        DType::F32 => {
-            let input_data = input.to_vec::<f32>()?;
-            let mut mask_data = mask.to_vec::<f32>()?;
-            for (m, &x) in mask_data.iter_mut().zip(input_data.iter()) {
-                *m = if x > 0.0 { 1.0 } else { 0.0 };
-            }
-            mask = Tensor::from_slice(&mask_data, input.shape(), input.device())?;
-        }
-        DType::F64 => {
-            let input_data = input.to_vec::<f64>()?;
-            let mut mask_data = mask.to_vec::<f64>()?;
-            for (m, &x) in mask_data.iter_mut().zip(input_data.iter()) {
-                *m = if x > 0.0 { 1.0 } else { 0.0 };
-            }
-            mask = Tensor::from_slice(&mask_data, input.shape(), input.device())?;
-        }
-        _ => {
-            return Err(ferrum_core::FerrumError::UnsupportedDType {
-                operation: "relu_backward",
-                dtype: input.dtype(),
-            });
-        }
-    }
-
-    Ok(mask)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_core::DType;
     use ferrum_core::Device;
 
     #[test]

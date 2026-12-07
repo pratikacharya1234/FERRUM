@@ -34,7 +34,9 @@ static CUDA_INIT: std::sync::Once = std::sync::Once::new();
 /// Cached CUDA function pointers (loaded once via dlopen).
 #[cfg(feature = "cuda")]
 struct CudaFns {
-    lib: *mut std::ffi::c_void,
+    /// dlopen handle of libcuda, held (never closed) so the resolved
+    /// function pointers stay valid.
+    _lib: *mut std::ffi::c_void,
     cu_init: unsafe extern "C" fn(u32) -> i32,
     cu_device_get: unsafe extern "C" fn(*mut i32, i32) -> i32,
     cu_ctx_create: unsafe extern "C" fn(*mut *mut std::ffi::c_void, u32, i32) -> i32,
@@ -66,7 +68,7 @@ fn init_cuda_fns() -> Option<&'static CudaFns> {
             }
 
             CudaFns {
-                lib,
+                _lib: lib,
                 cu_init: resolve!(b"cuInit\0"),
                 cu_device_get: resolve!(b"cuDeviceGet\0"),
                 cu_ctx_create: resolve!(b"cuCtxCreate_v2\0"),
@@ -321,7 +323,7 @@ impl StorageInner {
                 #[cfg(feature = "cuda")]
                 Device::Cuda(_) => {
                     // CUDA clone via cuMemcpyDtoD
-                    use std::ffi::c_void;
+
                     type CuMemcpyDtoDFn = unsafe extern "C" fn(u64, u64, usize) -> i32;
                     let copy_fn: CuMemcpyDtoDFn = unsafe {
                         let lib_name = std::ffi::CString::new("libcuda.so.1").unwrap();
@@ -593,6 +595,7 @@ impl Storage {
                     std::mem::transmute(ptr)
                 };
                 let src = inner.ptr.as_ptr() as u64 + byte_offset as u64;
+                crate::gpu::note_device_to_host(dst.len());
                 let result = unsafe {
                     (copy_fn)(dst.as_mut_ptr() as *mut std::ffi::c_void, src, dst.len())
                 };

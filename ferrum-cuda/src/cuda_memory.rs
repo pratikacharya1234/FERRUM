@@ -309,6 +309,11 @@ impl MemoryPool {
     /// Allocate a buffer from the pool, reusing a cached one if available.
     pub fn alloc(&self, size: usize) -> CudaResult<CudaBuffer> {
         let size = self.round_size(size);
+        if size > self.max_block_size {
+            // Not cached (and past the last bucket, which indexing below
+            // would panic on): allocate directly.
+            return CudaBuffer::new(self.device.clone(), size);
+        }
         let bucket = self.size_to_bucket(size);
 
         // Try to get from free list
@@ -325,11 +330,14 @@ impl MemoryPool {
 
     /// Return a buffer to the pool for future reuse.
     pub fn free(&self, buffer: CudaBuffer) {
-        let bucket = self.size_to_bucket(buffer.size());
-        if bucket < self.free_blocks.lock().len() {
-            self.free_blocks.lock()[bucket].push(buffer);
+        if buffer.size() > self.max_block_size {
+            return; // too large to cache: dropping it calls cuMemFree
         }
-        // If too large, just drop it (will call cuMemFree)
+        let bucket = self.size_to_bucket(buffer.size());
+        let mut free_blocks = self.free_blocks.lock();
+        if bucket < free_blocks.len() {
+            free_blocks[bucket].push(buffer);
+        }
     }
 
     /// Clear all cached memory, freeing GPU allocations.

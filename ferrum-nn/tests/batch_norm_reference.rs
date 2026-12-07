@@ -229,6 +229,6 @@ fn invalid_inputs_are_errors() {
     let one = cpu(&[0.5, -0.5, 1.0], &[1, 3]);
     assert!(batch_norm(&one, None, None, Some(&w), Some(&b), true, MOMENTUM, EPS).is_err());
     // Module: wrong feature count.
-    let mut m = BatchNorm1d::new(3);
+    let m = BatchNorm1d::new(3);
     assert!(m.forward(&cpu(&[0.0; 8], &[2, 4])).is_err());
 }
