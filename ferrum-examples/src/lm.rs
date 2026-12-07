@@ -1,11 +1,15 @@
 //! A small decoder-only language model and everything needed to train it on a
-//! text file on the CPU: seeded initialization, AdamW with gradient clipping and
+//! text file: seeded initialization, AdamW with gradient clipping and
 //! a warmup-cosine schedule, random training windows, a fixed validation set,
 //! checkpoints that resume bit-for-bit, and sampling.
 //!
 //! The architecture, initialization, data order and schedule are reproduced
 //! exactly by `examples/train_shakespeare.py` (PyTorch), so the two loss curves
 //! can be compared step by step.
+//!
+//! Runs on the CPU or on a CUDA device ([`Trainer::new_on`]): parameters,
+//! activations, gradients and the AdamW moments then all stay on the GPU;
+//! per step the host reads back only the loss and the gradient norm.
 //!
 //! Model (LLaMA-style, no biases): token embedding, `n_layers` pre-norm blocks
 //! `x += attn(rms_norm(x)); x += swiglu(rms_norm(x))` with causal multi-head
@@ -20,6 +24,7 @@ use ferrum::autograd::tape::GradientTape;
 use ferrum::core::autograd_ops::no_grad;
 use ferrum::core::{AutogradTensor, Device, FerrumError, Result, Tensor};
 use ferrum::data::text::{CharTokenizer, SplitMix64, Tokenizer, WindowSampler};
+use ferrum::nn::module::{move_tensor, parameters_device};
 use ferrum::nn::{activation, embedding::Embedding, loss, CausalSelfAttention, Linear, Module, RMSNorm, SwiGLU};
 use ferrum::optim::{clip_grad_norm_, AdamConfig, AdamState, AdamW, Optimizer, WarmupCosineLR};
 use ferrum::serialize::{load_checkpoint, save_checkpoint, Checkpoint};
@@ -170,19 +175,26 @@ impl TinyLm {
                 });
             }
         }
+        let device = parameters_device("TinyLm", &names.iter().map(|n| p[n].clone()).collect::<Vec<_>>())?
+            .unwrap_or(Device::Cpu);
         let lin = |name: &str| Linear::from_weights(p[name].clone(), None);
         let blocks = (0..cfg.n_layers)
             .map(|l| -> Result<Block> {
                 let n = |w: &str| format!("l{l}_{w}");
+                let mut attn = CausalSelfAttention::from_linears(
+                    lin(&n("wq"))?,
+                    lin(&n("wk"))?,
+                    lin(&n("wv"))?,
+                    lin(&n("wo"))?,
+                    cfg.n_heads,
+                )?;
+                // The projections already are on `device` (no-op); this moves
+                // the RoPE rotation buffer, which is otherwise uploaded on
+                // every forward.
+                attn.to_device(device)?;
                 Ok(Block {
                     norm1: RMSNorm::from_weight(p[&n("norm1")].clone(), NORM_EPS),
-                    attn: CausalSelfAttention::from_linears(
-                        lin(&n("wq"))?,
-                        lin(&n("wk"))?,
-                        lin(&n("wv"))?,
-                        lin(&n("wo"))?,
-                        cfg.n_heads,
-                    )?,
+                    attn,
                     norm2: RMSNorm::from_weight(p[&n("norm2")].clone(), NORM_EPS),
                     mlp: SwiGLU { w_gate: lin(&n("w_gate"))?, w_up: lin(&n("w_up"))?, w_down: lin(&n("w_down"))? },
                 })
@@ -219,6 +231,11 @@ impl TinyLm {
     pub fn num_params(&self) -> usize {
         self.params.iter().map(|(_, t)| t.numel()).sum()
     }
+
+    /// The device every parameter is on (an error if they are split).
+    pub fn device(&self) -> Result<Device> {
+        Ok(parameters_device("TinyLm", &self.parameters())?.unwrap_or(Device::Cpu))
+    }
 }
 
 /// Mean cross-entropy of `logits [b, t, v]` against `targets [b, t]` (I64).
@@ -229,7 +246,7 @@ pub fn lm_loss(logits: &Tensor, targets: &Tensor) -> Result<Tensor> {
     for (r, &t) in targets.to_vec::<i64>()?.iter().enumerate() {
         onehot[r * v + t as usize] = 1.0;
     }
-    let onehot = Tensor::from_slice(&onehot, vec![rows, v], Device::Cpu)?;
+    let onehot = Tensor::from_slice(&onehot, vec![rows, v], logits.device())?;
     loss::cross_entropy_loss(&activation::log_softmax(&logits.reshape(vec![rows, v])?, -1)?, &onehot)
 }
 
@@ -291,14 +308,30 @@ pub struct Trainer {
 }
 
 impl Trainer {
-    /// Fresh run: parameters from `cfg.init_seed`, windows from `cfg.data_seed`.
+    /// Fresh run on the CPU: parameters from `cfg.init_seed`, windows from
+    /// `cfg.data_seed`.
     pub fn new(cfg: LmConfig, train_tokens: &[u32]) -> Result<Self> {
-        let params = init_params(&cfg)?;
-        Self::assemble(cfg, train_tokens, &params)
+        Self::new_on(cfg, train_tokens, Device::Cpu)
     }
 
-    fn assemble(cfg: LmConfig, train_tokens: &[u32], params: &BTreeMap<String, Tensor>) -> Result<Self> {
-        let model = TinyLm::from_params(&cfg, params)?;
+    /// Fresh run on `device`. The parameters are drawn on the host (so a CPU
+    /// and a GPU run start from the same weights) and then moved.
+    pub fn new_on(cfg: LmConfig, train_tokens: &[u32], device: Device) -> Result<Self> {
+        let params = init_params(&cfg)?;
+        Self::assemble(cfg, train_tokens, &params, device)
+    }
+
+    fn assemble(
+        cfg: LmConfig,
+        train_tokens: &[u32],
+        params: &BTreeMap<String, Tensor>,
+        device: Device,
+    ) -> Result<Self> {
+        let params = params
+            .iter()
+            .map(|(n, t)| Ok((n.clone(), move_tensor(t, device)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let model = TinyLm::from_params(&cfg, &params)?;
         let opt = AdamW::new(
             model.parameters(),
             AdamConfig::new(cfg.lr).with_betas(cfg.beta1, cfg.beta2).with_eps(1e-8).with_weight_decay(cfg.weight_decay),
@@ -308,9 +341,16 @@ impl Trainer {
         Ok(Self { cfg, model, opt, sched, sampler, step: 0 })
     }
 
+    /// The device the model trains on.
+    pub fn device(&self) -> Result<Device> {
+        self.model.device()
+    }
+
     pub fn train_step(&mut self) -> Result<StepStats> {
         let start = Instant::now();
         let lr = self.sched.lr_at(self.step);
+        // Token ids stay on the host: the embedding checks and uploads them,
+        // and the loss builds its one-hot targets from them.
         let (x, y) = self.sampler.next_batch()?;
         self.opt.zero_grad();
         let model = &self.model;
@@ -378,10 +418,23 @@ impl Trainer {
         save_checkpoint(&self.checkpoint(tokenizer)?, path)
     }
 
-    /// Continue a run from `path`. `cfg` must equal the saved config and
-    /// `tokenizer` the saved vocabulary, so the data and schedule are the
-    /// same as in the run that wrote it.
+    /// Continue a run from `path` on the CPU. `cfg` must equal the saved
+    /// config and `tokenizer` the saved vocabulary, so the data and schedule
+    /// are the same as in the run that wrote it.
     pub fn resume<P: AsRef<Path>>(cfg: LmConfig, train_tokens: &[u32], tokenizer: &CharTokenizer, path: P) -> Result<Self> {
+        Self::resume_on(cfg, train_tokens, tokenizer, path, Device::Cpu)
+    }
+
+    /// [`Trainer::resume`] on `device`. The checkpoint may come from a run on
+    /// any device: parameters are moved to `device`, and `AdamW::load_state`
+    /// moves the moments next to them.
+    pub fn resume_on<P: AsRef<Path>>(
+        cfg: LmConfig,
+        train_tokens: &[u32],
+        tokenizer: &CharTokenizer,
+        path: P,
+        device: Device,
+    ) -> Result<Self> {
         let ck = load_checkpoint(path)?;
         for (k, v) in cfg.to_scalars() {
             let saved = ck.scalar(k)?;
@@ -401,7 +454,7 @@ impl Trainer {
         for n in &names {
             params.insert(n.clone(), ck.tensor(&format!("param.{n}"))?.clone().with_requires_grad(true));
         }
-        let mut t = Self::assemble(cfg, train_tokens, &params)?;
+        let mut t = Self::assemble(cfg, train_tokens, &params, device)?;
         let moment = |kind: &str, n: &str| ck.tensors.get(&format!("{kind}.{n}")).cloned();
         t.opt.load_state(AdamState {
             step: ck.scalar("adam_step")?,

@@ -285,8 +285,6 @@ mod tests {
 
     #[test]
     fn test_graph_runner() {
-        use crate::cuda_memory::CudaBuffer;
-
         let Some(device) = crate::cuda_device::test_gpu::device() else { return };
         let device = Arc::new(device);
 

@@ -10,8 +10,10 @@ rust-version.workspace = true
 
 [dependencies]
 ferrum-core.workspace = true
-ferrum-autograd.workspace = true
 rand.workspace = true
 rand_distr.workspace = true
 parking_lot = "0.12"
 libm.workspace = true
+
+[dev-dependencies]
+ferrum-autograd.workspace = true

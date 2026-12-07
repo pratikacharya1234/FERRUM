@@ -129,7 +129,10 @@ impl Adam {
 
     /// Restore a state from `state()` (or a checkpoint). Errors if the number of
     /// entries or any moment's shape does not match the parameters.
-    pub fn load_state(&mut self, state: AdamState) -> Result<()> {
+    ///
+    /// Each moment is moved to its parameter's device: a checkpoint loads on
+    /// the CPU, and GPU parameters need their moments next to them.
+    pub fn load_state(&mut self, mut state: AdamState) -> Result<()> {
         let n = self.params.len();
         if state.m.len() != n || state.v.len() != n {
             return Err(ferrum_core::FerrumError::InvalidShape {
@@ -156,6 +159,15 @@ impl Adam {
                 }
             }
         }
+        for (i, p) in self.params.iter().enumerate() {
+            for slot in [&mut state.m[i], &mut state.v[i]] {
+                if let Some(t) = slot.as_mut() {
+                    if t.device() != p.device() {
+                        *t = t.detach().to_device(p.device())?;
+                    }
+                }
+            }
+        }
         self.step_count = state.step;
         self.m = state.m;
         self.v = state.v;
@@ -177,6 +189,7 @@ impl Optimizer for Adam {
                     param.shape()
                 )));
             }
+            crate::check_grad_device("Adam", i, param)?;
         }
 
         self.step_count += 1;
@@ -257,6 +270,19 @@ impl Optimizer for Adam {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_core::Device;
+
+    #[test]
+    fn load_state_checks_shapes_and_keeps_cpu_moments_on_cpu() {
+        let p = Tensor::zeros([2, 3], ferrum_core::DType::F32, Device::Cpu).with_requires_grad(true);
+        let mut opt = Adam::new(vec![p], AdamConfig::new(0.1));
+        let m = Tensor::ones([2, 3], ferrum_core::DType::F32, Device::Cpu);
+        opt.load_state(AdamState { step: 3, m: vec![Some(m.clone())], v: vec![None] }).unwrap();
+        assert_eq!(opt.step_count(), 3);
+        assert_eq!(opt.state().m[0].as_ref().unwrap().device(), Device::Cpu);
+        let bad = Tensor::ones([3, 2], ferrum_core::DType::F32, Device::Cpu);
+        assert!(opt.load_state(AdamState { step: 1, m: vec![Some(bad)], v: vec![None] }).is_err());
+    }
 
     #[test]
     fn test_adam_config() {

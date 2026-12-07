@@ -6,16 +6,37 @@
 
 use ferrum_core::{FerrumError, Result, Tensor};
 
-/// Global L2 norm of all gradients, summed in f64. Parameters without a
-/// gradient are skipped.
+/// Global L2 norm of all gradients. Parameters without a gradient are
+/// skipped.
+///
+/// CPU gradients are summed in f64 on the host. GPU gradients are squared
+/// and summed on the device (f32) and only the total is read back, once:
+/// reading every gradient to the host each step was a full device-to-host
+/// copy of the model per step.
 pub fn grad_norm(params: &[Tensor]) -> Result<f64> {
     let mut sum = 0.0f64;
+    let mut device_total: Option<Tensor> = None;
     for p in params {
         if let Some(g) = p.grad() {
-            for v in g.contiguous()?.to_vec::<f32>()? {
-                sum += (v as f64) * (v as f64);
+            if g.device().is_cpu() {
+                for v in g.contiguous()?.to_vec::<f32>()? {
+                    sum += (v as f64) * (v as f64);
+                }
+            } else {
+                let sq = g.mul(&g)?.sum()?;
+                device_total = Some(match device_total {
+                    Some(t) if t.device() == sq.device() => t.add(&sq)?,
+                    Some(t) => {
+                        sum += t.item()?;
+                        sq
+                    }
+                    None => sq,
+                });
             }
         }
+    }
+    if let Some(t) = device_total {
+        sum += t.item()?;
     }
     Ok(sum.sqrt())
 }

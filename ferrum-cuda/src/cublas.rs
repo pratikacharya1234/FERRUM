@@ -557,7 +557,7 @@ mod tests {
 
         let mut a_buf = CudaBuffer::new(device.clone(), 4 * 4).unwrap();
         let mut b_buf = CudaBuffer::new(device.clone(), 4 * 4).unwrap();
-        let mut c_buf = CudaBuffer::new(device.clone(), 4 * 4).unwrap();
+        let c_buf = CudaBuffer::new(device.clone(), 4 * 4).unwrap();
 
         // Convert f32 to bytes for copy
         let a_bytes: Vec<u8> = a_data.iter().flat_map(|x| x.to_le_bytes()).collect();

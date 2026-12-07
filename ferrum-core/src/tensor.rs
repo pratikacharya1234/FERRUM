@@ -3718,6 +3718,8 @@ impl fmt::Display for Tensor {
 // TESTS
 // ============================================================================
 
+mod nn_ops;
+
 #[cfg(test)]
 mod tests {
     use super::*;

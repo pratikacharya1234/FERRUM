@@ -12,6 +12,5 @@ rust-version.workspace = true
 ferrum-core.workspace = true
 serde.workspace = true
 bincode.workspace = true
-memmap2.workspace = true
 thiserror.workspace = true
 bytemuck.workspace = true

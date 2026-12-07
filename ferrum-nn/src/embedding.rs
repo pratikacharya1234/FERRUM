@@ -140,6 +140,10 @@ impl Embedding {
             });
         }
         
+        if self.weight.device().is_cuda() && self.weight.dtype() == DType::F32 {
+            return self.forward_on_device(indices);
+        }
+
         let indices_contiguous = indices.contiguous()?;
         let indices_data = indices_contiguous.to_vec::<i64>()?;
         let indices_shape = indices.shape();
@@ -221,6 +225,33 @@ impl Embedding {
 }
 
 impl Embedding {
+    /// Lookup with the weight on the GPU, gathered by a kernel. Indices on
+    /// the CPU are bounds-checked there and uploaded (no read-back); indices
+    /// already on the GPU are checked by the kernel, which costs one 4-byte
+    /// read-back. The backward scatters on the GPU as well.
+    fn forward_on_device(&self, indices: &Tensor) -> Result<Tensor> {
+        let device = self.weight.device();
+        let (idx, check_on_device) = if indices.device().is_cpu() {
+            let host = indices.contiguous()?.to_vec::<i64>()?;
+            if let Some(&bad) = host.iter().find(|&&i| i < 0 || i as usize >= self.num_embeddings) {
+                return Err(FerrumError::InvalidShape {
+                    message: format!("Index {} out of bounds for embedding with {} entries", bad, self.num_embeddings),
+                });
+            }
+            (Tensor::from_slice(&host, indices.shape().to_vec(), device)?, false)
+        } else if indices.device() == device {
+            (indices.contiguous()?, true)
+        } else {
+            return Err(FerrumError::DeviceMismatch {
+                operation: "Embedding.forward",
+                device1: device,
+                device2: indices.device(),
+            });
+        };
+        let out = Tensor::cuda_embedding(&self.weight, &idx, check_on_device)?;
+        ferrum_core::autograd_ops::record_embedding_on_device(&self.weight, out, idx, self.padding_idx)
+    }
+
     /// Attach the lookup to the tape so the weight gets a gradient.
     fn record(&self, out: Tensor, indices: &[i64]) -> Result<Tensor> {
         ferrum_core::autograd_ops::record_embedding(
@@ -233,6 +264,10 @@ impl Embedding {
 }
 
 impl Module for Embedding {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        vec![&mut self.weight]
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         self.forward_indices(input)
     }

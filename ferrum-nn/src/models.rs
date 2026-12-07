@@ -2,19 +2,16 @@
 //!
 //! Implementations of popular deep learning models.
 
-use ferrum_core::{Device, DType, Result, Tensor};
+use ferrum_core::{Result, Tensor};
 use crate::module::Module;
 use crate::linear::Linear;
 use crate::conv::{Conv2d, MaxPool2d, AdaptiveAvgPool2d};
-use crate::activation::ReLU;
-use crate::container::Sequential;
 
 /// ResNet basic block (for ResNet-18/34).
 pub struct BasicBlock {
     conv1: Conv2d,
     conv2: Conv2d,
     downsample: Option<Conv2d>,
-    stride: usize,
     training: bool,
 }
 
@@ -32,13 +29,21 @@ impl BasicBlock {
             conv1: Conv2d::with_config(in_channels, out_channels, (3, 3), (stride, stride), (1, 1), (1, 1), 1, false),
             conv2: Conv2d::with_config(out_channels, out_channels, (3, 3), (1, 1), (1, 1), (1, 1), 1, false),
             downsample,
-            stride,
             training: true,
         }
     }
 }
 
 impl Module for BasicBlock {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut t = self.conv1.tensors_mut();
+        t.extend(self.conv2.tensors_mut());
+        if let Some(d) = self.downsample.as_mut() {
+            t.extend(d.tensors_mut());
+        }
+        t
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let identity = if let Some(ref ds) = self.downsample {
             ds.forward(input)?
@@ -63,6 +68,18 @@ impl Module for BasicBlock {
         params
     }
 
+    fn train(&mut self) {
+        self.training = true;
+    }
+
+    fn eval(&mut self) {
+        self.training = false;
+    }
+
+    fn is_training(&self) -> bool {
+        self.training
+    }
+
     fn name(&self) -> &str { "BasicBlock" }
 }
 
@@ -81,6 +98,11 @@ pub struct ResNet {
 }
 
 impl ResNet {
+    /// Number of output classes.
+    pub fn num_classes(&self) -> usize {
+        self.num_classes
+    }
+
     /// Create ResNet-18.
     pub fn resnet18(num_classes: usize) -> Self {
         Self::new(&[2, 2, 2, 2], num_classes)
@@ -128,6 +150,21 @@ impl ResNet {
 }
 
 impl Module for ResNet {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut t = self.conv1.tensors_mut();
+        for block in self
+            .layer1
+            .iter_mut()
+            .chain(self.layer2.iter_mut())
+            .chain(self.layer3.iter_mut())
+            .chain(self.layer4.iter_mut())
+        {
+            t.extend(block.tensors_mut());
+        }
+        t.extend(self.fc.tensors_mut());
+        t
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let x = self.conv1.forward(input)?;
         let x = x.relu()?;
@@ -222,6 +259,12 @@ impl VGG {
 }
 
 impl Module for VGG {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut t: Vec<&mut Tensor> = self.features.iter_mut().flat_map(|l| l.tensors_mut()).collect();
+        t.extend(self.classifier.iter_mut().flat_map(|l| l.tensors_mut()));
+        t
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let mut x = input.clone();
         for layer in &self.features {
@@ -278,6 +321,10 @@ impl MLP {
 }
 
 impl Module for MLP {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        self.layers.iter_mut().flat_map(|l| l.tensors_mut()).collect()
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let mut x = input.clone();
         for (i, layer) in self.layers.iter().enumerate() {
@@ -306,6 +353,7 @@ impl Module for MLP {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_core::{DType, Device};
 
     #[test]
     fn test_basic_block() {
@@ -321,5 +369,30 @@ mod tests {
         let input = Tensor::randn((2, 784), DType::F32, Device::Cpu);
         let output = mlp.forward(&input).unwrap();
         assert_eq!(output.shape(), &[2, 10]);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn covers(m: &mut dyn Module) -> bool {
+        let reached: HashSet<u64> = m.tensors_mut().iter().map(|t| t.autograd_id()).collect();
+        m.parameters().iter().all(|p| reached.contains(&p.autograd_id()))
+    }
+
+    #[test]
+    fn resnet_and_vgg_tensors_mut_reach_every_parameter() {
+        // Small configurations of the private constructors: the full models
+        // allocate hundreds of MB, and the wiring is the same.
+        let mut resnet = ResNet::new(&[1, 1, 1, 1], 3);
+        assert!(covers(&mut resnet));
+        let mut vgg = VGG {
+            features: vec![Box::new(Conv2d::new(3, 4, 3)), Box::new(MaxPool2d::new(2))],
+            classifier: vec![Linear::new(4, 2)],
+            training: true,
+        };
+        assert!(covers(&mut vgg));
     }
 }

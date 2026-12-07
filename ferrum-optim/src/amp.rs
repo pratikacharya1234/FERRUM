@@ -2,7 +2,7 @@
 //!
 //! Provides FP16/BF16 training with automatic loss scaling.
 
-use ferrum_core::{Device, DType, Result, Tensor};
+use ferrum_core::{DType, Result, Tensor};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Gradient scaler for mixed precision training.
@@ -352,6 +352,7 @@ pub fn clip_grad_value(parameters: &mut [Tensor], clip_value: f32) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_core::Device;
 
     #[test]
     fn test_grad_scaler() {

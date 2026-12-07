@@ -11,7 +11,6 @@
 //! Kernel op-codes match the enum discriminants of `BinaryOp`, `UnaryOp`,
 //! `ScalarOp`, and `ReduceOp` for direct dispatch in the kernels.
 
-use crate::cuda_device::init_cuda;
 use crate::error::{CudaError, CudaResult};
 use crate::kernel_launch;
 use crate::tensor::CudaTensor;

@@ -470,7 +470,6 @@ impl LRScheduler for OneCycleLR {
         let initial_lr = self.max_lr / self.div_factor;
         let final_lr = initial_lr / self.final_div_factor;
         
-        let pct = self.current_step as f64 / self.total_steps as f64;
         let up_steps = (self.total_steps as f64 * self.pct_start) as usize;
         
         if self.current_step < up_steps {

@@ -4,7 +4,7 @@
 //! subgraphs where every node is element-wise, has the same shape,
 //! and no node has consumers outside the region (except output nodes).
 
-use crate::fusion::ir::{FusionGraph, FusionNode, FusionOp};
+use crate::fusion::ir::FusionGraph;
 
 /// A fusion region: a maximal set of nodes that can be fused into one kernel.
 #[derive(Clone, Debug)]
@@ -119,7 +119,7 @@ impl FusionPartitioner {
     }
 
     /// Compute which nodes are fuseable (element-wise, same shape as neighbors).
-    fn compute_fuseable(graph: &FusionGraph, consumers: &[Vec<usize>]) -> Vec<bool> {
+    fn compute_fuseable(graph: &FusionGraph, _consumers: &[Vec<usize>]) -> Vec<bool> {
         let n = graph.nodes.len();
         let mut fuseable = vec![true; n];
 

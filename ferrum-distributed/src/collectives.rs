@@ -69,6 +69,14 @@ impl SimulatedCollectives {
     pub fn new(rank: usize, world_size: usize) -> Self {
         Self { rank, world_size }
     }
+
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    pub fn world_size(&self) -> usize {
+        self.world_size
+    }
 }
 
 impl Collectives for SimulatedCollectives {

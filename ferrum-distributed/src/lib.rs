@@ -43,7 +43,7 @@ pub use process_group::ProcessGroup;
 #[cfg(feature = "nccl")]
 pub use nccl_backend::NcclBackend;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use std::sync::Arc;
 

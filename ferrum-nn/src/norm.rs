@@ -33,6 +33,10 @@ impl RMSNorm {
 }
 
 impl Module for RMSNorm {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        vec![&mut self.weight]
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         if input.shape().last() != Some(&self.dim) {
             return Err(FerrumError::InvalidShape {
@@ -74,9 +78,10 @@ pub struct LayerNorm {
 impl LayerNorm {
     /// Create a new LayerNorm layer.
     pub fn new(normalized_shape: Vec<usize>, eps: f64) -> Self {
-        // Initialize gamma to ones and beta to zeros
-        let weight = Tensor::ones(normalized_shape.clone(), DType::F32, Device::Cpu);
-        let bias = Tensor::zeros(normalized_shape.clone(), DType::F32, Device::Cpu);
+        // Initialize gamma to ones and beta to zeros. Both are trainable
+        // (without requires_grad the optimizer never updated them).
+        let weight = Tensor::ones(normalized_shape.clone(), DType::F32, Device::Cpu).with_requires_grad(true);
+        let bias = Tensor::zeros(normalized_shape.clone(), DType::F32, Device::Cpu).with_requires_grad(true);
         
         Self {
             normalized_shape,
@@ -84,6 +89,11 @@ impl LayerNorm {
             bias,
             eps,
         }
+    }
+
+    /// The normalized (trailing) shape.
+    pub fn normalized_shape(&self) -> &[usize] {
+        &self.normalized_shape
     }
 
     /// Get the weight parameter.
@@ -104,6 +114,10 @@ impl Default for LayerNorm {
 }
 
 impl Module for LayerNorm {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        vec![&mut self.weight, &mut self.bias]
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         layer_norm(input, &self.weight, &self.bias, self.eps)
     }
@@ -151,8 +165,8 @@ impl BatchNorm1d {
     pub fn with_eps(num_features: usize, eps: f64, momentum: f64) -> Self {
         Self {
             num_features,
-            weight: Tensor::ones([num_features], DType::F32, Device::Cpu),
-            bias: Tensor::zeros([num_features], DType::F32, Device::Cpu),
+            weight: Tensor::ones([num_features], DType::F32, Device::Cpu).with_requires_grad(true),
+            bias: Tensor::zeros([num_features], DType::F32, Device::Cpu).with_requires_grad(true),
             running_mean: Tensor::zeros([num_features], DType::F32, Device::Cpu),
             running_var: Tensor::ones([num_features], DType::F32, Device::Cpu),
             momentum,
@@ -184,6 +198,11 @@ impl BatchNorm1d {
         })
     }
 
+    /// Number of features (channels).
+    pub fn num_features(&self) -> usize {
+        self.num_features
+    }
+
     /// Running mean (shares storage with the layer).
     pub fn running_mean(&self) -> Tensor {
         self.running_mean.clone()
@@ -201,6 +220,11 @@ impl BatchNorm1d {
 }
 
 impl Module for BatchNorm1d {
+    /// Parameters and the running statistics.
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        vec![&mut self.weight, &mut self.bias, &mut self.running_mean, &mut self.running_var]
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         batch_norm(
             input,

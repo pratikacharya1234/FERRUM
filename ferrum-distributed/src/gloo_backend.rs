@@ -20,7 +20,8 @@ use crate::error::{DistributedError, Result};
 pub struct GlooCollectives {
     rank: usize,
     world_size: usize,
-    listener: Option<Arc<Mutex<TcpListener>>>,
+    /// Held so the rendezvous port stays bound for the run.
+    _listener: Option<Arc<Mutex<TcpListener>>>,
     peers: Arc<Mutex<HashMap<usize, TcpStream>>>,
 }
 
@@ -79,7 +80,7 @@ impl GlooCollectives {
         Ok(Self {
             rank,
             world_size,
-            listener: Some(listener),
+            _listener: Some(listener),
             peers: Arc::new(Mutex::new(peers)),
         })
     }
@@ -233,7 +234,7 @@ impl Collectives for GlooCollectives {
             .map_err(|e| DistributedError::CommunicationFailed(e.to_string()))?;
 
         // Phase 1: Reduce-scatter
-        let chunk_size = data.len() / self.world_size;
+        let _chunk_size = data.len() / self.world_size;
         let mut local_reduce = vec![0.0f32; data.len()];
 
         // Initialize with our own data
@@ -300,7 +301,7 @@ impl Collectives for GlooCollectives {
         Ok(())
     }
 
-    fn reduce(&self, tensor: &mut Tensor, dst: usize, op: ReduceOp) -> Result<()> {
+    fn reduce(&self, tensor: &mut Tensor, _dst: usize, op: ReduceOp) -> Result<()> {
         if self.world_size == 1 {
             return Ok(());
         }

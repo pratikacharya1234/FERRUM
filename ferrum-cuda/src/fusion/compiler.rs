@@ -82,7 +82,7 @@ pub struct CompiledKernel {
     /// Function pointer to the kernel.
     pub function: *mut c_void,
     /// The CUDA module (must be kept alive).
-    pub _module: Arc<CudaModule>,
+    _module: Arc<CudaModule>,
     /// Kernel name.
     pub name: String,
     /// Grid dimensions.
@@ -165,6 +165,12 @@ impl NvrtcCompiler {
         graph: &FusionGraph,
         kernel_name: &str,
     ) -> Result<CompiledKernel, FusionError> {
+        if let Some(node) = graph.nodes.iter().find(|n| n.op.is_reduction()) {
+            return Err(FusionError::CompileError(format!(
+                "fusion graph contains reduction {:?}; reductions are not fused",
+                node.op
+            )));
+        }
         let (source, _) = CodeGen::generate(graph, kernel_name);
         self.compile_source(&source, kernel_name)
     }
@@ -291,9 +297,7 @@ impl NvrtcCompiler {
                     resolve_nvrtc_symbol("nvrtcDestroyProgram").unwrap();
                 (destroy_fn)(&mut prog);
 
-                return Err(FusionError::CompileError(
-                    String::from_utf8_lossy(&log).to_string(),
-                ));
+                return Err(FusionError::CompileError(nvrtc_log_text(&log)));
             }
 
             // Get PTX
@@ -371,6 +375,14 @@ impl NvrtcCompiler {
 /// (which `init_cuda` keeps loaded), nothing else holds libnvrtc open,
 /// so closing it here would unmap the library and turn the first call
 /// through a resolved function pointer into a segfault.
+/// An NVRTC program log as text. `nvrtcGetProgramLogSize` counts the
+/// terminating NUL; left in, it ended up in error messages and test output
+/// (bash then warned "ignored null byte in input" when capturing it).
+pub(crate) fn nvrtc_log_text(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).trim_end().to_string()
+}
+
 pub(crate) fn resolve_nvrtc_symbol<T>(name: &str) -> CudaResult<T> {
     let c_name = CString::new(name).unwrap();
 
@@ -420,6 +432,15 @@ fn blake3_hash(data: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nvrtc_log_text_drops_the_nul_terminator() {
+        let log = b"fused_kernel(12): error: redeclared\n\0";
+        let text = super::nvrtc_log_text(log);
+        assert_eq!(text, "fused_kernel(12): error: redeclared");
+        assert!(!text.contains('\0'));
+        assert_eq!(super::nvrtc_log_text(b""), "");
+    }
+
     use super::*;
 
     #[test]

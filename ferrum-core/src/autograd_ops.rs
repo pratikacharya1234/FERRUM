@@ -660,11 +660,8 @@ impl BackwardFn for ReLUBackward {
     fn name(&self) -> &'static str { "relu_backward" }
     
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
-        let input = &saved[0];
-        // Create mask: 1 where input > 0, 0 elsewhere
-        let mask = create_positive_mask(input)?;
-        let grad = grad_output.mul(&mask)?;
-        Ok(vec![Some(grad)])
+        // grad where input > 0, else 0 (one kernel on CUDA).
+        Ok(vec![Some(saved[0].relu_backward(grad_output)?)])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
@@ -763,11 +760,30 @@ pub fn elementwise_f32(
     derivative: impl FnOnce() -> Vec<f32>,
 ) -> Result<Tensor> {
     let shape = input.shape().to_vec();
-    let out = Tensor::from_slice(&values, shape.clone(), input.device())?;
-    if !(is_autograd_enabled() && input.requires_grad()) {
+    let device = input.device();
+    let out = Tensor::from_slice(&values, shape.clone(), device)?;
+    record_elementwise(op, input, out, || Tensor::from_slice(&derivative(), shape, device))
+}
+
+/// Whether an op on `input` must be recorded on the tape.
+pub fn needs_grad(input: &Tensor) -> bool {
+    is_autograd_enabled() && input.requires_grad()
+}
+
+/// Record `out`, an elementwise function of `input` computed anywhere (a
+/// host loop or a device kernel), with [`ElementwiseBackward`].
+/// `derivative` gives `d out / d input` (same shape, on `input`'s device)
+/// and is only called when the op is recorded.
+pub fn record_elementwise(
+    op: &'static str,
+    input: &Tensor,
+    out: Tensor,
+    derivative: impl FnOnce() -> Result<Tensor>,
+) -> Result<Tensor> {
+    if !needs_grad(input) {
         return Ok(out);
     }
-    let deriv = Tensor::from_slice(&derivative(), shape, input.device())?;
+    let deriv = derivative()?;
     let out = out.into_op_output();
     record_operation(
         Box::new(ElementwiseBackward { op }),
@@ -867,6 +883,10 @@ pub struct EmbeddingBackward {
     pub num_embeddings: usize,
     pub embedding_dim: usize,
     pub padding_idx: Option<usize>,
+    /// The same indices as an I64 tensor on the GPU, when the lookup ran
+    /// there: the gradient is then scattered by a kernel and `indices` is
+    /// empty.
+    pub device_indices: Option<Tensor>,
 }
 
 impl EmbeddingBackward {
@@ -890,6 +910,10 @@ impl BackwardFn for EmbeddingBackward {
     fn name(&self) -> &'static str { "embedding_backward" }
 
     fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        if let Some(idx) = &self.device_indices {
+            let grad = Tensor::cuda_embedding_backward(grad_output, idx, self.num_embeddings, self.padding_idx)?;
+            return Ok(vec![Some(grad)]);
+        }
         let shape = [self.num_embeddings, self.embedding_dim];
         let grad = match grad_output.dtype() {
             crate::DType::F32 => {
@@ -930,6 +954,36 @@ pub fn record_embedding(
             num_embeddings: shape[0],
             embedding_dim: shape[1],
             padding_idx,
+            device_indices: None,
+        }),
+        &[weight],
+        out.autograd_id(),
+        vec![],
+    );
+    Ok(out)
+}
+
+/// Record an embedding lookup that ran on the GPU: `indices` is the I64
+/// index tensor on the weight's device, and the backward scatters on the
+/// device too.
+pub fn record_embedding_on_device(
+    weight: &Tensor,
+    out: Tensor,
+    indices: Tensor,
+    padding_idx: Option<usize>,
+) -> Result<Tensor> {
+    if !needs_grad(weight) {
+        return Ok(out);
+    }
+    let shape = weight.shape();
+    let out = out.into_op_output();
+    record_operation(
+        Box::new(EmbeddingBackward {
+            indices: Arc::new(Vec::new()),
+            num_embeddings: shape[0],
+            embedding_dim: shape[1],
+            padding_idx,
+            device_indices: Some(indices),
         }),
         &[weight],
         out.autograd_id(),
@@ -1024,6 +1078,10 @@ fn sum_along_axis(tensor: &Tensor, axis: usize) -> Result<Tensor> {
         // Handle edge case of empty dimensions
         return tensor.reshape(new_shape);
     }
+    if tensor.device().is_cuda() {
+        // Stay on the device (reduce_dim kernel) instead of the host loop below.
+        return tensor.sum_dim(axis as i64, true);
+    }
     
     match tensor.dtype() {
         DType::F32 => {
@@ -1068,27 +1126,5 @@ fn sum_along_axis(tensor: &Tensor, axis: usize) -> Result<Tensor> {
                 dtype: tensor.dtype(),
             })
         }
-    }
-}
-
-/// Create a mask tensor with 1 where input > 0, 0 elsewhere.
-fn create_positive_mask(input: &Tensor) -> Result<Tensor> {
-    use crate::dtype::DType;
-    
-    match input.dtype() {
-        DType::F32 => {
-            let data = input.to_vec::<f32>()?;
-            let mask: Vec<f32> = data.iter().map(|&x| if x > 0.0 { 1.0 } else { 0.0 }).collect();
-            Tensor::from_slice(&mask, input.shape(), input.device())
-        }
-        DType::F64 => {
-            let data = input.to_vec::<f64>()?;
-            let mask: Vec<f64> = data.iter().map(|&x| if x > 0.0 { 1.0 } else { 0.0 }).collect();
-            Tensor::from_slice(&mask, input.shape(), input.device())
-        }
-        dtype => Err(crate::error::FerrumError::UnsupportedDType {
-            operation: "relu_backward",
-            dtype,
-        }),
     }
 }

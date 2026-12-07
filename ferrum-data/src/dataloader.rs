@@ -192,8 +192,6 @@ impl<D: Dataset, B> CollatedDataLoader<D, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dataset::TensorDataset;
-    use ferrum_core::{DType, Device, Tensor};
 
     struct SimpleDataset {
         data: Vec<i32>,

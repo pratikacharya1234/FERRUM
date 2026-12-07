@@ -40,3 +40,22 @@ pub mod prelude {
 }
 
 pub use prelude::*;
+
+/// A parameter's gradient must be on the parameter's device: the update
+/// combines the two, and a mismatch would otherwise surface as an opaque
+/// error from deep inside the step.
+pub(crate) fn check_grad_device(opt: &str, i: usize, param: &ferrum_core::Tensor) -> ferrum_core::Result<()> {
+    if let Some(g) = param.grad() {
+        if g.device() != param.device() {
+            return Err(ferrum_core::FerrumError::InvalidShape {
+                message: format!(
+                    "{opt}: parameter {i} (shape {:?}) is on {:?} but its gradient is on {:?}",
+                    param.shape(),
+                    param.device(),
+                    g.device()
+                ),
+            });
+        }
+    }
+    Ok(())
+}

@@ -327,12 +327,6 @@ impl Element for u8 {
 }
 
 // Note: bool doesn't implement Pod, so we use a wrapper type internally
-// The BoolWrapper provides a Pod-safe representation of bool
-#[derive(Clone, Copy, Default, Debug)]
-#[repr(transparent)]
-struct BoolWrapper(u8);
-unsafe impl bytemuck::Zeroable for BoolWrapper {}
-unsafe impl bytemuck::Pod for BoolWrapper {}
 
 impl Element for bool {
     const DTYPE: DType = DType::Bool;

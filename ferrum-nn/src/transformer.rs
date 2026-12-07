@@ -227,6 +227,13 @@ impl MultiHeadAttention {
 }
 
 impl Module for MultiHeadAttention {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        [&mut self.q_proj, &mut self.k_proj, &mut self.v_proj, &mut self.out_proj]
+            .into_iter()
+            .flat_map(|l| l.tensors_mut())
+            .collect()
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         self.forward_attn(input, input, input, None)
     }
@@ -270,6 +277,15 @@ impl TransformerEncoderLayer {
 }
 
 impl Module for TransformerEncoderLayer {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut t = self.self_attn.tensors_mut();
+        t.extend(self.linear1.tensors_mut());
+        t.extend(self.linear2.tensors_mut());
+        t.extend(self.norm1.tensors_mut());
+        t.extend(self.norm2.tensors_mut());
+        t
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         // Self attention with residual
         let attn_out = self.self_attn.forward(input)?;
@@ -317,9 +333,18 @@ impl LayerNorm {
             eps: 1e-5,
         }
     }
+
+    /// Size of the normalized (last) dimension.
+    pub fn normalized_shape(&self) -> usize {
+        self.normalized_shape
+    }
 }
 
 impl Module for LayerNorm {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        vec![&mut self.weight, &mut self.bias]
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         // Per-row normalization lives in the functional API, which is differentiable.
         crate::norm::layer_norm(input, &self.weight, &self.bias, self.eps as f64)
@@ -358,6 +383,11 @@ impl PositionalEncoding {
 }
 
 impl Module for PositionalEncoding {
+    /// The encoding table (a buffer, not a parameter).
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        vec![&mut self.encoding]
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let shape = input.shape();
         let seq_len = shape[1];
@@ -454,6 +484,13 @@ impl RotaryEmbedding {
             r[j * dim + j + half] = 1.0; // out[j + half] = x[j]
         }
         Ok(Self { dim, base, rotate: Tensor::from_slice(&r, [dim, dim], Device::Cpu)? })
+    }
+
+    /// Move the rotation matrix to `device`. `apply` builds its tables on
+    /// the input's device, so this only saves the upload per call.
+    pub fn to_device(&mut self, device: Device) -> Result<()> {
+        self.rotate = crate::module::move_tensor(&self.rotate, device)?;
+        Ok(())
     }
 
     /// `(cos, sin)`, each `[seq_len, dim]`, for positions `0..seq_len`, on the CPU.
@@ -555,6 +592,16 @@ impl CausalSelfAttention {
 }
 
 impl Module for CausalSelfAttention {
+    /// The four projections and the RoPE rotation matrix (a buffer).
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut t: Vec<&mut Tensor> = [&mut self.wq, &mut self.wk, &mut self.wv, &mut self.wo]
+            .into_iter()
+            .flat_map(|l| l.tensors_mut())
+            .collect();
+        t.push(&mut self.rope.rotate);
+        t
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let s = x.shape().to_vec();
         if s.len() != 3 {
@@ -605,6 +652,13 @@ impl SwiGLU {
 }
 
 impl Module for SwiGLU {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        [&mut self.w_gate, &mut self.w_up, &mut self.w_down]
+            .into_iter()
+            .flat_map(|l| l.tensors_mut())
+            .collect()
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let gate = crate::activation::silu(&self.w_gate.forward(x)?)?;
         self.w_down.forward(&gate.mul(&self.w_up.forward(x)?)?)

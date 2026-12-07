@@ -96,19 +96,6 @@ impl Linear {
         })
     }
 
-    /// Move the layer's parameters to a device.
-    ///
-    /// Call before handing `parameters()` to an optimizer — the optimizer
-    /// shares storage with the tensors it is given, so parameters moved
-    /// afterwards would leave the optimizer updating the old copies.
-    pub fn to_device(&mut self, device: Device) -> Result<()> {
-        self.weight = self.weight.to_device(device)?;
-        if let Some(bias) = self.bias.take() {
-            self.bias = Some(bias.to_device(device)?);
-        }
-        Ok(())
-    }
-
     /// Get input features.
     pub fn in_features(&self) -> usize {
         self.in_features
@@ -121,6 +108,12 @@ impl Linear {
 }
 
 impl Module for Linear {
+    fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut t = vec![&mut self.weight];
+        t.extend(self.bias.as_mut());
+        t
+    }
+
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         // input: [..., in_features] (any leading dims, e.g. [batch, seq, in])
         // weight: [in_features, out_features]

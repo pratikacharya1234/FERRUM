@@ -55,7 +55,7 @@ impl MemoryPlanner {
         tensor_sizes: &[usize],
         birth_ops: &[usize],
         death_ops: &[usize],
-        num_ops: usize,
+        _num_ops: usize,
     ) -> MemoryPlan {
         let n_tensors = tensor_sizes.len();
         assert_eq!(n_tensors, birth_ops.len());
@@ -258,11 +258,6 @@ mod tests {
 
     #[test]
     fn test_arena_alloc() {
-        // Arena test doesn't need actual GPU memory
-        // Just test the offset math
-        let base = 0x1000u64;
-        let size = 1024 * 1024; // 1MB
-
         // We can't actually allocate GPU memory in a unit test,
         // so just test the alignment logic
         let aligned = (100 + 255) & !255;

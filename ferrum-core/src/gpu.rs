@@ -53,6 +53,15 @@ pub enum GpuScalarOp {
     Pow = 4,
 }
 
+/// Activations with a fused derivative (match the CUDA kernel's switch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum GpuActivation {
+    /// Exact (erf) GELU.
+    Gelu = 0,
+    Silu = 1,
+}
+
 /// Compute backend for `Device::Cuda` tensors.
 pub trait GpuBackend: Send + Sync {
     /// Row-major matmul: `c[m,n] = a[m,k] @ b[k,n]`, all contiguous.
@@ -115,6 +124,56 @@ pub trait GpuBackend: Send + Sync {
         dims: &[usize],
         src_strides: &[usize],
     ) -> Result<(), String>;
+
+    /// Softmax (or log-softmax when `log`) along the middle axis of a
+    /// contiguous `[outer, dim, inner]` input.
+    fn softmax_f32(
+        &self,
+        input: u64,
+        out: u64,
+        outer: usize,
+        dim: usize,
+        inner: usize,
+        log: bool,
+    ) -> Result<(), String>;
+
+    /// `op` over `n` contiguous elements into `out`, and its local
+    /// derivative into `deriv` unless `deriv` is 0.
+    fn activation_f32(&self, input: u64, out: u64, deriv: u64, n: usize, op: GpuActivation) -> Result<(), String>;
+
+    /// ReLU backward over `n` contiguous elements: `out = x > 0 ? grad : 0`.
+    fn relu_backward_f32(&self, x: u64, grad: u64, out: u64, n: usize) -> Result<(), String>;
+
+    /// Embedding lookup: `out[r, :] = weight[idx[r], :]` for `rows` I64
+    /// indices into a contiguous `[num, dim]` weight. An index outside
+    /// `0..num` writes a zero row and, unless `status` is 0, sets the u32 at
+    /// `status` to 1.
+    #[allow(clippy::too_many_arguments)]
+    fn embedding_f32(
+        &self,
+        weight: u64,
+        idx: u64,
+        out: u64,
+        rows: usize,
+        num: usize,
+        dim: usize,
+        status: u64,
+    ) -> Result<(), String>;
+
+    /// Embedding weight gradient: `out` (`[num, dim]`) is overwritten with
+    /// the `[rows, dim]` gradient scatter-added by index. The `padding` row
+    /// (if any) and out-of-range indices get no gradient.
+    #[allow(clippy::too_many_arguments)]
+    fn embedding_backward_f32(
+        &self,
+        grad: u64,
+        idx: u64,
+        out: u64,
+        rows: usize,
+        num: usize,
+        dim: usize,
+        padding: Option<usize>,
+    ) -> Result<(), String>;
 }
 
 static GPU_BACKEND: OnceLock<Box<dyn GpuBackend>> = OnceLock::new();
@@ -128,6 +187,24 @@ pub fn register_gpu_backend(backend: Box<dyn GpuBackend>) -> bool {
 /// The registered GPU backend, if any.
 pub fn backend() -> Option<&'static dyn GpuBackend> {
     GPU_BACKEND.get().map(|b| b.as_ref())
+}
+
+static D2H_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static D2H_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count one device-to-host copy of `bytes` (called by `Storage::copy_to_host`).
+pub(crate) fn note_device_to_host(bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    D2H_COPIES.fetch_add(1, Relaxed);
+    D2H_BYTES.fetch_add(bytes as u64, Relaxed);
+}
+
+/// `(copies, bytes)` read from CUDA memory to the host so far, process-wide.
+/// Take the difference around an op to see whether it left the device:
+/// `gpu_smoke` does this to check that GPU ops make no host round trip.
+pub fn device_to_host_transfers() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (D2H_COPIES.load(Relaxed), D2H_BYTES.load(Relaxed))
 }
 
 /// True once a GPU compute backend has been registered.
