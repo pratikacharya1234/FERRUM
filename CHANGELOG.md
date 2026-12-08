@@ -12,11 +12,17 @@ Measurement only; no kernel changed.
   `ferrum_core::gpu::phase_scope` / `layer_scope`. The autograd graph keeps
   each op's layer for its backward. `gpu_profile` prints the top 15 ops by
   launch count and by GPU time, launches by phase and layer, and a
-  `PROFILE_OPS` line; `colab_gpu_check.sh` checks that the groups sum to the
-  launch counter.
-- A batch-16 step makes 1,598 kernel launches, plus one per parameter (48)
-  when gradient clipping scales the gradients. The 1,612 in the 0.5.1 GPU
-  logs is a 20-step average (1612.4: 6 of 20 steps clipped).
+  `PROFILE_OPS` line. Attribution is off by default and off for the timed
+  steps: scopes, layer capture and `record_op` then only check a flag.
+- `colab_gpu_check.sh` profiles one step at batch 16 and at batch 256, each
+  with its own tables and `PROFILE_OPS` line, and checks at both sizes that
+  the groups sum to the launch counter. The batch sweep runs `gpu_profile
+  --no-ops`.
+- Correction to 0.5.1: a step does not make a fixed 1,612 kernel launches.
+  It makes **1,598 without gradient clipping and 1,646 with it** (clipping
+  scales the 48 parameter gradients, one launch each). The 1,612 in the
+  0.5.1 notes and GPU logs is the **average over the 20 measured steps**
+  (1612.4: 6 of 20 steps clipped).
 - `colab_gpu_check.sh`: a TF32 check skipped on a GPU below compute
   capability 8.0 is NA (not applicable) and no longer makes the RESULT
   NOT PASSED; it reads `ALL APPLICABLE CHECKS PASSED (N not applicable on

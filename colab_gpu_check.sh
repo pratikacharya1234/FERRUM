@@ -387,36 +387,41 @@ if common:
 PYEOF
 fi
 
-# ── 8. Profile one training step ──────────────────────────────────────
-section "Profile: one train_shakespeare step on GPU (batch 16)"
-# Counts per step (kernel launches, cuBLAS calls, cuMemAlloc/cuMemFree, copies
-# and bytes, syncs) from ferrum_core::gpu::stats; then the same steps with a
-# device sync around every call, to split the time into cuBLAS, NVRTC
-# kernels, copies, alloc/free and host; then per-op attribution of the same
-# profiled steps: top 15 ops by launch count and by GPU time, launches per
-# phase (forward, backward, optimizer) and layer type, and a PROFILE_OPS line.
-# The groups must sum to the launch counter.
-if [ "$BUILT" != 1 ]; then
-    record SKIP "profile one step" "build failed"
-elif [ "$SHAKES_OK" != 1 ]; then
-    record FAIL "profile one step" "no Tiny Shakespeare at $SHAKES"
-else
-    run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch 16 --warmup 5 --steps 20 --profile
+# ── 8. Profile one training step, batch 16 and batch 256 ──────────────
+section "Profile: one train_shakespeare step on GPU (batch 16 and 256)"
+# Per batch size: counts per step (kernel launches, cuBLAS calls,
+# cuMemAlloc/cuMemFree, copies and bytes, syncs) from ferrum_core::gpu::stats;
+# then the same steps with a device sync around every call, to split the time
+# into cuBLAS, NVRTC kernels, copies, alloc/free and host; then per-op
+# attribution of those profiled steps: top 15 ops by launch count and by GPU
+# time, launches per phase (forward, backward, optimizer) and layer type, and
+# a PROFILE_OPS line. At each batch size the groups must sum to the launch
+# counter.
+for B in 16 256; do
+    echo; echo "---- gpu_profile --profile, batch $B ----"
+    if [ "$BUILT" != 1 ]; then
+        record SKIP "profile one step batch $B" "build failed"; continue
+    elif [ "$SHAKES_OK" != 1 ]; then
+        record FAIL "profile one step batch $B" "no Tiny Shakespeare at $SHAKES"; continue
+    fi
+    run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20 --profile
     echo "$out"
     line="$(echo "$out" | grep -E '^PROFILE ' | tail -1)"
     ops="$(echo "$out" | grep -E '^PROFILE_OPS ' | tail -1)"
     pf() { echo "$line" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
     po() { echo "$ops" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
     if [ $rc -ne 0 ] || [ -z "$line" ]; then
-        record FAIL "profile one step" "exit $rc"
+        record FAIL "profile one step batch $B" "exit $rc"
     elif [ -z "$ops" ]; then
-        record FAIL "profile one step" "no PROFILE_OPS line"
+        record FAIL "profile one step batch $B" "no PROFILE_OPS line"
+    elif [ "$(po batch)" != "$B" ]; then
+        record FAIL "profile one step batch $B" "PROFILE_OPS is for batch $(po batch)"
     elif [ "$(po launches)" != "$(po attributed)" ]; then
-        record FAIL "profile one step" "per-op groups sum to $(po attributed) launches/step, counter says $(po launches)"
+        record FAIL "profile one step batch $B" "per-op groups sum to $(po attributed) launches/step, counter says $(po launches)"
     else
-        record PASS "profile one step" "$(pf step_ms) ms/step; $(pf launches) launches, $(pf cublas) cuBLAS, $(pf alloc) cuMemAlloc, $(pf free) cuMemFree, $(pf h2d)+$(pf d2h) H2D+D2H copies, $(pf syncs) syncs; top ms $(po top_ms | cut -d, -f1-3)"
+        record PASS "profile one step batch $B" "$(pf step_ms) ms/step; $(pf launches) launches, $(pf cublas) cuBLAS, $(pf alloc) cuMemAlloc, $(pf free) cuMemFree, $(pf h2d)+$(pf d2h) H2D+D2H copies, $(pf syncs) syncs; top ms $(po top_ms | cut -d, -f1-3)"
     fi
-fi
+done
 
 # ── 9. Batch sweep: fixed per-step cost or per-token cost? ────────────
 section "Batch sweep: tokens/s at batch 16, 64, 256 (seq 128), FERRUM and PyTorch"
@@ -428,7 +433,7 @@ if [ "$BUILT" != 1 ] || [ "$SHAKES_OK" != 1 ]; then
 else
     sweep_ok=1
     for B in 16 64 256; do
-        run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20
+        run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20 --no-ops
         echo "$out" | grep -E '^(step time|PROFILE )'
         fl="$(echo "$out" | grep -E '^PROFILE ' | tail -1)"
         [ $rc -eq 0 ] && [ -n "$fl" ] || { echo "FERRUM batch $B: exit $rc"; sweep_ok=0; }

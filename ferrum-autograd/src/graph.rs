@@ -77,7 +77,7 @@ impl Node {
             saved_tensors,
             input_tensors: Vec::new(),
             input_node_ids: Vec::new(),
-            scope: ferrum_core::gpu::current_layer(),
+            scope: if ferrum_core::gpu::op_attribution() { ferrum_core::gpu::current_layer() } else { "" },
         }
     }
 

@@ -358,6 +358,9 @@ static OP_STATS: Mutex<BTreeMap<OpKey, OpCount>> = Mutex::new(BTreeMap::new());
 
 /// Turn per-op attribution on or off (off by default). Costs a lock per
 /// kernel launch while on; counts and timings of [`stats`] are unaffected.
+/// While off, `record_op`, `phase_scope`, `layer_scope` and the autograd
+/// graph's layer capture each do one relaxed load of this flag and nothing
+/// else. Turn it on between steps: scopes opened while it was off stay inert.
 pub fn set_op_attribution(on: bool) {
     ATTRIBUTION.store(on, Relaxed);
 }
@@ -395,29 +398,39 @@ pub fn reset_op_stats() {
     OP_STATS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-/// Restores the previous phase or layer when dropped.
+/// Restores the previous phase or layer when dropped. Inert (sets and
+/// restores nothing) when made while op attribution was off.
 #[must_use = "the scope ends when the guard is dropped"]
 pub struct ScopeGuard {
-    layer: bool,
-    prev: &'static str,
+    /// `(is_layer, previous value)`, or `None` when inert.
+    saved: Option<(bool, &'static str)>,
 }
 
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
-        let slot = if self.layer { &LAYER } else { &PHASE };
-        slot.with(|c| c.set(self.prev));
+        if let Some((layer, prev)) = self.saved {
+            let slot = if layer { &LAYER } else { &PHASE };
+            slot.with(|c| c.set(prev));
+        }
     }
 }
 
 /// Attribute calls on this thread to training-step phase `name` until the
-/// guard is dropped.
+/// guard is dropped. With op attribution off this only checks the flag.
 pub fn phase_scope(name: &'static str) -> ScopeGuard {
-    ScopeGuard { layer: false, prev: PHASE.with(|c| c.replace(name)) }
+    if !op_attribution() {
+        return ScopeGuard { saved: None };
+    }
+    ScopeGuard { saved: Some((false, PHASE.with(|c| c.replace(name)))) }
 }
 
-/// Attribute calls on this thread to layer `name` until the guard is dropped.
+/// Attribute calls on this thread to layer `name` until the guard is
+/// dropped. With op attribution off this only checks the flag.
 pub fn layer_scope(name: &'static str) -> ScopeGuard {
-    ScopeGuard { layer: true, prev: LAYER.with(|c| c.replace(name)) }
+    if !op_attribution() {
+        return ScopeGuard { saved: None };
+    }
+    ScopeGuard { saved: Some((true, LAYER.with(|c| c.replace(name)))) }
 }
 
 /// The current phase (`""` outside any [`phase_scope`]).
@@ -544,5 +557,22 @@ mod attribution_tests {
         set_op_attribution(false);
         record_op(GpuEvent::Launch, "attr_test_off", 0, || ());
         assert!(!op_stats().keys().any(|k| k.op == "attr_test_off"));
+    }
+
+    #[test]
+    fn scopes_are_inert_with_attribution_off() {
+        // Runs on its own thread: the flag is process-wide, the scopes are
+        // per thread, and the other test turns the flag on and off.
+        std::thread::spawn(|| {
+            if op_attribution() {
+                return; // the other test is running; nothing to check here
+            }
+            let _p = phase_scope("p");
+            let _l = layer_scope("l");
+            assert_eq!(current_phase(), "");
+            assert_eq!(current_layer(), "");
+        })
+        .join()
+        .unwrap();
     }
 }

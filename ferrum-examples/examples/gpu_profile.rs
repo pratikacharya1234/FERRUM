@@ -37,7 +37,8 @@
 //!
 //!     PROFILE_OPS steps=.. launches=.. attributed=.. top_launches=op:n,.. top_ms=op:ms,.. phase=.. layer=..
 //!
-//! `--top N` changes 15.
+//! `--top N` changes 15; `--no-ops` skips the attribution steps. The
+//! steps before them, which give `step_ms`, run with attribution off.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -57,6 +58,7 @@ struct Args {
     steps: usize,
     profile: bool,
     top: usize,
+    ops: bool,
 }
 
 fn parse_args() -> Args {
@@ -69,6 +71,7 @@ fn parse_args() -> Args {
         steps: 20,
         profile: false,
         top: 15,
+        ops: true,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -88,6 +91,7 @@ fn parse_args() -> Args {
             "--steps" => a.steps = v().parse().expect("--steps"),
             "--profile" => a.profile = true,
             "--top" => a.top = v().parse().expect("--top"),
+            "--no-ops" => a.ops = false,
             o => panic!("unknown argument {o}"),
         }
     }
@@ -134,7 +138,8 @@ fn main() -> ferrum::core::Result<()> {
         trainer.train_step()?;
     }
 
-    // Untimed by the profiler: the speed of a normal step.
+    // Untimed by the profiler, attribution off: the speed of a normal step.
+    assert!(!gpu::op_attribution(), "op attribution must be off for the timed steps");
     let before = gpu::stats();
     let start = Instant::now();
     let mut last_loss = f64::NAN;
@@ -180,7 +185,7 @@ fn main() -> ferrum::core::Result<()> {
     // Attribution runs: the profiled steps (counts and times), or the same
     // number of plain steps (counts only).
     gpu::reset_op_stats();
-    gpu::set_op_attribution(true);
+    gpu::set_op_attribution(a.ops);
     let launches_before = gpu::stats().count(GpuEvent::Launch);
     // Launches of each step: gradient clipping adds one launch per
     // parameter on the steps where the norm exceeds the limit.
@@ -219,7 +224,7 @@ fn main() -> ferrum::core::Result<()> {
             ms(GpuEvent::Cublas),
             ms(GpuEvent::Launch)
         );
-    } else {
+    } else if a.ops {
         for _ in 0..a.steps {
             let l0 = gpu::stats().count(GpuEvent::Launch);
             trainer.train_step()?;
@@ -228,7 +233,12 @@ fn main() -> ferrum::core::Result<()> {
     }
     gpu::set_op_attribution(false);
     let launches = gpu::stats().count(GpuEvent::Launch) - launches_before;
+    if !a.ops {
+        println!("\n{line}");
+        return Ok(());
+    }
     let ops_line = report_ops(&gpu::op_stats(), launches, a.steps, a.top, a.profile);
+    let ops_line = ops_line.replacen("PROFILE_OPS ", &format!("PROFILE_OPS device={:?} batch={} seq={} ", a.device, a.batch, a.seq), 1);
     let mut hist: BTreeMap<u64, usize> = BTreeMap::new();
     for l in &step_launches {
         *hist.entry(*l).or_default() += 1;

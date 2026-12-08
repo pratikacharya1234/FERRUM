@@ -23,7 +23,7 @@ What it runs, in order:
    191–200 to `LM_MAX_LOSS` or below (set in the script, with the CPU value
    it was derived from). The log prints tokens/s for both and the per-step
    loss difference.
-8. `gpu_profile --profile` at batch 16: per training step, kernel launches,
+8. `gpu_profile --profile` at batch 16 and at batch 256: per training step, kernel launches,
    cuBLAS calls, `cuMemAlloc`/`cuMemFree` calls, copies and bytes each way,
    syncs, and the time spent in cuBLAS, NVRTC kernels, copies, alloc/free and
    host. Timing syncs the device around every call, so that step is slower
