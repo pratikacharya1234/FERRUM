@@ -925,7 +925,7 @@ fn main() -> Result<()> {
         }
         Ok(seen.join("; "))
     });
-    h.check_ok("broadcast and transposed ops keep the strided kernel", || {
+    h.check_ok("broadcast and transposed ops stay off the flat kernel", || {
         if !gpu.is_cuda() {
             return Ok("self-test: no GPU launches to count".into());
         }
@@ -934,16 +934,16 @@ fn main() -> Result<()> {
         let sq = Tensor::from_slice(&det(16, 84), [4, 4], gpu)?;
         let sq2 = Tensor::from_slice(&det(16, 85), [4, 4], gpu)?;
         let cases: [(&str, Box<dyn Fn() -> Result<Tensor>>, &str); 3] = [
-            ("[4,3] mul [3]", Box::new(|| x.mul(&bias)), "mul"),
-            ("[3,4] t() sub [3,4]", Box::new(|| x.t()?.sub(&x.t()?.contiguous()?)), "sub"),
-            ("[4,4] add_inplace [4,4] t()", Box::new(|| sq.add_inplace(&sq2.t()?).map(|_| sq.clone())), "add"),
+            ("[4,3] mul [3]", Box::new(|| x.mul(&bias)), "mul_row"),
+            ("[3,4] t() sub [3,4]", Box::new(|| x.t()?.sub(&x.t()?.contiguous()?)), "sub_nd"),
+            ("[4,4] add_inplace [4,4] t()", Box::new(|| sq.add_inplace(&sq2.t()?).map(|_| sq.clone())), "add_nd"),
         ];
         let mut seen = Vec::new();
         for (what, f, want) in cases {
             let l = launches_of(&*f)?;
-            let strided = l.iter().filter(|(n, _, _)| n == want).map(|c| c.2).sum::<u64>();
+            let path = l.iter().filter(|(n, _, _)| n == want).map(|c| c.2).sum::<u64>();
             let flat = l.iter().filter(|(n, _, _)| n.ends_with("_flat")).map(|c| c.2).sum::<u64>();
-            if strided != 1 || flat != 0 {
+            if path != 1 || flat != 0 {
                 return Err(FerrumError::InternalError { message: format!("{what}: launches {l:?}, want one {want} and no _flat") });
             }
             seen.push(format!("{what} -> {want}"));
@@ -1503,7 +1503,9 @@ fn main() -> Result<()> {
         let count = |op: &str| -> u64 {
             gpu::op_stats().iter().filter(|(k, _)| k.event == gpu::GpuEvent::Launch && k.op == op).map(|(_, c)| c.count).sum()
         };
-        let (fused, sum_dim, sub) = (count("softmax_backward"), count("sum_dim"), count("sub"));
+        // Every subtract kernel: sub (old strided), sub_flat, sub_row, sub_col, sub_nd.
+        let sub: u64 = ["sub", "sub_flat", "sub_row", "sub_col", "sub_nd"].iter().map(|n| count(n)).sum();
+        let (fused, sum_dim) = (count("softmax_backward"), count("sum_dim"));
         if fused == 1 && sum_dim == 0 && sub == 0 {
             Ok("1 softmax_backward launch, 0 sum_dim, 0 sub".into())
         } else {
