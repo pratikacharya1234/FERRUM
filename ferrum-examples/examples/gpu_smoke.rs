@@ -87,6 +87,39 @@ impl Harness {
         }
     }
 
+    /// Bit-for-bit comparison (any NaN matches any NaN; the sign of zero
+    /// and of infinity counts), for ops IEEE 754 rounds the same way on
+    /// both devices.
+    fn compare_exact(&mut self, name: &str, cpu: &Tensor, gpu: &Tensor) {
+        let (c, g) = match (cpu.to_vec::<f32>(), gpu.to_vec::<f32>()) {
+            (Ok(c), Ok(g)) => (c, g),
+            (Err(e), _) => return self.fail(name, &format!("CPU read failed: {e}")),
+            (_, Err(e)) => return self.fail(name, &format!("GPU read failed: {e}")),
+        };
+        if c.len() != g.len() {
+            return self.fail(name, &format!("length {} vs {}", c.len(), g.len()));
+        }
+        let same = |a: f32, b: f32| (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits();
+        let bad: Vec<usize> = (0..c.len()).filter(|&i| !same(c[i], g[i])).collect();
+        if bad.is_empty() {
+            println!("ok   {name} (exact, {} elements)", c.len());
+            self.passes += 1;
+        } else {
+            self.fail(name, &format!("{} of {} elements differ (want bit-exact)", bad.len(), c.len()));
+            for &i in bad.iter().take(4) {
+                println!("  [{i}] cpu {:e} gpu {:e}", c[i], g[i]);
+            }
+        }
+    }
+
+    fn check_exact(&mut self, name: &str, f: impl FnOnce() -> Result<(Tensor, Tensor)>) {
+        match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(Ok((c, g))) => self.compare_exact(name, &c, &g),
+            Ok(Err(e)) => self.fail(name, &format!("error: {e}")),
+            Err(p) => self.fail(name, &format!("panic: {}", panic_message(&*p))),
+        }
+    }
+
     /// One check: `f` returns (CPU result, GPU result).
     fn check(&mut self, name: &str, f: impl FnOnce() -> Result<(Tensor, Tensor)>) {
         self.check_tol(name, TOL, f)
@@ -130,6 +163,46 @@ impl Harness {
             self.fail(name, &why);
         }
     }
+}
+
+/// The four element-wise binary ops of the flat (contiguous same-shape)
+/// kernel, by name.
+const FLAT_OPS: [&str; 4] = ["add", "sub", "mul", "div"];
+
+fn binary(op: &str, x: &Tensor, y: &Tensor) -> Result<Tensor> {
+    match op {
+        "add" => x.add(y),
+        "sub" => x.sub(y),
+        "mul" => x.mul(y),
+        "div" => x.div(y),
+        _ => unreachable!("binary op {op}"),
+    }
+}
+
+/// `data` as a 1-D tensor on `dev` that starts one element into a larger
+/// buffer: on the GPU its address is 4 mod 16, so the flat kernel cannot
+/// use float4 for it.
+fn offset_by_one(data: &[f32], dev: Device) -> Result<Tensor> {
+    let mut v = Vec::with_capacity(data.len() + 1);
+    v.push(0.0f32);
+    v.extend_from_slice(data);
+    Tensor::from_slice(&v, [v.len()], dev)?.narrow(0, 1, data.len())
+}
+
+/// Run `f` with op attribution on; returns the kernel launches it made as
+/// `(op, flags, calls)`.
+fn launches_of<T>(f: impl FnOnce() -> Result<T>) -> Result<Vec<(String, String, u64)>> {
+    use ferrum::core::gpu;
+    gpu::reset_op_stats();
+    gpu::set_op_attribution(true);
+    let r = f();
+    gpu::set_op_attribution(false);
+    r?;
+    Ok(gpu::launch_stats()
+        .into_iter()
+        .filter(|(k, _)| k.event == gpu::GpuEvent::Launch)
+        .map(|(k, c)| (k.op.to_string(), k.flags, c.count))
+        .collect())
 }
 
 /// Deterministic values in [-1, 1].
@@ -654,6 +727,151 @@ fn main() -> Result<()> {
             grad(&wt, "weight")
         };
         Ok((step(Device::Cpu)?, step(gpu)?))
+    });
+
+    // ── Contiguous same-shape binary ops: the flat kernel ───────────
+    // add/sub/mul/div are single IEEE operations on both devices, so the
+    // GPU must match the CPU bit for bit. Sizes around the float4 width,
+    // the block size and an odd million cover the vector body, the
+    // scalar tail and the grid-stride loop.
+    for n in [1usize, 3, 4, 5, 255, 256, 257, 1023, 4097, 1_000_003] {
+        let (x, y) = (det(n, 70), det(n, 71).iter().map(|v| v * 3.0 + 0.25).collect::<Vec<_>>());
+        for op in FLAT_OPS {
+            h.check_exact(&format!("flat {op} n={n}"), || {
+                let (xc, yc) = (Tensor::from_slice(&x, [n], Device::Cpu)?, Tensor::from_slice(&y, [n], Device::Cpu)?);
+                Ok((binary(op, &xc, &yc)?, binary(op, &xc.to_device(gpu)?, &yc.to_device(gpu)?)?))
+            });
+        }
+    }
+    // Misaligned data: one input or both start one element into a buffer.
+    for op in FLAT_OPS {
+        let n = 1027usize;
+        let (x, y) = (det(n, 72), det(n, 73).iter().map(|v| v * 2.0 - 0.5).collect::<Vec<_>>());
+        h.check_exact(&format!("flat {op} misaligned a"), || {
+            let (xc, yc) = (offset_by_one(&x, Device::Cpu)?, Tensor::from_slice(&y, [n], Device::Cpu)?);
+            Ok((binary(op, &xc, &yc)?, binary(op, &offset_by_one(&x, gpu)?, &yc.to_device(gpu)?)?))
+        });
+        h.check_exact(&format!("flat {op} misaligned a and b"), || {
+            let c = binary(op, &offset_by_one(&x, Device::Cpu)?, &offset_by_one(&y, Device::Cpu)?)?;
+            Ok((c, binary(op, &offset_by_one(&x, gpu)?, &offset_by_one(&y, gpu)?)?))
+        });
+    }
+    // NaN, infinities, signed zeros and zero divisors, each op over every
+    // pair (13 x 13 = 169 elements: float4 body and a scalar tail).
+    let special = [
+        f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1.0, -1.0,
+        3.5, -2.25, f32::MAX, f32::MIN_POSITIVE, 1e-40, -7.0,
+    ];
+    let sx: Vec<f32> = special.iter().flat_map(|&v| std::iter::repeat(v).take(special.len())).collect();
+    let sy: Vec<f32> = (0..special.len()).flat_map(|_| special.iter().copied()).collect();
+    for op in FLAT_OPS {
+        h.check_exact(&format!("flat {op} NaN/inf/zero"), || {
+            let (xc, yc) = (Tensor::from_slice(&sx, [13, 13], Device::Cpu)?, Tensor::from_slice(&sy, [13, 13], Device::Cpu)?);
+            Ok((binary(op, &xc, &yc)?, binary(op, &xc.to_device(gpu)?, &yc.to_device(gpu)?)?))
+        });
+    }
+    // In place (the optimizer path): aligned, misaligned, and x op= x.
+    {
+        let n = 4097usize;
+        let (x, y) = (det(n, 74), det(n, 75));
+        type Inplace = fn(&Tensor, &Tensor) -> Result<()>;
+        let ops: [(&str, Inplace); 2] = [("add_inplace", |p, o| p.add_inplace(o)), ("sub_inplace", |p, o| p.sub_inplace(o))];
+        for (name, f) in ops {
+            h.check_exact(&format!("flat {name} n={n}"), || {
+                let (p, o) = (Tensor::from_slice(&x, [n], Device::Cpu)?, Tensor::from_slice(&y, [n], Device::Cpu)?);
+                let (pg, og) = (p.to_device(gpu)?, o.to_device(gpu)?);
+                f(&p, &o)?;
+                f(&pg, &og)?;
+                Ok((p, pg))
+            });
+            h.check_exact(&format!("flat {name} misaligned"), || {
+                let (p, o) = (offset_by_one(&x, Device::Cpu)?, Tensor::from_slice(&y, [n], Device::Cpu)?);
+                let (pg, og) = (offset_by_one(&x, gpu)?, o.to_device(gpu)?);
+                f(&p, &o)?;
+                f(&pg, &og)?;
+                Ok((p, pg))
+            });
+            h.check_exact(&format!("flat {name} aliased (x op= x)"), || {
+                let (p, pg) = (Tensor::from_slice(&x, [n], Device::Cpu)?, Tensor::from_slice(&x, [n], gpu)?);
+                f(&p, &p)?;
+                f(&pg, &pg)?;
+                Ok((p, pg))
+            });
+        }
+        h.check_exact("flat mul aliased inputs (x * x)", || {
+            let xc = Tensor::from_slice(&x, [n], Device::Cpu)?;
+            let xg = xc.to_device(gpu)?;
+            Ok((xc.mul(&xc)?, xg.mul(&xg)?))
+        });
+    }
+    // Gradients through autograd (the backward runs other ops too, so the
+    // usual tolerance).
+    for op in FLAT_OPS {
+        let (out, gx, gy) = (format!("flat {op}: autograd output"), format!("flat {op}: grad x"), format!("flat {op}: grad y"));
+        h.group(&[out.as_str(), gx.as_str(), gy.as_str()], || {
+            both(gpu, |d| {
+                let x = leaf(&det(37 * 29, 76), &[37, 29], d)?;
+                let y = leaf(&det(37 * 29, 77).iter().map(|v| v * 2.0 + 2.5).collect::<Vec<_>>(), &[37, 29], d)?;
+                let z = forward_backward(|| binary(op, &x, &y))?;
+                Ok(vec![z, grad(&x, "x")?, grad(&y, "y")?])
+            })
+        });
+    }
+    // Dispatch: same-shape contiguous inputs launch `<op>_flat` (float4
+    // when aligned, scalar when not); a broadcast keeps the strided kernel.
+    h.check_ok("flat kernel launched for contiguous same-shape ops", || {
+        if !gpu.is_cuda() {
+            return Ok("self-test: no GPU launches to count".into());
+        }
+        let x = Tensor::from_slice(&det(1000, 78), [10, 100], gpu)?;
+        let y = Tensor::from_slice(&det(1000, 79), [10, 100], gpu)?;
+        let mut seen = Vec::new();
+        for op in FLAT_OPS {
+            let l = launches_of(|| binary(op, &x, &y))?;
+            let want = format!("{op}_flat");
+            match l.as_slice() {
+                [(name, flags, 1)] if *name == want && flags.ends_with("vec4") => seen.push(format!("{name} {flags}")),
+                _ => return Err(FerrumError::InternalError { message: format!("{op}: launches {l:?}, want one {want} with vec4") }),
+            }
+        }
+        let l = launches_of(|| x.sub_inplace(&y))?;
+        match l.as_slice() {
+            [(name, _, 1)] if name == "sub_flat" => seen.push("sub_inplace -> sub_flat".into()),
+            _ => return Err(FerrumError::InternalError { message: format!("sub_inplace: launches {l:?}, want one sub_flat") }),
+        }
+        let xm = offset_by_one(&det(1000, 80), gpu)?;
+        let ym = Tensor::from_slice(&det(1000, 81), [1000], gpu)?;
+        let l = launches_of(|| xm.add(&ym))?;
+        match l.as_slice() {
+            [(name, flags, 1)] if name == "add_flat" && flags.ends_with("scalar") => seen.push(format!("misaligned: {name} {flags}")),
+            _ => return Err(FerrumError::InternalError { message: format!("misaligned add: launches {l:?}, want one add_flat with scalar") }),
+        }
+        Ok(seen.join("; "))
+    });
+    h.check_ok("broadcast and transposed ops keep the strided kernel", || {
+        if !gpu.is_cuda() {
+            return Ok("self-test: no GPU launches to count".into());
+        }
+        let x = Tensor::from_slice(&det(12, 82), [4, 3], gpu)?;
+        let bias = Tensor::from_slice(&det(3, 83), [3], gpu)?;
+        let sq = Tensor::from_slice(&det(16, 84), [4, 4], gpu)?;
+        let sq2 = Tensor::from_slice(&det(16, 85), [4, 4], gpu)?;
+        let cases: [(&str, Box<dyn Fn() -> Result<Tensor>>, &str); 3] = [
+            ("[4,3] mul [3]", Box::new(|| x.mul(&bias)), "mul"),
+            ("[3,4] t() sub [3,4]", Box::new(|| x.t()?.sub(&x.t()?.contiguous()?)), "sub"),
+            ("[4,4] add_inplace [4,4] t()", Box::new(|| sq.add_inplace(&sq2.t()?).map(|_| sq.clone())), "add"),
+        ];
+        let mut seen = Vec::new();
+        for (what, f, want) in cases {
+            let l = launches_of(&*f)?;
+            let strided = l.iter().filter(|(n, _, _)| n == want).map(|c| c.2).sum::<u64>();
+            let flat = l.iter().filter(|(n, _, _)| n.ends_with("_flat")).map(|c| c.2).sum::<u64>();
+            if strided != 1 || flat != 0 {
+                return Err(FerrumError::InternalError { message: format!("{what}: launches {l:?}, want one {want} and no _flat") });
+            }
+            seen.push(format!("{what} -> {want}"));
+        }
+        Ok(seen.join("; "))
     });
 
     // ── CIFAR-sized section ─────────────────────────────────────────

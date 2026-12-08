@@ -28,6 +28,7 @@ const UNARY_KERNEL: &str = "unary_kernel";
 const REDUCE_SUM_KERNEL: &str = "reduce_sum_kernel";
 const STRIDED_BINARY_KERNEL: &str = "strided_binary_kernel";
 const STRIDED_COPY_KERNEL: &str = "strided_copy_kernel";
+const FLAT_BINARY_KERNEL: &str = "flat_binary_kernel";
 const REDUCE_DIM_KERNEL: &str = "reduce_dim_kernel";
 const SOFTMAX_KERNEL: &str = "softmax_kernel";
 const SOFTMAX_ROWS_WARP_KERNEL: &str = "softmax_rows_warp_kernel";
@@ -217,6 +218,59 @@ extern "C" __global__ void strided_binary_kernel(
         default: r = x; break;
     }
     out[idx] = r;
+}
+"#;
+
+/// Element-wise add, sub, mul or div over `n` contiguous elements:
+/// `out[i] = a[i] OP b[i]` (op codes 0-3 of `kernels::BinaryOp`). For
+/// inputs and output with identical shapes and no broadcast or stride
+/// tricks; everything else goes to `strided_binary_kernel`.
+///
+/// Grid-stride loop over `size_t` indices. When all three pointers are
+/// 16-byte aligned the body moves float4 vectors and the last `n % 4`
+/// elements go through the scalar loop; otherwise every element does.
+/// No `__restrict__`: in-place ops pass `out == a`, and `a == b` is legal.
+const SRC_FLAT_BINARY: &str = r#"
+__device__ __forceinline__ float flat_binop(unsigned int op, float x, float y) {
+    switch (op) {
+        case 0:  return x + y;
+        case 1:  return x - y;
+        case 2:  return x * y;
+        case 3:  return x / y;
+        default: return x;
+    }
+}
+
+extern "C" __global__ void flat_binary_kernel(
+    const float* a,
+    const float* b,
+    float* out,
+    unsigned int op_code,
+    size_t n
+) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t step = (size_t)gridDim.x * blockDim.x;
+    size_t head = 0;
+    if ((((size_t)a | (size_t)b | (size_t)out) & 15) == 0) {
+        size_t nv = n / 4;
+        const float4* a4 = (const float4*)a;
+        const float4* b4 = (const float4*)b;
+        float4* o4 = (float4*)out;
+        for (size_t v = i; v < nv; v += step) {
+            float4 x = a4[v];
+            float4 y = b4[v];
+            float4 r;
+            r.x = flat_binop(op_code, x.x, y.x);
+            r.y = flat_binop(op_code, x.y, y.y);
+            r.z = flat_binop(op_code, x.z, y.z);
+            r.w = flat_binop(op_code, x.w, y.w);
+            o4[v] = r;
+        }
+        head = nv * 4;
+    }
+    for (size_t k = head + i; k < n; k += step) {
+        out[k] = flat_binop(op_code, a[k], b[k]);
+    }
 }
 "#;
 
@@ -549,6 +603,7 @@ fn kernel_source(name: &str) -> &'static str {
         REDUCE_SUM_KERNEL => SRC_REDUCE_SUM,
         STRIDED_BINARY_KERNEL => SRC_STRIDED_BINARY,
         STRIDED_COPY_KERNEL => SRC_STRIDED_COPY,
+        FLAT_BINARY_KERNEL => SRC_FLAT_BINARY,
         REDUCE_DIM_KERNEL => SRC_REDUCE_DIM,
         SOFTMAX_KERNEL => SRC_SOFTMAX,
         SOFTMAX_ROWS_WARP_KERNEL
@@ -881,6 +936,12 @@ fn binary_op_name(code: u32, strided: bool) -> &'static str {
     }
 }
 
+/// Name of a binary op code on `flat_binary_kernel`, the contiguous
+/// same-shape path of tensor ops.
+fn flat_binary_op_name(code: u32) -> &'static str {
+    ["add_flat", "sub_flat", "mul_flat", "div_flat"].get(code as usize).copied().unwrap_or("binary_other")
+}
+
 /// Name of a unary op code (`GpuUnaryOp`).
 fn unary_op_name(code: u32) -> &'static str {
     ["neg", "exp", "log", "sqrt", "abs", "relu", "sigmoid", "tanh"].get(code as usize).copied().unwrap_or("unary_other")
@@ -1094,6 +1155,99 @@ pub fn launch_strided_binary(
         }
     };
     cuda_launch_kernel_desc(binary_op_name(op_code, true), desc, f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
+}
+
+/// Threads per block of `flat_binary_kernel`.
+const FLAT_BLOCK: u32 = 256;
+/// Most blocks `flat_binary_kernel` is launched with; larger inputs loop
+/// (grid-stride) instead of growing the grid.
+const FLAT_MAX_BLOCKS: u64 = 4096;
+
+/// Whether `launch_flat_binary` applies: op add, sub, mul or div (codes
+/// 0-3), at least one element, rank within `MAX_STRIDED_DIMS` (as on the
+/// strided path), and both inputs laid out row-major over `dims` with no
+/// broadcast: every dimension of size > 1 has the row-major stride
+/// (dimensions of size 1 do not move through memory, so their stride is
+/// ignored). The output of `binary_f32` is always contiguous.
+pub fn flat_binary_applies(op_code: u32, dims: &[usize], a_strides: &[usize], b_strides: &[usize]) -> bool {
+    let row_major = |strides: &[usize]| {
+        if strides.len() != dims.len() {
+            return false;
+        }
+        let mut expect = 1usize;
+        for (&d, &s) in dims.iter().zip(strides).rev() {
+            if d > 1 && s != expect {
+                return false;
+            }
+            expect = expect.saturating_mul(d);
+        }
+        true
+    };
+    op_code <= 3
+        && dims.len() <= MAX_STRIDED_DIMS
+        && dims.iter().product::<usize>() > 0
+        && row_major(a_strides)
+        && row_major(b_strides)
+}
+
+/// Grid size of `flat_binary_kernel` for `n` elements: one thread per
+/// float4 when every pointer is 16-byte aligned (the `n % 4` tail is taken
+/// by the first threads), one per element otherwise; at most
+/// `FLAT_MAX_BLOCKS` blocks of `FLAT_BLOCK`.
+fn flat_binary_grid(n: usize, aligned: bool) -> u32 {
+    let items = if aligned { (n / 4).max(n % 4) } else { n } as u64;
+    items.div_ceil(FLAT_BLOCK as u64).clamp(1, FLAT_MAX_BLOCKS) as u32
+}
+
+/// Launch `flat_binary_kernel`: `out = a OP b` over the contiguous
+/// `dims`, for inputs that pass [`flat_binary_applies`] (`dims` and the
+/// strides are checked again here and describe the launch).
+pub fn launch_flat_binary(
+    a_ptr: u64,
+    b_ptr: u64,
+    out_ptr: u64,
+    op_code: u32,
+    dims: &[usize],
+    a_strides: &[usize],
+    b_strides: &[usize],
+) -> CudaResult<()> {
+    if !flat_binary_applies(op_code, dims, a_strides, b_strides) {
+        return Err(CudaError::InvalidArgument {
+            message: format!(
+                "flat_binary_kernel: op {op_code} over {dims:?} with strides {a_strides:?} and {b_strides:?} is not contiguous same-shape add/sub/mul/div"
+            ),
+        });
+    }
+    assert!(a_ptr != 0 && b_ptr != 0 && out_ptr != 0, "null pointer in flat_binary_kernel");
+    let n: usize = dims.iter().product();
+    let aligned = (a_ptr | b_ptr | out_ptr) & 15 == 0;
+
+    let f = get_kernel(FLAT_BINARY_KERNEL)?;
+    let grid = flat_binary_grid(n, aligned);
+
+    let mut a = a_ptr as *mut c_void;
+    let mut b = b_ptr as *mut c_void;
+    let mut out = out_ptr as *mut c_void;
+    let mut op = op_code;
+    let mut count = n;
+    let mut args: [*mut c_void; 5] = [
+        &mut a as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut out as *mut _ as *mut c_void,
+        &mut op as *mut _ as *mut c_void,
+        &mut count as *mut _ as *mut c_void,
+    ];
+
+    let desc = || {
+        let (sa, _, _) = view_desc(dims, a_strides);
+        let (sb, _, _) = view_desc(dims, b_strides);
+        LaunchDesc {
+            sig: format!("out{} a{sa} b{sb}", dims_str(dims)),
+            flags: format!("a=contig,b=contig,{}", if aligned { "vec4" } else { "scalar" }),
+            bytes: 4 * 3 * n as u64,
+        }
+    };
+    cuda_launch_kernel_desc(flat_binary_op_name(op_code), desc, f, (grid, 1, 1), (FLAT_BLOCK, 1, 1), 0, &mut args)
 }
 
 /// Launch the strided copy kernel: contiguous `dst[dims]` from a strided view.
@@ -1367,6 +1521,41 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use crate::cuda_memory::CudaBuffer;
+
+    #[test]
+    fn flat_binary_applies_only_to_contiguous_same_shape_add_sub_mul_div() {
+        let d = [2usize, 3, 4];
+        let c = [12usize, 4, 1];
+        for op in 0..4 {
+            assert!(flat_binary_applies(op, &d, &c, &c));
+        }
+        assert!(!flat_binary_applies(4, &d, &c, &c), "pow stays strided");
+        assert!(!flat_binary_applies(0, &d, &c, &[0, 4, 1]), "broadcast b");
+        assert!(!flat_binary_applies(0, &d, &[0, 0, 1], &c), "broadcast a");
+        assert!(!flat_binary_applies(0, &[3, 4], &[1, 3], &[4, 1]), "transposed a");
+        assert!(!flat_binary_applies(0, &[3, 4], &[4, 1], &[8, 2]), "step-2 view b");
+        assert!(!flat_binary_applies(0, &[0, 4], &[4, 1], &[4, 1]), "no elements");
+        assert!(!flat_binary_applies(0, &[1; 7], &[1; 7], &[1; 7]), "rank above MAX_STRIDED_DIMS");
+        assert!(!flat_binary_applies(0, &d, &c[..2], &c), "stride count mismatch");
+        // Size-1 dimensions do not move through memory: any stride is fine.
+        assert!(flat_binary_applies(2, &[1, 128], &[0, 1], &[128, 1]));
+        assert!(flat_binary_applies(2, &[4, 1, 3], &[3, 7, 1], &[3, 1, 1]));
+        // Rank 0 (one element).
+        assert!(flat_binary_applies(3, &[], &[], &[]));
+    }
+
+    #[test]
+    fn flat_binary_grid_counts_float4s_when_aligned() {
+        assert_eq!(flat_binary_grid(1, true), 1);
+        assert_eq!(flat_binary_grid(3, true), 1);
+        assert_eq!(flat_binary_grid(1024, true), 1);
+        assert_eq!(flat_binary_grid(1025, true), 1, "256 float4s; thread 0 takes the 1-element tail");
+        assert_eq!(flat_binary_grid(1028, true), 2);
+        assert_eq!(flat_binary_grid(1024, false), 4);
+        assert_eq!(flat_binary_grid(1025, false), 5);
+        // [256,128,344]: 2,818,048 float4s -> 11,008 blocks, capped.
+        assert_eq!(flat_binary_grid(256 * 128 * 344, true), FLAT_MAX_BLOCKS as u32);
+    }
 
     #[test]
     fn view_desc_flags_layout_and_counts_distinct_elements() {
