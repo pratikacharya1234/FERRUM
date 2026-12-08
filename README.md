@@ -138,7 +138,9 @@ batches on both sides; tokens/s is FERRUM / PyTorch on the same GPU.
   2.0283 (PyTorch) in both runs; per-step losses differ by at most 1.8e-2 and
   1.5e-2.
 - One step at batch 16, from `gpu_profile`: 16.946 and 16.944 ms. Per step:
-  1,612 kernel launches, 168 cuBLAS calls, 0 `cuMemAlloc`, 0 `cuMemFree`,
+  1,612 kernel launches on average over the 20 measured steps (1,598 for a
+  step without gradient clipping, 1,646 for a clipped one; see below), 168
+  cuBLAS calls, 0 `cuMemAlloc`, 0 `cuMemFree`,
   28 host-to-device and 2 device-to-host copies, 0 explicit syncs. With a
   device sync around every call (which slows the step to 37.16 and 38.15 ms)
   the time splits as:
@@ -171,7 +173,7 @@ no TF32.
   48,801), and almost all of a step is per-token cost: 20.78 µs/token against
   a 1.269 ms fixed term.
 - One step at batch 16: 46.603 ms, with the same per-step counts as on the
-  A100 (1,612 kernel launches, 168 cuBLAS calls, 0 `cuMemAlloc`, 28 + 2
+  A100 (1,612 kernel launches as a 20-step average, 168 cuBLAS calls, 0 `cuMemAlloc`, 28 + 2
   copies, 0 syncs). With a sync around every call (62.97 ms), the time
   splits as NVRTC kernels 48.228 ms (76.6%), cuBLAS 7.063 ms (11.2%), host
   7.038 ms (11.2%), copies 0.626 ms (1.0%), alloc + free + memset 0.012 ms.
@@ -211,7 +213,20 @@ Early 0.5.0 failed on an L4 at `neg`. Both were fixed before f39a901.
 Per training step, counted with `gpu_profile` against `tools/cuda_stub` (a
 stand-in for the CUDA libraries that does no math, so call counts, not
 timings). The 6be8679 logs count 1,612 launches, 168 cuBLAS calls and 0
-allocations per step on the A100:
+allocations per step on the A100.
+
+**Kernel launches per step: 1,598 without gradient clipping, 1,646 with it.**
+When the gradient norm exceeds the limit, `clip_grad_norm_` scales each of
+the 48 parameter gradients, one `mul_scalar` launch each. The 1,612 in the
+logs (printed unrounded as 1612.4) is the average over the 20 measured steps:
+1,598 + 48 × 6/20, i.e. 6 of the 20 steps were clipped. Per-op attribution
+(`gpu_profile`, perf-b1) splits the 1,598 of an unclipped batch-16 step as
+forward 174, backward 513, optimizer 911 (AdamW 768: 16 launches for each
+of the 48 parameters; the gradient norm 143), and by layer type as attention
+335, RMSNorm 263, SwiGLU 60, cross-entropy 14, residual adds 10, embedding 3
+and LM head 2, besides AdamW and the norm.
+
+
 
 | Per step | batch 16 | batch 64 | batch 256 |
 |---|---|---|---|
@@ -219,7 +234,7 @@ allocations per step on the A100:
 | cuBLAS calls, now | 168 | 168 | 168 |
 | `cuMemAlloc` + `cuMemFree`, bb747d0 | 1,701 + 1,701 | same | same |
 | `cuMemAlloc` + `cuMemFree`, now | 0 + 0 (1,701 from the cache) | same | same |
-| NVRTC kernel launches | about 1,600 | about 1,600 | about 1,600 |
+| NVRTC kernel launches | 1,598 (1,646 when clipped) | same | same |
 | host-to-device copies | 28 (1.2 MB) | 28 (2.9 MB) | 28 (9.4 MB) |
 | device-to-host copies | 2 (8 B) | 2 | 2 |
 | explicit syncs | 0 | 0 | 0 |
@@ -233,7 +248,8 @@ allocations per step on the A100:
   it. Storage now keeps freed blocks on per-size free lists
   (`FERRUM_CUDA_CACHE=0` turns this off; `ferrum_core::gpu::empty_cache()`
   releases them).
-- Not changed in 6be8679: about 1,600 kernel launches per step, each of
+- Not changed in 6be8679: 1,598 kernel launches per step (1,646 when
+  gradients are clipped), each of
   which looks up `cuLaunchKernel` with `dlopen`/`dlsym`; and the causal mask
   and RoPE tables, uploaded on every forward pass (most of the 28 copies).
 

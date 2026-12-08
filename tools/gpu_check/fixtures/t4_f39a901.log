@@ -1,0 +1,21 @@
+# Excerpt of gpu_check_20261207-001443Z.log (sha256 a6d41ef6fbab7b05): the nvidia-smi
+# name/compute_cap lines, the '>>> ' check lines and the summary, verbatim.
+name, memory.total [MiB], compute_cap, driver_version
+Tesla T4, 15360 MiB, 7.5, 580.82.07
+>>> PASS: GPU present (Tesla T4)
+>>> PASS: Rust >= 1.83.0 (rustc 1.100.1 (20ddd0171 2026-11-25))
+>>> PASS: build with cuda feature
+>>> PASS: gpu_smoke (76 passed, 0 failed)
+>>> FAIL: ferrum-cuda tests (exit 101; 1 of 19 GPU tests not ok: fusion::tests::test_fuse_and_compile)
+>>> PASS: matmul ferrum f32 (5 shapes)
+>>> SKIP: matmul ferrum tf32 (not supported on this GPU)
+>>> PASS: matmul ferrum f16 (5 shapes)
+>>> PASS: matmul ferrum tensor_f32 (5 shapes)
+>>> SKIP: matmul ferrum tensor_tf32 (not supported on this GPU)
+>>> PASS: matmul pytorch f32 (5 shapes)
+>>> SKIP: matmul pytorch tf32 (not supported on this GPU)
+>>> PASS: matmul pytorch f16 (5 shapes)
+>>> PASS: CIFAR-10 on GPU (Epoch 3/3: train loss 1.4008, train acc 51.4%, test acc 39.8% (0.2s))
+commit:  f39a901b5c7e6377635c6f8ba85e438d2b051a78
+passed: 10   failed: 1   skipped: 3
+RESULT: NOT PASSED (1 failed, 3 skipped)

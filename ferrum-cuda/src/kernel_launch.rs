@@ -598,8 +598,22 @@ fn get_kernel(name: &'static str) -> CudaResult<*mut c_void> {
 
 // ── Public Launch API ─────────────────────────────────────────────────
 
-/// Resolution function for `cuLaunchKernel`.
+/// `cuLaunchKernel` on the default stream, counted as an unnamed op
+/// (`"kernel"`). FERRUM's own launchers use [`cuda_launch_kernel_op`].
 pub fn cuda_launch_kernel(
+    f: *mut c_void,
+    grid: (u32, u32, u32),
+    block: (u32, u32, u32),
+    shared_mem: u32,
+    args: &mut [*mut c_void],
+) -> CudaResult<()> {
+    cuda_launch_kernel_op("kernel", f, grid, block, shared_mem, args)
+}
+
+/// `cuLaunchKernel` on the default stream, attributed to op `op` in
+/// `ferrum_core::gpu::op_stats` when op attribution is on.
+pub fn cuda_launch_kernel_op(
+    op: &'static str,
     f: *mut c_void,
     grid: (u32, u32, u32),
     block: (u32, u32, u32),
@@ -631,10 +645,10 @@ pub fn cuda_launch_kernel(
         }
     };
 
-    use ferrum_core::gpu::{note, record, GpuEvent};
+    use ferrum_core::gpu::{note, record_op, GpuEvent};
     note(GpuEvent::SymbolLookup, 0);
     let launch = resolve("cuLaunchKernel")?;
-    let result = record(GpuEvent::Launch, 0, || unsafe {
+    let result = record_op(GpuEvent::Launch, op, 0, || unsafe {
         launch(
             f,
             grid.0, grid.1, grid.2,
@@ -651,6 +665,50 @@ pub fn cuda_launch_kernel(
         });
     }
     Ok(())
+}
+
+
+// ── Op names for attribution (ferrum_core::gpu::op_stats) ─────────────
+
+/// Name of a binary op code (`GpuBinaryOp`); `strided` for the
+/// strided/broadcast kernel, which is what tensor ops use.
+fn binary_op_name(code: u32, strided: bool) -> &'static str {
+    match (code, strided) {
+        (0, true) => "add",
+        (1, true) => "sub",
+        (2, true) => "mul",
+        (3, true) => "div",
+        (0, false) => "add_contig",
+        (1, false) => "sub_contig",
+        (2, false) => "mul_contig",
+        (3, false) => "div_contig",
+        _ => "binary_other",
+    }
+}
+
+/// Name of a unary op code (`GpuUnaryOp`).
+fn unary_op_name(code: u32) -> &'static str {
+    ["neg", "exp", "log", "sqrt", "abs", "relu", "sigmoid", "tanh"].get(code as usize).copied().unwrap_or("unary_other")
+}
+
+/// Name of a scalar op code (`GpuScalarOp`).
+fn scalar_op_name(code: u32) -> &'static str {
+    ["add_scalar", "sub_scalar", "mul_scalar", "div_scalar", "pow_scalar"]
+        .get(code as usize)
+        .copied()
+        .unwrap_or("scalar_other")
+}
+
+/// Name of an activation op code (`GpuActivation`), with `+deriv` when the
+/// launch also writes the derivative.
+fn activation_op_name(code: u32, deriv: bool) -> &'static str {
+    match (code, deriv) {
+        (0, false) => "gelu",
+        (0, true) => "gelu+deriv",
+        (1, false) => "silu",
+        (1, true) => "silu+deriv",
+        _ => "activation_other",
+    }
 }
 
 /// Launch the binary element-wise kernel on GPU.
@@ -685,7 +743,7 @@ pub fn launch_binary(
         &mut count as *mut _ as *mut c_void,
     ];
 
-    cuda_launch_kernel(f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op(binary_op_name(op_code, false), f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
 }
 
 /// Launch the unary element-wise kernel on GPU.
@@ -711,7 +769,7 @@ pub fn launch_unary(in_ptr: u64, out_ptr: u64, op_code: u32, n: u32) -> CudaResu
         &mut count as *mut _ as *mut c_void,
     ];
 
-    cuda_launch_kernel(f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op(unary_op_name(op_code), f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
 }
 
 /// Launch the reduction kernel (sum) on GPU.
@@ -734,7 +792,7 @@ pub fn launch_reduce_sum(in_ptr: u64, out_ptr: u64, n: u32) -> CudaResult<()> {
 
     // Single block; the kernel grid-strides over the input and uses a
     // static __shared__ array, so no dynamic shared memory is needed.
-    cuda_launch_kernel(f, (1, 1, 1), (256, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op("sum", f, (1, 1, 1), (256, 1, 1), 0, &mut args)
 }
 
 /// Launch the scalar broadcast kernel on GPU.
@@ -762,7 +820,7 @@ pub fn launch_scalar(a_ptr: u64, out_ptr: u64, op_code: u32, scalar: f32, n: u32
         &mut count as *mut _ as *mut c_void,
     ];
 
-    cuda_launch_kernel(f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op(scalar_op_name(op_code), f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
 }
 
 /// Pad dims (with 1) and strides (with 0) to `MAX_STRIDED_DIMS`.
@@ -830,7 +888,7 @@ pub fn launch_strided_binary(
         args.push(&mut bv[i] as *mut _ as *mut c_void);
     }
 
-    cuda_launch_kernel(f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op(binary_op_name(op_code, true), f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
 }
 
 /// Launch the strided copy kernel: contiguous `dst[dims]` from a strided view.
@@ -867,7 +925,7 @@ pub fn launch_strided_copy(
         args.push(&mut sv[i] as *mut _ as *mut c_void);
     }
 
-    cuda_launch_kernel(f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op("copy_strided", f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
 }
 
 /// Launch the axis reduction kernel over a contiguous `[pre, axis, post]` input.
@@ -897,7 +955,7 @@ pub fn launch_reduce_dim(
         &mut q as *mut _ as *mut c_void,
     ];
 
-    cuda_launch_kernel(f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op("sum_dim", f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
 }
 
 /// Grid of 256-thread blocks covering `n` threads (at least one block).
@@ -931,7 +989,7 @@ pub fn launch_softmax(in_ptr: u64, out_ptr: u64, outer: usize, dim: usize, inner
     let (mut i, mut o) = (in_ptr as *mut c_void, out_ptr as *mut c_void);
     let (mut a, mut d, mut b, mut l) = (outer as u32, dim as u32, inner as u32, log_out as u32);
     let mut args = kernel_args!(i, o, a, d, b, l);
-    cuda_launch_kernel(f, (grid_for(rows), 1, 1), (256, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op(if log_out { "log_softmax" } else { "softmax" }, f, (grid_for(rows), 1, 1), (256, 1, 1), 0, &mut args)
 }
 
 /// GELU (`op` 0) or SiLU (`op` 1); `deriv_ptr` 0 skips the derivative.
@@ -944,7 +1002,7 @@ pub fn launch_activation(in_ptr: u64, out_ptr: u64, deriv_ptr: u64, op: u32, n: 
     let (mut i, mut o, mut dv) = (in_ptr as *mut c_void, out_ptr as *mut c_void, deriv_ptr as *mut c_void);
     let (mut op, mut count) = (op, n);
     let mut args = kernel_args!(i, o, dv, op, count);
-    cuda_launch_kernel(f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op(activation_op_name(op, deriv_ptr != 0), f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
 }
 
 /// `out = x > 0 ? g : 0` over `n` elements.
@@ -957,7 +1015,7 @@ pub fn launch_relu_backward(x_ptr: u64, g_ptr: u64, out_ptr: u64, n: usize) -> C
     let (mut x, mut g, mut o) = (x_ptr as *mut c_void, g_ptr as *mut c_void, out_ptr as *mut c_void);
     let mut count = n;
     let mut args = kernel_args!(x, g, o, count);
-    cuda_launch_kernel(f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op("relu_backward", f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
 }
 
 /// Gather `rows` rows of `dim` floats by I64 index; `status_ptr` 0 skips
@@ -980,7 +1038,7 @@ pub fn launch_embedding(
         (w_ptr as *mut c_void, idx_ptr as *mut c_void, out_ptr as *mut c_void, status_ptr as *mut c_void);
     let (mut r, mut nm, mut d) = (rows as u32, to_u32(num, "num_embeddings")?, dim as u32);
     let mut args = kernel_args!(w, ix, o, r, nm, d, st);
-    cuda_launch_kernel(f, (grid_for(total), 1, 1), (256, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op("embedding", f, (grid_for(total), 1, 1), (256, 1, 1), 0, &mut args)
 }
 
 /// Zero `[num, dim]` at `gw_ptr`, then scatter-add the `[rows, dim]`
@@ -1003,7 +1061,7 @@ pub fn launch_embedding_backward(
     let (mut g, mut ix, mut gw) = (g_ptr as *mut c_void, idx_ptr as *mut c_void, gw_ptr as *mut c_void);
     let (mut r, mut nm, mut d, mut pad) = (rows as u32, to_u32(num, "num_embeddings")?, dim as u32, padding);
     let mut args = kernel_args!(g, ix, gw, r, nm, d, pad);
-    cuda_launch_kernel(f, (grid_for(total), 1, 1), (256, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op("embedding_backward", f, (grid_for(total), 1, 1), (256, 1, 1), 0, &mut args)
 }
 
 /// `out[i] = value` over `n` floats.
@@ -1016,7 +1074,7 @@ pub fn launch_fill(out_ptr: u64, value: f32, n: usize) -> CudaResult<()> {
     let mut o = out_ptr as *mut c_void;
     let (mut v, mut count) = (value, n);
     let mut args = kernel_args!(o, v, count);
-    cuda_launch_kernel(f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op("fill", f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
 }
 
 /// Check whether GPU kernel launch is available.

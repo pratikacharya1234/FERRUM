@@ -1,0 +1,6 @@
+# Excerpt of gpu_check_20261206-085055Z.log (sha256 da6d890bad0f8f77): the nvidia-smi
+# name/compute_cap lines, the '>>> ' check lines and the summary, verbatim.
+>>> FAIL: GPU present (nvidia-smi lists no GPU)
+commit:  c0067d79ab10bf861ce1a2738d70b31338764ee5
+passed: 0   failed: 1   skipped: 0
+RESULT: NOT PASSED (1 failed, 0 skipped)

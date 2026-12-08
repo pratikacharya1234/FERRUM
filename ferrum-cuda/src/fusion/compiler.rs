@@ -100,9 +100,10 @@ unsafe impl Sync for CompiledKernel {}
 impl CompiledKernel {
     /// Launch this kernel with the given arguments.
     pub fn launch(&self, args: &mut [*mut c_void]) -> CudaResult<()> {
-        use crate::kernel_launch::cuda_launch_kernel;
+        use crate::kernel_launch::cuda_launch_kernel_op;
 
-        cuda_launch_kernel(
+        cuda_launch_kernel_op(
+            "fused",
             self.function,
             self.grid,
             self.block,
