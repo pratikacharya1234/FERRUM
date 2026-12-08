@@ -29,6 +29,19 @@ const REDUCE_SUM_KERNEL: &str = "reduce_sum_kernel";
 const STRIDED_BINARY_KERNEL: &str = "strided_binary_kernel";
 const STRIDED_COPY_KERNEL: &str = "strided_copy_kernel";
 const FLAT_BINARY_KERNEL: &str = "flat_binary_kernel";
+/// Broadcast/strided binary kernels (one NVRTC source, `SRC_BCAST_BINARY`):
+/// row broadcast, column broadcast and a general kernel per rank, each with
+/// 32-bit and 64-bit indexing.
+const BCAST_ROW_KERNELS: [&str; 2] = ["bcast_row_u32", "bcast_row_u64"];
+const BCAST_COL_KERNELS: [&str; 2] = ["bcast_col_u32", "bcast_col_u64"];
+const ND_BINARY_KERNELS: [[&str; 2]; MAX_STRIDED_DIMS] = [
+    ["nd_binary_r1_u32", "nd_binary_r1_u64"],
+    ["nd_binary_r2_u32", "nd_binary_r2_u64"],
+    ["nd_binary_r3_u32", "nd_binary_r3_u64"],
+    ["nd_binary_r4_u32", "nd_binary_r4_u64"],
+    ["nd_binary_r5_u32", "nd_binary_r5_u64"],
+    ["nd_binary_r6_u32", "nd_binary_r6_u64"],
+];
 const REDUCE_DIM_KERNEL: &str = "reduce_dim_kernel";
 const SOFTMAX_KERNEL: &str = "softmax_kernel";
 const SOFTMAX_ROWS_WARP_KERNEL: &str = "softmax_rows_warp_kernel";
@@ -272,6 +285,158 @@ extern "C" __global__ void flat_binary_kernel(
         out[k] = flat_binop(op_code, a[k], b[k]);
     }
 }
+"#;
+
+/// Element-wise add, sub, mul or div (op codes 0-3 of `kernels::BinaryOp`)
+/// into a contiguous output, for operands that broadcast or are strided.
+/// The host coalesces the dimensions first (size-1 dimensions dropped,
+/// adjacent dimensions merged where both operands allow), then picks:
+///
+/// - `bcast_row_*`: `out[r,c] = full[r,c] OP vec[c]` (or `vec[c] OP
+///   full[r,c]` when `vec_first`): one operand is `[R,C]` contiguous, the
+///   other a row `[1,C]` broadcast over the rows.
+/// - `bcast_col_*`: the same with a column `[R,1]`: `vec[r]`.
+/// - `nd_binary_rN_*`: any strides, rank N after coalescing. Dims and
+///   strides arrive in a struct parameter and the per-dimension loop is
+///   unrolled, so they stay in registers / parameter space (no local arrays).
+///
+/// `_u32` index with 32-bit arithmetic and is used only when every element
+/// index and operand offset is below 2^31; `_u64` uses 64-bit indices.
+/// `vec4` (row and column kernels): float4 loads and stores along C; the
+/// host sets it only when C % 4 == 0 and the pointers involved are
+/// 16-byte aligned. No `__restrict__`: in-place ops pass `out == a`.
+const SRC_BCAST_BINARY: &str = r#"
+__device__ __forceinline__ float bcast_binop(unsigned int op, float x, float y) {
+    switch (op) {
+        case 0:  return x + y;
+        case 1:  return x - y;
+        case 2:  return x * y;
+        case 3:  return x / y;
+        default: return x;
+    }
+}
+
+__device__ __forceinline__ float4 bcast_binop4(unsigned int op, float4 x, float4 y) {
+    float4 r;
+    r.x = bcast_binop(op, x.x, y.x);
+    r.y = bcast_binop(op, x.y, y.y);
+    r.z = bcast_binop(op, x.z, y.z);
+    r.w = bcast_binop(op, x.w, y.w);
+    return r;
+}
+
+template <typename I>
+__device__ __forceinline__ void bcast_row_body(
+    const float* full, const float* vec, float* out, unsigned int op,
+    unsigned int vec_first, unsigned int vec4, I n, I C
+) {
+    I i = (I)blockIdx.x * blockDim.x + threadIdx.x;
+    I step = (I)gridDim.x * blockDim.x;
+    if (vec4) {
+        I nv = n / 4, cv = C / 4;
+        const float4* f4 = (const float4*)full;
+        const float4* v4 = (const float4*)vec;
+        float4* o4 = (float4*)out;
+        for (I k = i; k < nv; k += step) {
+            float4 x = f4[k];
+            float4 y = v4[k % cv];
+            o4[k] = vec_first ? bcast_binop4(op, y, x) : bcast_binop4(op, x, y);
+        }
+    } else {
+        for (I k = i; k < n; k += step) {
+            float x = full[k];
+            float y = vec[k % C];
+            out[k] = vec_first ? bcast_binop(op, y, x) : bcast_binop(op, x, y);
+        }
+    }
+}
+
+template <typename I>
+__device__ __forceinline__ void bcast_col_body(
+    const float* full, const float* vec, float* out, unsigned int op,
+    unsigned int vec_first, unsigned int vec4, I n, I C
+) {
+    I i = (I)blockIdx.x * blockDim.x + threadIdx.x;
+    I step = (I)gridDim.x * blockDim.x;
+    if (vec4) {
+        I nv = n / 4, cv = C / 4;
+        const float4* f4 = (const float4*)full;
+        float4* o4 = (float4*)out;
+        for (I k = i; k < nv; k += step) {
+            float4 x = f4[k];
+            float s = vec[k / cv];
+            float4 y = make_float4(s, s, s, s);
+            o4[k] = vec_first ? bcast_binop4(op, y, x) : bcast_binop4(op, x, y);
+        }
+    } else {
+        for (I k = i; k < n; k += step) {
+            float x = full[k];
+            float y = vec[k / C];
+            out[k] = vec_first ? bcast_binop(op, y, x) : bcast_binop(op, x, y);
+        }
+    }
+}
+
+extern "C" __global__ void bcast_row_u32(const float* full, const float* vec, float* out, unsigned int op,
+    unsigned int vec_first, unsigned int vec4, unsigned int n, unsigned int C) {
+    bcast_row_body<unsigned int>(full, vec, out, op, vec_first, vec4, n, C);
+}
+extern "C" __global__ void bcast_row_u64(const float* full, const float* vec, float* out, unsigned int op,
+    unsigned int vec_first, unsigned int vec4, unsigned long long n, unsigned long long C) {
+    bcast_row_body<unsigned long long>(full, vec, out, op, vec_first, vec4, n, C);
+}
+extern "C" __global__ void bcast_col_u32(const float* full, const float* vec, float* out, unsigned int op,
+    unsigned int vec_first, unsigned int vec4, unsigned int n, unsigned int C) {
+    bcast_col_body<unsigned int>(full, vec, out, op, vec_first, vec4, n, C);
+}
+extern "C" __global__ void bcast_col_u64(const float* full, const float* vec, float* out, unsigned int op,
+    unsigned int vec_first, unsigned int vec4, unsigned long long n, unsigned long long C) {
+    bcast_col_body<unsigned long long>(full, vec, out, op, vec_first, vec4, n, C);
+}
+
+// Dims and strides of the coalesced view, innermost last; entries past
+// the rank are unused. Passed by value as a kernel parameter.
+template <typename I>
+struct NdArgs {
+    I d[6];
+    I sa[6];
+    I sb[6];
+};
+
+template <int R, typename I>
+__device__ __forceinline__ void nd_body(const float* a, const float* b, float* out, unsigned int op,
+    I n, NdArgs<I> p) {
+    I step = (I)gridDim.x * blockDim.x;
+    for (I i = (I)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
+        I rem = i, ao = 0, bo = 0;
+#pragma unroll
+        for (int k = R - 1; k > 0; --k) {
+            I c = rem % p.d[k];
+            rem /= p.d[k];
+            ao += c * p.sa[k];
+            bo += c * p.sb[k];
+        }
+        ao += rem * p.sa[0];
+        bo += rem * p.sb[0];
+        out[i] = bcast_binop(op, a[ao], b[bo]);
+    }
+}
+
+#define ND_KERNEL(R, NAME, I) \
+    extern "C" __global__ void NAME(const float* a, const float* b, float* out, unsigned int op, \
+        I n, NdArgs<I> p) { nd_body<R, I>(a, b, out, op, n, p); }
+ND_KERNEL(1, nd_binary_r1_u32, unsigned int)
+ND_KERNEL(2, nd_binary_r2_u32, unsigned int)
+ND_KERNEL(3, nd_binary_r3_u32, unsigned int)
+ND_KERNEL(4, nd_binary_r4_u32, unsigned int)
+ND_KERNEL(5, nd_binary_r5_u32, unsigned int)
+ND_KERNEL(6, nd_binary_r6_u32, unsigned int)
+ND_KERNEL(1, nd_binary_r1_u64, unsigned long long)
+ND_KERNEL(2, nd_binary_r2_u64, unsigned long long)
+ND_KERNEL(3, nd_binary_r3_u64, unsigned long long)
+ND_KERNEL(4, nd_binary_r4_u64, unsigned long long)
+ND_KERNEL(5, nd_binary_r5_u64, unsigned long long)
+ND_KERNEL(6, nd_binary_r6_u64, unsigned long long)
 "#;
 
 /// Materialize a strided view into a contiguous buffer.
@@ -604,6 +769,9 @@ fn kernel_source(name: &str) -> &'static str {
         STRIDED_BINARY_KERNEL => SRC_STRIDED_BINARY,
         STRIDED_COPY_KERNEL => SRC_STRIDED_COPY,
         FLAT_BINARY_KERNEL => SRC_FLAT_BINARY,
+        n if n.starts_with("bcast_row_") || n.starts_with("bcast_col_") || n.starts_with("nd_binary_r") => {
+            SRC_BCAST_BINARY
+        }
         REDUCE_DIM_KERNEL => SRC_REDUCE_DIM,
         SOFTMAX_KERNEL => SRC_SOFTMAX,
         SOFTMAX_ROWS_WARP_KERNEL
@@ -1157,6 +1325,241 @@ pub fn launch_strided_binary(
     cuda_launch_kernel_desc(binary_op_name(op_code, true), desc, f, (grid, 1, 1), (block, 1, 1), 0, &mut args)
 }
 
+// ── Broadcast / strided binary path ────────────────────────────────
+
+/// An element-wise binary op's iteration space after coalescing: `dims`
+/// (innermost last) with the element strides of `a` and `b` over them. The
+/// output is contiguous over `dims`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoalescedBinary {
+    pub dims: Vec<usize>,
+    pub a: Vec<usize>,
+    pub b: Vec<usize>,
+}
+
+/// Drop size-1 dimensions, then merge each dimension into the one outside
+/// it wherever both operands step through the pair as through one
+/// dimension (`stride[outer] == stride[inner] * dim[inner]`; broadcast
+/// stride 0 on both qualifies). The contiguous output always merges. The
+/// element order, and so each output index, is unchanged. Rank 0 becomes
+/// `[1]`.
+pub fn coalesce_binary(dims: &[usize], a_strides: &[usize], b_strides: &[usize]) -> CoalescedBinary {
+    let mut c = CoalescedBinary { dims: Vec::new(), a: Vec::new(), b: Vec::new() };
+    for i in 0..dims.len() {
+        let (d, sa, sb) = (dims[i], a_strides[i], b_strides[i]);
+        if d == 1 {
+            continue;
+        }
+        if let (Some(pd), Some(pa), Some(pb)) = (c.dims.last().copied(), c.a.last().copied(), c.b.last().copied()) {
+            if pa == sa.saturating_mul(d) && pb == sb.saturating_mul(d) {
+                *c.dims.last_mut().unwrap() = pd * d;
+                *c.a.last_mut().unwrap() = sa;
+                *c.b.last_mut().unwrap() = sb;
+                continue;
+            }
+        }
+        c.dims.push(d);
+        c.a.push(sa);
+        c.b.push(sb);
+    }
+    if c.dims.is_empty() {
+        c = CoalescedBinary { dims: vec![1], a: vec![0], b: vec![0] };
+    }
+    c
+}
+
+/// Which kernel a coalesced binary op runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BcastKind {
+    /// `[R,C]` and a row `[1,C]`; `vec_first` when `a` is the row.
+    Row { vec_first: bool },
+    /// `[R,C]` and a column `[R,1]`; `vec_first` when `a` is the column.
+    Col { vec_first: bool },
+    /// Anything else: the general kernel for this rank.
+    Nd,
+}
+
+/// Row or column broadcast when the coalesced view is `[R,C]` with one
+/// operand contiguous (`{C,1}`) and the other `{0,1}` (a row) or `{1,0}` (a
+/// column); otherwise [`BcastKind::Nd`].
+pub fn classify_binary(c: &CoalescedBinary) -> BcastKind {
+    if c.dims.len() != 2 {
+        return BcastKind::Nd;
+    }
+    let full = [c.dims[1], 1];
+    let (a, b) = ([c.a[0], c.a[1]], [c.b[0], c.b[1]]);
+    match (a == full, b == full) {
+        (true, false) if b == [0, 1] => BcastKind::Row { vec_first: false },
+        (false, true) if a == [0, 1] => BcastKind::Row { vec_first: true },
+        (true, false) if b == [1, 0] => BcastKind::Col { vec_first: false },
+        (false, true) if a == [1, 0] => BcastKind::Col { vec_first: true },
+        _ => BcastKind::Nd,
+    }
+}
+
+/// Largest value below which the `_u32` kernels index safely: every element
+/// index and operand offset must be < 2^31.
+const BCAST_U32_LIMIT: u128 = 1 << 31;
+
+/// Whether the coalesced op needs the `_u64` kernels: `n` elements, or the
+/// largest offset reached in `a` or `b` (sum of `(dim - 1) * stride`), at
+/// or above 2^31. Pure arithmetic on the shape, so it is testable without
+/// allocating anything.
+pub fn bcast_needs_u64(c: &CoalescedBinary) -> bool {
+    let n: u128 = c.dims.iter().map(|&d| d as u128).product();
+    let reach = |s: &[usize]| -> u128 { c.dims.iter().zip(s).map(|(&d, &s)| (d as u128 - 1) * s as u128).sum() };
+    n >= BCAST_U32_LIMIT || reach(&c.a) >= BCAST_U32_LIMIT || reach(&c.b) >= BCAST_U32_LIMIT
+}
+
+/// Threads per block and most blocks of the broadcast kernels (grid-stride
+/// beyond that).
+const BCAST_BLOCK: u32 = 256;
+const BCAST_MAX_BLOCKS: u64 = 4096;
+
+fn bcast_grid(items: usize) -> u32 {
+    (items as u64).div_ceil(BCAST_BLOCK as u64).clamp(1, BCAST_MAX_BLOCKS) as u32
+}
+
+/// Name of a binary op code on the broadcast kernels: `<op>_row`,
+/// `<op>_col` or `<op>_nd`.
+fn bcast_op_name(code: u32, kind: BcastKind) -> &'static str {
+    const ROW: [&str; 4] = ["add_row", "sub_row", "mul_row", "div_row"];
+    const COL: [&str; 4] = ["add_col", "sub_col", "mul_col", "div_col"];
+    const ND: [&str; 4] = ["add_nd", "sub_nd", "mul_nd", "div_nd"];
+    let names = match kind {
+        BcastKind::Row { .. } => &ROW,
+        BcastKind::Col { .. } => &COL,
+        BcastKind::Nd => &ND,
+    };
+    names.get(code as usize).copied().unwrap_or("binary_other")
+}
+
+/// `#[repr(C)]` twins of the kernel's `NdArgs<I>`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NdArgs32 {
+    d: [u32; 6],
+    sa: [u32; 6],
+    sb: [u32; 6],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NdArgs64 {
+    d: [u64; 6],
+    sa: [u64; 6],
+    sb: [u64; 6],
+}
+
+/// Launch a broadcast or strided binary op: `out[dims] = a OP b` into a
+/// contiguous output, with `a` and `b` described by element strides over
+/// `dims` (stride 0 broadcasts). Coalesces the dimensions and runs the
+/// row, column or general kernel ([`classify_binary`]); op codes other
+/// than 0-3, or a rank above `MAX_STRIDED_DIMS`, go to
+/// [`launch_strided_binary`].
+pub fn launch_broadcast_binary(
+    a_ptr: u64,
+    b_ptr: u64,
+    out_ptr: u64,
+    op_code: u32,
+    dims: &[usize],
+    a_strides: &[usize],
+    b_strides: &[usize],
+) -> CudaResult<()> {
+    if op_code > 3
+        || dims.len() > MAX_STRIDED_DIMS
+        || a_strides.len() != dims.len()
+        || b_strides.len() != dims.len()
+        || dims.iter().product::<usize>() == 0
+    {
+        return launch_strided_binary(a_ptr, b_ptr, out_ptr, op_code, dims, a_strides, b_strides);
+    }
+    let c = coalesce_binary(dims, a_strides, b_strides);
+    let n: usize = c.dims.iter().product();
+    let wide = bcast_needs_u64(&c);
+    let kind = classify_binary(&c);
+
+    let mut a = a_ptr as *mut c_void;
+    let mut b = b_ptr as *mut c_void;
+    let mut out = out_ptr as *mut c_void;
+    let mut op = op_code;
+
+    // Description for attribution: the operands as given (so groups match
+    // the strided kernel's), then the path, the coalesced dims and widths.
+    let layout = |extra: String| {
+        let c = &c;
+        move || {
+            let (sa, fa, na) = view_desc(dims, a_strides);
+            let (sb, fb, nb) = view_desc(dims, b_strides);
+            LaunchDesc {
+                sig: format!("out{} a{sa} b{sb}", dims_str(dims)),
+                flags: format!("a={fa},b={fb},{extra}{},{}", dims_str(&c.dims), if wide { "u64" } else { "u32" }),
+                bytes: 4 * (na + nb + n as u64),
+            }
+        }
+    };
+
+    match kind {
+        BcastKind::Row { vec_first } | BcastKind::Col { vec_first } => {
+            let row = matches!(kind, BcastKind::Row { .. });
+            let cols = c.dims[1];
+            let (full_ptr, vec_ptr) = if vec_first { (b_ptr, a_ptr) } else { (a_ptr, b_ptr) };
+            let aligned = (full_ptr | out_ptr | if row { vec_ptr } else { 0 }) & 15 == 0;
+            let vec4 = cols % 4 == 0 && aligned;
+            let mut full = full_ptr as *mut c_void;
+            let mut vecp = vec_ptr as *mut c_void;
+            let mut vf = vec_first as u32;
+            let mut v4 = vec4 as u32;
+            let (mut n32, mut c32, mut n64, mut c64) = (n as u32, cols as u32, n as u64, cols as u64);
+            let mut args: Vec<*mut c_void> = vec![
+                &mut full as *mut _ as *mut c_void,
+                &mut vecp as *mut _ as *mut c_void,
+                &mut out as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut vf as *mut _ as *mut c_void,
+                &mut v4 as *mut _ as *mut c_void,
+            ];
+            if wide {
+                args.push(&mut n64 as *mut _ as *mut c_void);
+                args.push(&mut c64 as *mut _ as *mut c_void);
+            } else {
+                args.push(&mut n32 as *mut _ as *mut c_void);
+                args.push(&mut c32 as *mut _ as *mut c_void);
+            }
+            let names = if row { BCAST_ROW_KERNELS } else { BCAST_COL_KERNELS };
+            let f = get_kernel(names[wide as usize])?;
+            let grid = bcast_grid(if vec4 { n / 4 } else { n });
+            let extra = format!("{},{},", if row { "row" } else { "col" }, if vec4 { "vec4" } else { "scalar" });
+            cuda_launch_kernel_desc(bcast_op_name(op_code, kind), layout(extra), f, (grid, 1, 1), (BCAST_BLOCK, 1, 1), 0, &mut args)
+        }
+        BcastKind::Nd => {
+            let rank = c.dims.len();
+            let mut p32 = NdArgs32 { d: [1; 6], sa: [0; 6], sb: [0; 6] };
+            let mut p64 = NdArgs64 { d: [1; 6], sa: [0; 6], sb: [0; 6] };
+            for i in 0..rank {
+                (p32.d[i], p32.sa[i], p32.sb[i]) = (c.dims[i] as u32, c.a[i] as u32, c.b[i] as u32);
+                (p64.d[i], p64.sa[i], p64.sb[i]) = (c.dims[i] as u64, c.a[i] as u64, c.b[i] as u64);
+            }
+            let (mut n32, mut n64) = (n as u32, n as u64);
+            let mut args: Vec<*mut c_void> = vec![
+                &mut a as *mut _ as *mut c_void,
+                &mut b as *mut _ as *mut c_void,
+                &mut out as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+            ];
+            if wide {
+                args.push(&mut n64 as *mut _ as *mut c_void);
+                args.push(&mut p64 as *mut _ as *mut c_void);
+            } else {
+                args.push(&mut n32 as *mut _ as *mut c_void);
+                args.push(&mut p32 as *mut _ as *mut c_void);
+            }
+            let f = get_kernel(ND_BINARY_KERNELS[rank - 1][wide as usize])?;
+            let grid = bcast_grid(n);
+            cuda_launch_kernel_desc(bcast_op_name(op_code, kind), layout(format!("nd{rank}")), f, (grid, 1, 1), (BCAST_BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+}
+
 /// Threads per block of `flat_binary_kernel`.
 const FLAT_BLOCK: u32 = 256;
 /// Most blocks `flat_binary_kernel` is launched with; larger inputs loop
@@ -1542,6 +1945,93 @@ mod tests {
         assert!(flat_binary_applies(2, &[4, 1, 3], &[3, 7, 1], &[3, 1, 1]));
         // Rank 0 (one element).
         assert!(flat_binary_applies(3, &[], &[], &[]));
+    }
+
+    fn co(dims: &[usize], a: &[usize], b: &[usize]) -> CoalescedBinary {
+        coalesce_binary(dims, a, b)
+    }
+    fn cb(dims: &[usize], a: &[usize], b: &[usize]) -> CoalescedBinary {
+        CoalescedBinary { dims: dims.to_vec(), a: a.to_vec(), b: b.to_vec() }
+    }
+
+    #[test]
+    fn coalesce_reduces_the_t4_broadcast_groups() {
+        // Attention mask: [256,4,128,128] + [1,1,128,128] -> row broadcast.
+        let c = co(&[256, 4, 128, 128], &[65536, 16384, 128, 1], &[0, 0, 128, 1]);
+        assert_eq!(c, cb(&[1024, 16384], &[16384, 1], &[0, 1]));
+        assert_eq!(classify_binary(&c), BcastKind::Row { vec_first: false });
+        // RoPE-style mul, contiguous a: [256,4,128,32] * [1,1,128,32].
+        let c = co(&[256, 4, 128, 32], &[16384, 4096, 32, 1], &[0, 0, 32, 1]);
+        assert_eq!(c, cb(&[1024, 4096], &[4096, 1], &[0, 1]));
+        assert_eq!(classify_binary(&c), BcastKind::Row { vec_first: false });
+        // Same mul with a transposed in its last two dims: rank 3, general.
+        let c = co(&[256, 4, 128, 32], &[16384, 4096, 1, 128], &[0, 0, 32, 1]);
+        assert_eq!(c, cb(&[1024, 128, 32], &[4096, 1, 128], &[0, 32, 1]));
+        assert_eq!(classify_binary(&c), BcastKind::Nd);
+        // a with heads and time swapped ({16384,32,128,1}): nothing merges.
+        let c = co(&[256, 4, 128, 32], &[16384, 32, 128, 1], &[0, 0, 32, 1]);
+        assert_eq!(c.dims.len(), 4);
+        // RMSNorm: [256,128,128] * [256,128,1] -> column broadcast.
+        let c = co(&[256, 128, 128], &[16384, 128, 1], &[128, 1, 0]);
+        assert_eq!(c, cb(&[32768, 128], &[128, 1], &[1, 0]));
+        assert_eq!(classify_binary(&c), BcastKind::Col { vec_first: false });
+        // RMSNorm weight: [256,128,128] * [1,1,128] -> row broadcast.
+        let c = co(&[256, 128, 128], &[16384, 128, 1], &[0, 0, 1]);
+        assert_eq!(c, cb(&[32768, 128], &[128, 1], &[0, 1]));
+        // Strided x strided: [256,4,128,32], a {..,4096,1,128}, b {..,32,128,1}.
+        let c = co(&[256, 4, 128, 32], &[16384, 4096, 1, 128], &[16384, 32, 128, 1]);
+        assert_eq!(c.dims.len(), 4);
+        assert_eq!(classify_binary(&c), BcastKind::Nd);
+    }
+
+    #[test]
+    fn coalesce_drops_size_one_dims_and_keeps_order() {
+        // [6,1,7] op [6,1,1]: column broadcast either way round.
+        let c = co(&[6, 1, 7], &[7, 7, 1], &[1, 1, 0]);
+        assert_eq!(c, cb(&[6, 7], &[7, 1], &[1, 0]));
+        assert_eq!(classify_binary(&c), BcastKind::Col { vec_first: false });
+        let c = co(&[6, 1, 7], &[1, 1, 0], &[7, 7, 1]);
+        assert_eq!(classify_binary(&c), BcastKind::Col { vec_first: true });
+        // [N,1] op [1,D]: both broadcast, general rank 2.
+        let c = co(&[5, 9], &[1, 0], &[0, 1]);
+        assert_eq!(c, cb(&[5, 9], &[1, 0], &[0, 1]));
+        assert_eq!(classify_binary(&c), BcastKind::Nd);
+        // Row vector first.
+        let c = co(&[5, 9], &[0, 1], &[9, 1]);
+        assert_eq!(classify_binary(&c), BcastKind::Row { vec_first: true });
+        // All size 1 (rank 0 or [1,1]): one element.
+        assert_eq!(co(&[], &[], &[]), cb(&[1], &[0], &[0]));
+        assert_eq!(co(&[1, 1], &[1, 1], &[0, 0]), cb(&[1], &[0], &[0]));
+        // D = 1 row broadcast collapses to a column of the [N] operand.
+        let c = co(&[7, 1], &[1, 1], &[0, 1]);
+        assert_eq!(c, cb(&[7], &[1], &[0]));
+    }
+
+    #[test]
+    fn u64_guard_switches_at_2_pow_31_without_allocating() {
+        // Just below: 46,340^2 = 2,147,395,600 elements.
+        assert!(!bcast_needs_u64(&cb(&[46340, 46340], &[46340, 1], &[0, 1])));
+        // 2^31 elements exactly.
+        assert!(bcast_needs_u64(&cb(&[32768, 65536], &[65536, 1], &[0, 1])));
+        // Few elements, but an operand offset reaches past 2^31.
+        assert!(bcast_needs_u64(&cb(&[2, 4], &[1usize << 31, 1], &[0, 1])));
+        assert!(!bcast_needs_u64(&cb(&[2, 4], &[(1usize << 30) - 1, 1], &[0, 1])));
+        assert!(bcast_needs_u64(&cb(&[3], &[0], &[1usize << 30])));
+        // The T4 shapes stay on 32-bit kernels.
+        assert!(!bcast_needs_u64(&co(&[256, 4, 128, 128], &[65536, 16384, 128, 1], &[0, 0, 128, 1])));
+    }
+
+    #[test]
+    fn bcast_names_and_kernel_sources() {
+        assert_eq!(bcast_op_name(0, BcastKind::Row { vec_first: true }), "add_row");
+        assert_eq!(bcast_op_name(3, BcastKind::Col { vec_first: false }), "div_col");
+        assert_eq!(bcast_op_name(2, BcastKind::Nd), "mul_nd");
+        for name in BCAST_ROW_KERNELS.iter().chain(&BCAST_COL_KERNELS).chain(ND_BINARY_KERNELS.iter().flatten()) {
+            let src = kernel_source(name);
+            assert!(src.contains(&format!(" {name}(")) || src.contains(&format!(", {name}, ")), "{name} not in its source");
+        }
+        assert_eq!(std::mem::size_of::<NdArgs32>(), 72);
+        assert_eq!(std::mem::size_of::<NdArgs64>(), 144);
     }
 
     #[test]

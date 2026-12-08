@@ -208,6 +208,74 @@ fn launches_of<T>(f: impl FnOnce() -> Result<T>) -> Result<Vec<(String, String, 
         .collect())
 }
 
+/// `x OP y` in Rust f32 arithmetic (one IEEE operation, as on the GPU).
+fn scalar_op(op: &str, x: f32, y: f32) -> f32 {
+    match op {
+        "add" => x + y,
+        "sub" => x - y,
+        "mul" => x * y,
+        "div" => x / y,
+        _ => unreachable!("binary op {op}"),
+    }
+}
+
+/// Reference for a broadcasting binary op, computed from plain values
+/// (each operand row-major over its own shape), never from a tensor view:
+/// NumPy broadcasting, `a OP b`. Returns the values and the output shape.
+fn bcast_ref(op: &str, a: &[f32], ash: &[usize], b: &[f32], bsh: &[usize]) -> (Vec<f32>, Vec<usize>) {
+    let rank = ash.len().max(bsh.len());
+    let pad = |s: &[usize]| -> Vec<usize> { std::iter::repeat(1).take(rank - s.len()).chain(s.iter().copied()).collect() };
+    let (ap, bp) = (pad(ash), pad(bsh));
+    let out: Vec<usize> = ap.iter().zip(&bp).map(|(&x, &y)| x.max(y)).collect();
+    let strides = |s: &[usize]| -> Vec<usize> {
+        let mut st = vec![0; rank];
+        let mut acc = 1;
+        for i in (0..rank).rev() {
+            st[i] = if s[i] == 1 { 0 } else { acc };
+            acc *= s[i];
+        }
+        st
+    };
+    let (sa, sb) = (strides(&ap), strides(&bp));
+    let n: usize = out.iter().product();
+    let mut v = Vec::with_capacity(n);
+    for i in 0..n {
+        let (mut rem, mut ia, mut ib) = (i, 0, 0);
+        for d in (0..rank).rev() {
+            let c = rem % out[d];
+            rem /= out[d];
+            ia += c * sa[d];
+            ib += c * sb[d];
+        }
+        v.push(scalar_op(op, a[ia], b[ib]));
+    }
+    (v, out)
+}
+
+/// Logical values of a `[d0,d1,d2,d3]` tensor stored as `raw` in the order
+/// of the axes `perm` (the tensor is the stored one with axes permuted):
+/// `logical[i0,i1,i2,i3] = raw at the stored position of (i0,i1,i2,i3)`.
+fn permuted_values(raw: &[f32], dims: [usize; 4], perm: [usize; 4]) -> Vec<f32> {
+    // Stored shape: stored axis k is logical axis perm[k].
+    let stored: Vec<usize> = perm.iter().map(|&p| dims[p]).collect();
+    let mut out = Vec::with_capacity(raw.len());
+    for i0 in 0..dims[0] {
+        for i1 in 0..dims[1] {
+            for i2 in 0..dims[2] {
+                for i3 in 0..dims[3] {
+                    let idx = [i0, i1, i2, i3];
+                    let mut off = 0;
+                    for k in 0..4 {
+                        off = off * stored[k] + idx[perm[k]];
+                    }
+                    out.push(raw[off]);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Deterministic values in [-1, 1].
 fn det(n: usize, seed: u32) -> Vec<f32> {
     (0..n).map(|i| ((i as f32) * 0.731 + seed as f32 * 1.37).sin()).collect()
@@ -882,6 +950,207 @@ fn main() -> Result<()> {
         }
         Ok(seen.join("; "))
     });
+
+    // ── Broadcast and strided binary ops (row, column, general kernels) ──
+    // Every reference comes from the raw values (`bcast_ref`), not from a
+    // CPU tensor or view. Each check compares `a OP b` and `b OP a` (the
+    // broadcast operand on either side), bit for bit.
+    {
+        let up = |v: &[f32], sh: &[usize]| Tensor::from_slice(v, sh.to_vec(), gpu);
+        // Both orders of `x OP y`, concatenated: [x OP y, y OP x].
+        let pair = |op: &str, x: &Tensor, xv: &[f32], xs: &[usize], y: &Tensor, yv: &[f32], ys: &[usize]| -> Result<(Tensor, Tensor)> {
+            let (mut r1, s1) = bcast_ref(op, xv, xs, yv, ys);
+            let (r2, _) = bcast_ref(op, yv, ys, xv, xs);
+            r1.extend(r2);
+            let n = r1.len();
+            let g = Tensor::cat(&[&binary(op, x, y)?.reshape([n / 2])?, &binary(op, y, x)?.reshape([n / 2])?], 0)?;
+            let _ = s1;
+            Ok((Tensor::from_vec(r1, [n], Device::Cpu)?, g))
+        };
+        let n_rows = 37usize;
+        for d in [1usize, 3, 5, 33, 127, 128] {
+            let full = det(n_rows * d, 100).iter().map(|v| v * 3.0).collect::<Vec<_>>();
+            let row = det(d, 101).iter().map(|v| v * 2.0 + 0.5).collect::<Vec<_>>();
+            let col = det(n_rows, 102).iter().map(|v| v * 2.0 - 0.25).collect::<Vec<_>>();
+            for op in FLAT_OPS {
+                h.check_exact(&format!("bcast [N,D] {op} [D] D={d} (both orders)"), || {
+                    pair(op, &up(&full, &[n_rows, d])?, &full, &[n_rows, d], &up(&row, &[d])?, &row, &[d])
+                });
+                h.check_exact(&format!("bcast [N,D] {op} [N,1] D={d} (both orders)"), || {
+                    pair(op, &up(&full, &[n_rows, d])?, &full, &[n_rows, d], &up(&col, &[n_rows, 1])?, &col, &[n_rows, 1])
+                });
+            }
+        }
+        // Outer: [N,1] op [1,D] (both operands broadcast).
+        for d in [5usize, 32] {
+            let col = det(11, 103);
+            let row = det(d, 104).iter().map(|v| v + 1.5).collect::<Vec<_>>();
+            for op in FLAT_OPS {
+                h.check_exact(&format!("bcast [N,1] {op} [1,D] D={d} (both orders)"), || {
+                    pair(op, &up(&col, &[11, 1])?, &col, &[11, 1], &up(&row, &[1, d])?, &row, &[1, d])
+                });
+            }
+        }
+        // Attention mask: [B,H,T,T] + [1,1,T,T].
+        for (t, op) in [(16usize, "add"), (33, "add"), (16, "sub")] {
+            let (b, hh) = (3usize, 2usize);
+            let x = det(b * hh * t * t, 105).iter().map(|v| v * 4.0).collect::<Vec<_>>();
+            let mut m = vec![0.0f32; t * t];
+            for i in 0..t {
+                for j in i + 1..t {
+                    m[i * t + j] = f32::NEG_INFINITY;
+                }
+            }
+            h.check_exact(&format!("bcast mask [3,2,{t},{t}] {op} [1,1,{t},{t}] (both orders)"), || {
+                pair(op, &up(&x, &[b, hh, t, t])?, &x, &[b, hh, t, t], &up(&m, &[1, 1, t, t])?, &m, &[1, 1, t, t])
+            });
+        }
+        // [B,H,T,Dh] * [1,1,T,Dh] with a contiguous, transposed (stored
+        // [B,H,Dh,T]) and heads/time swapped (stored [B,T,H,Dh]); and both
+        // operands strided.
+        {
+            let (b, hh, t, dh) = (3usize, 2usize, 16usize, 8usize);
+            let dims = [b, hh, t, dh];
+            let raw = det(b * hh * t * dh, 106);
+            let rope = det(t * dh, 107);
+            let ropev = |d: Device| Tensor::from_slice(&rope, [1, 1, t, dh], d);
+            h.check_exact("bcast [B,H,T,Dh] * [1,1,T,Dh], a contiguous (both orders)", || {
+                pair("mul", &up(&raw, &dims)?, &raw, &dims, &ropev(gpu)?, &rope, &[1, 1, t, dh])
+            });
+            let tr = permuted_values(&raw, dims, [0, 1, 3, 2]);
+            h.check_exact("bcast [B,H,T,Dh] * [1,1,T,Dh], a transposed (both orders)", || {
+                let a = up(&raw, &[b, hh, dh, t])?.transpose(2, 3)?;
+                pair("mul", &a, &tr, &dims, &ropev(gpu)?, &rope, &[1, 1, t, dh])
+            });
+            let sw = permuted_values(&raw, dims, [0, 2, 1, 3]);
+            h.check_exact("bcast [B,H,T,Dh] * [1,1,T,Dh], a heads/time swapped (both orders)", || {
+                let a = up(&raw, &[b, t, hh, dh])?.transpose(1, 2)?;
+                pair("mul", &a, &sw, &dims, &ropev(gpu)?, &rope, &[1, 1, t, dh])
+            });
+            h.check_exact("strided x strided [B,H,T,Dh] mul and div (both orders)", || {
+                let a = up(&raw, &[b, hh, dh, t])?.transpose(2, 3)?;
+                let c = up(&raw, &[b, t, hh, dh])?.transpose(1, 2)?.add_scalar(2.0)?;
+                let cv = sw.iter().map(|v| v + 2.0).collect::<Vec<_>>();
+                let (m, mg) = pair("mul", &a, &tr, &dims, &c, &cv, &dims)?;
+                let (q, qg) = pair("div", &a, &tr, &dims, &c, &cv, &dims)?;
+                Ok((Tensor::cat(&[&m, &q], 0)?, Tensor::cat(&[&mg, &qg], 0)?))
+            });
+        }
+        // A size-1 dimension in the middle.
+        {
+            let x = det(6 * 7, 108);
+            let r = det(7, 109).iter().map(|v| v + 2.0).collect::<Vec<_>>();
+            let c = det(6, 110).iter().map(|v| v - 2.0).collect::<Vec<_>>();
+            h.check_exact("bcast [6,1,7] sub [1,1,7] (both orders)", || {
+                pair("sub", &up(&x, &[6, 1, 7])?, &x, &[6, 1, 7], &up(&r, &[1, 1, 7])?, &r, &[1, 1, 7])
+            });
+            h.check_exact("bcast [6,1,7] div [6,1,1] (both orders)", || {
+                pair("div", &up(&x, &[6, 1, 7])?, &x, &[6, 1, 7], &up(&c, &[6, 1, 1])?, &c, &[6, 1, 1])
+            });
+        }
+        // Misaligned base pointers (views one element into a buffer).
+        {
+            let (nr, d) = (9usize, 32usize);
+            let x = det(nr * d, 111);
+            let r = det(d, 112).iter().map(|v| v + 1.25).collect::<Vec<_>>();
+            let c = det(nr, 113).iter().map(|v| v - 1.25).collect::<Vec<_>>();
+            let shifted = |v: &[f32], sh: &[usize]| -> Result<Tensor> { offset_by_one(v, gpu)?.reshape(sh.to_vec()) };
+            h.check_exact("bcast misaligned [N,D] sub [D] (both orders)", || {
+                pair("sub", &shifted(&x, &[nr, d])?, &x, &[nr, d], &up(&r, &[d])?, &r, &[d])
+            });
+            h.check_exact("bcast [N,D] div misaligned [D] (both orders)", || {
+                pair("div", &up(&x, &[nr, d])?, &x, &[nr, d], &shifted(&r, &[d])?, &r, &[d])
+            });
+            h.check_exact("bcast misaligned [N,D] sub [N,1] (both orders)", || {
+                pair("sub", &shifted(&x, &[nr, d])?, &x, &[nr, d], &up(&c, &[nr, 1])?, &c, &[nr, 1])
+            });
+        }
+        // NaN, infinities, signed zeros and zero divisors through a row
+        // broadcast: [13,13] op [13].
+        {
+            let sp = [
+                f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1.0, -1.0,
+                3.5, -2.25, f32::MAX, f32::MIN_POSITIVE, 1e-40, -7.0,
+            ];
+            let full: Vec<f32> = sp.iter().flat_map(|&v| std::iter::repeat(v).take(13)).collect();
+            for op in FLAT_OPS {
+                h.check_exact(&format!("bcast {op} NaN/inf/zero [13,13] with [13] (both orders)"), || {
+                    pair(op, &up(&full, &[13, 13])?, &full, &[13, 13], &up(&sp, &[13])?, &sp, &[13])
+                });
+            }
+        }
+        // Gradients through a broadcast (the backward reduces over rows).
+        for op in FLAT_OPS {
+            let (o, gx, gv) = (format!("bcast {op}: autograd output"), format!("bcast {op}: grad x [9,12]"), format!("bcast {op}: grad v [12]"));
+            h.group(&[o.as_str(), gx.as_str(), gv.as_str()], || {
+                both(gpu, |d| {
+                    let x = leaf(&det(9 * 12, 114), &[9, 12], d)?;
+                    let v = leaf(&det(12, 115).iter().map(|v| v * 2.0 + 2.5).collect::<Vec<_>>(), &[12], d)?;
+                    let z = forward_backward(|| binary(op, &x, &v))?;
+                    Ok(vec![z, grad(&x, "x")?, grad(&v, "v")?])
+                })
+            });
+        }
+        // Which kernel ran: names (and flags) from the launch attribution.
+        h.check_ok("broadcast kernels: launch names prove the path", || {
+            if !gpu.is_cuda() {
+                return Ok("self-test: no GPU launches to count".into());
+            }
+            let one = |what: &str, f: &dyn Fn() -> Result<Tensor>, want: &str, flags: &[&str]| -> Result<String> {
+                let l = launches_of(f)?;
+                match l.as_slice() {
+                    [(name, fl, 1)] if name == want && flags.iter().all(|x| fl.contains(x)) => Ok(format!("{what} -> {name} [{fl}]")),
+                    _ => Err(FerrumError::InternalError { message: format!("{what}: launches {l:?}, want one {want} with {flags:?}") }),
+                }
+            };
+            let x128 = up(&det(37 * 128, 120), &[37, 128])?;
+            let r128 = up(&det(128, 121), &[128])?;
+            let c37 = up(&det(37, 122), &[37, 1])?;
+            let x5 = up(&det(37 * 5, 123), &[37, 5])?;
+            let r5 = up(&det(5, 124), &[5])?;
+            let mask = up(&det(16 * 16, 125), &[1, 1, 16, 16])?;
+            let s4 = up(&det(3 * 2 * 16 * 16, 126), &[3, 2, 16, 16])?;
+            let rope = up(&det(16 * 8, 127), &[1, 1, 16, 8])?;
+            let tr = up(&det(3 * 2 * 16 * 8, 128), &[3, 2, 8, 16])?.transpose(2, 3)?;
+            let sw = up(&det(3 * 2 * 16 * 8, 129), &[3, 16, 2, 8])?.transpose(1, 2)?;
+            let colv = up(&det(11, 130), &[11, 1])?;
+            let rowv = up(&det(5, 131), &[1, 5])?;
+            let mut seen = Vec::new();
+            seen.push(one("[37,128] + [128]", &|| x128.add(&r128), "add_row", &["row,vec4", "u32"])?);
+            seen.push(one("[5] - [37,5]", &|| r5.sub(&x5), "sub_row", &["row,scalar"])?);
+            seen.push(one("[37,128] * [37,1]", &|| x128.mul(&c37), "mul_col", &["col,vec4"])?);
+            seen.push(one("[37,1] / [37,128]", &|| c37.div(&x128), "div_col", &["col,vec4"])?);
+            seen.push(one("mask [3,2,16,16] + [1,1,16,16]", &|| s4.add(&mask), "add_row", &["row,vec4,[6,256]"])?);
+            seen.push(one("transposed a * [1,1,T,Dh]", &|| tr.mul(&rope), "mul_nd", &["nd3"])?);
+            seen.push(one("heads-swapped a * [1,1,T,Dh]", &|| sw.mul(&rope), "mul_nd", &["nd4"])?);
+            seen.push(one("[11,1] / [1,5]", &|| colv.div(&rowv), "div_nd", &["nd2"])?);
+            Ok(seen.join("; "))
+        });
+        h.check_ok("broadcast kernels: same-shape stays flat, nothing uses the old kernel", || {
+            if !gpu.is_cuda() {
+                return Ok("self-test: no GPU launches to count".into());
+            }
+            let x = up(&det(64, 132), &[8, 8])?;
+            let l = launches_of(|| x.add(&x))?;
+            if !matches!(l.as_slice(), [(n, _, 1)] if n == "add_flat") {
+                return Err(FerrumError::InternalError { message: format!("same-shape add: {l:?}") });
+            }
+            let v = up(&det(8, 133), &[8])?;
+            let all = launches_of(|| -> Result<()> {
+                for op in FLAT_OPS {
+                    binary(op, &x, &v)?;
+                    binary(op, &v, &x)?;
+                    binary(op, &x.t()?, &x)?;
+                }
+                Ok(())
+            })?;
+            let old: Vec<_> = all.iter().filter(|(n, _, _)| FLAT_OPS.contains(&n.as_str())).collect();
+            if !old.is_empty() {
+                return Err(FerrumError::InternalError { message: format!("old strided kernel used: {old:?}") });
+            }
+            Ok(format!("add_flat; {} broadcast/strided launches, none on strided_binary_kernel", all.iter().map(|c| c.2).sum::<u64>()))
+        });
+    }
 
     // ── CIFAR-sized section ─────────────────────────────────────────
     // The checks above use tiny shapes. Training runs [128,3072] matmuls

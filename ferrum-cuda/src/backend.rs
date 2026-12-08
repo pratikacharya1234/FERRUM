@@ -155,13 +155,15 @@ impl GpuBackend for CudaComputeBackend {
     ) -> Result<(), String> {
         // Contiguous same-shape inputs (both `Tensor::cuda_binary` and
         // `cuda_binary_inplace` come through here) take the flat kernel;
-        // broadcast and strided views keep the strided one.
+        // broadcast and strided views take the broadcast path (row, column
+        // or general kernel after coalescing; the old strided kernel is its
+        // fallback).
         if kernel_launch::flat_binary_applies(op as u32, dims, a_strides, b_strides) {
             return kernel_launch::launch_flat_binary(a, b, out, op as u32, dims, a_strides, b_strides)
                 .map_err(|e| format!("flat_binary_kernel: {e}"));
         }
-        kernel_launch::launch_strided_binary(a, b, out, op as u32, dims, a_strides, b_strides)
-            .map_err(|e| format!("strided_binary_kernel: {e}"))
+        kernel_launch::launch_broadcast_binary(a, b, out, op as u32, dims, a_strides, b_strides)
+            .map_err(|e| format!("broadcast binary kernel: {e}"))
     }
 
     fn unary_f32(&self, input: u64, out: u64, n: usize, op: GpuUnaryOp) -> Result<(), String> {
