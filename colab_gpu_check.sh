@@ -259,18 +259,39 @@ gpu_clocks() {
     echo "GPU_CLOCKS at=$1 $(date -u +%H:%M:%SZ) sm,mem,power,temp,reasons_active,sw_power_cap,hw_slowdown,sw_thermal,hw_thermal,hw_power_brake: $line"
 }
 
+# Background GPU sampler around each timed run: nvidia-smi every 250 ms,
+# then one GPU_SAMPLES line with min/median/max SM clock, power and
+# temperature over the run. Logging only. Runs the command in this shell,
+# so run_capture's $out and $rc are kept.
+sample_stat() {  # $1 = column, $2 = file -> "min/median/max" or "n/a"
+    cut -d, -f"$1" "$2" | tr -d ' ' | grep -E '^[0-9]+(\.[0-9]+)?$' | sort -n |
+        awk '{ a[NR] = $1 } END { if (NR == 0) { print "n/a"; exit }
+             m = (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2
+             printf "%s/%s/%s", a[1], m, a[NR] }'
+}
+sampled() {  # $1 = section name, then the command
+    local name="$1"; shift
+    local f pid; f="$(mktemp)"
+    nvidia-smi --query-gpu=clocks.sm,power.draw,temperature.gpu --format=csv,noheader,nounits -lms 250 >"$f" 2>/dev/null &
+    pid=$!
+    "$@"
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    echo "GPU_SAMPLES section=$name n=$(grep -c . "$f") sm_mhz(min/med/max)=$(sample_stat 1 "$f") power_w=$(sample_stat 2 "$f") temp_c=$(sample_stat 3 "$f")"
+    rm -f "$f"
+}
+
 # ── 6. Matmul benchmark: FERRUM vs PyTorch ────────────────────────────
 section "Matmul benchmark: FERRUM"
 gpu_clocks benchmarks_start
 FERRUM_BENCH=""
 if [ "$BUILT" = 1 ]; then
-    run_capture "$EX/gpu_matmul_bench"; FERRUM_BENCH="$out"; frc=$rc
+    sampled matmul_ferrum run_capture "$EX/gpu_matmul_bench"; FERRUM_BENCH="$out"; frc=$rc
     echo "$FERRUM_BENCH"; echo "(exit $frc)"
 fi
 section "Matmul benchmark: PyTorch"
 TORCH_BENCH=""
 if [ -n "$PY" ] && "$PY" -c 'import torch' 2>/dev/null; then
-    run_capture "$PY" ferrum-examples/examples/gpu_matmul_bench.py; TORCH_BENCH="$out"; trc=$rc
+    sampled matmul_pytorch run_capture "$PY" ferrum-examples/examples/gpu_matmul_bench.py; TORCH_BENCH="$out"; trc=$rc
     echo "$TORCH_BENCH"; echo "(exit $trc)"
 else
     echo "PyTorch is not importable (Colab ships it; run: pip install torch)."
@@ -363,7 +384,7 @@ if [ "$BUILT" != 1 ]; then
 elif [ "$SHAKES_OK" != 1 ]; then
     record FAIL "train_shakespeare FERRUM GPU" "no Tiny Shakespeare at $SHAKES"
 else
-    run_capture "$EX/train_shakespeare" --data "$SHAKES" --out "$REPO/target/shakespeare_ferrum_gpu" \
+    sampled train_ferrum run_capture "$EX/train_shakespeare" --data "$SHAKES" --out "$REPO/target/shakespeare_ferrum_gpu" \
         --device cuda --ckpt-every 200 "${LM_ARGS[@]}"
     echo "$out"; FERRUM_LM="$out"
     IFS='|' read -r st det <<<"$(lm_status "$out" "$rc" "Cuda(0)")"
@@ -374,7 +395,7 @@ if [ "$SHAKES_OK" != 1 ]; then
 elif [ -z "$PY" ] || ! "$PY" -c 'import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)' 2>/dev/null; then
     record FAIL "train_shakespeare PyTorch GPU" "PyTorch with CUDA not available"
 else
-    run_capture "$PY" ferrum-examples/examples/train_shakespeare.py --data "$SHAKES" \
+    sampled train_pytorch run_capture "$PY" ferrum-examples/examples/train_shakespeare.py --data "$SHAKES" \
         --out "$REPO/target/shakespeare_torch_gpu" --device cuda "${LM_ARGS[@]}"
     echo "$out"; TORCH_LM="$out"
     IFS='|' read -r st det <<<"$(lm_status "$out" "$rc" "cuda")"
@@ -424,7 +445,7 @@ for B in 16 256; do
     elif [ "$SHAKES_OK" != 1 ]; then
         record FAIL "profile one step batch $B" "no Tiny Shakespeare at $SHAKES"; continue
     fi
-    run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20 --profile
+    sampled "profile_b$B" run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20 --profile
     echo "$out"
     line="$(echo "$out" | grep -E '^PROFILE ' | tail -1)"
     ops="$(echo "$out" | grep -E '^PROFILE_OPS ' | tail -1)"
@@ -459,7 +480,7 @@ if [ "$BUILT" != 1 ] || [ "$SHAKES_OK" != 1 ]; then
 else
     sweep_ok=1
     for B in 16 64 256; do
-        run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20 --no-ops
+        sampled "sweep_ferrum_b$B" run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20 --no-ops
         echo "$out" | grep -E '^(step time|PROFILE )'
         fl="$(echo "$out" | grep -E '^PROFILE ' | tail -1)"
         [ $rc -eq 0 ] && [ -n "$fl" ] || { echo "FERRUM batch $B: exit $rc"; sweep_ok=0; }
@@ -467,7 +488,7 @@ else
         fms="$(echo "$fl" | tr ' ' '\n' | sed -n 's/^step_ms=//p')"
         ttps=""; tms=""
         if [ -n "$PY" ] && "$PY" -c 'import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)' 2>/dev/null; then
-            run_capture "$PY" ferrum-examples/examples/train_shakespeare.py --data "$SHAKES" \
+            sampled "sweep_pytorch_b$B" run_capture "$PY" ferrum-examples/examples/train_shakespeare.py --data "$SHAKES" \
                 --out "$REPO/target/sweep_torch_$B" --device cuda --batch "$B" --steps 30 --warmup 5 \
                 --eval-every 1000 --eval-batches 1 --sample-len 0
             ttps="$(result_field "$out" tokens_per_sec)"

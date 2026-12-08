@@ -237,6 +237,9 @@ fn main() -> ferrum::core::Result<()> {
     // Launches of each step: gradient clipping adds one launch per
     // parameter on the steps where the norm exceeds the limit.
     let mut step_launches: Vec<u64> = Vec::with_capacity(a.steps);
+    // Launch + cuBLAS time of the profiled steps from the event timers, to
+    // cross-check the per-op attribution (profile runs only).
+    let mut event_ms: Option<f64> = None;
     if a.profile {
         // Same number of steps again, now with a sync around every call.
         gpu::set_profiling(true);
@@ -254,6 +257,7 @@ fn main() -> ferrum::core::Result<()> {
         let copies = ms(GpuEvent::HostToDevice) + ms(GpuEvent::DeviceToHost) + ms(GpuEvent::DeviceToDevice);
         let alloc = ms(GpuEvent::Alloc) + ms(GpuEvent::Free) + ms(GpuEvent::Memset);
         let counted = ms(GpuEvent::Cublas) + ms(GpuEvent::Launch) + copies + alloc;
+        event_ms = Some(ms(GpuEvent::Cublas) + ms(GpuEvent::Launch));
         let host = (wall - counted).max(0.0);
         println!("\nprofiled step (sync around every call): {wall:.2} ms");
         for (name, t) in [
@@ -284,7 +288,7 @@ fn main() -> ferrum::core::Result<()> {
         println!("\n{line}");
         return Ok(());
     }
-    let ops_line = report_ops(&gpu::op_stats(), launches, a.steps, a.top, a.profile);
+    let ops_line = report_ops(&gpu::op_stats(), launches, a.steps, a.top, a.profile, event_ms);
     let peak_gbs = peak.as_ref().map(|p| p.0);
     let ops_line = format!("{ops_line}{}", report_shapes(&gpu::op_stats(), a.steps, peak_gbs.unwrap_or(f64::NAN), a.profile));
     let launches_line = report_launches(&gpu::launch_stats(), launches, a.steps, a.launch_top, a.profile, peak_gbs);
@@ -330,7 +334,14 @@ fn or_none(s: &str) -> &str {
 
 /// Print the per-op tables and return the `PROFILE_OPS` line. `ops` holds
 /// `steps` steps; `launches` is the launch counter over the same steps.
-fn report_ops(ops: &BTreeMap<OpKey, OpCount>, launches: u64, steps: usize, top: usize, timed: bool) -> String {
+fn report_ops(
+    ops: &BTreeMap<OpKey, OpCount>,
+    launches: u64,
+    steps: usize,
+    top: usize,
+    timed: bool,
+    event_ms: Option<f64>,
+) -> String {
     let n = steps as f64;
     let per = |c: u64| c as f64 / n;
     let fmt_count = |c: u64| {
@@ -416,6 +427,48 @@ fn report_ops(ops: &BTreeMap<OpKey, OpCount>, launches: u64, steps: usize, top: 
         fmt_count(attributed), fmt_count(launches), if diff == 0 { "0".to_string() } else { format!("{:.2}", diff as f64 / n) }
     );
 
+    // GPU ms per phase x layer (kernels and cuBLAS, sync around every
+    // call), with two sum checks: the cells add up to the per-op total, and
+    // that total matches the Launch + cuBLAS event timers of the same steps.
+    let mut ms_parts = (Vec::new(), Vec::new());
+    if timed {
+        let ms_cell = |p: &str, l: &str| -> f64 {
+            ops.iter().filter(|(k, _)| k.phase == p && k.layer == l).map(|(_, c)| c.nanos as f64).sum::<f64>() / n / 1e6 + 0.0 // + 0.0: an empty sum is -0.0
+        };
+        println!("\nGPU ms per step by phase and layer type (kernels + cuBLAS, sync around every call):");
+        print!("  {:<14}", "layer");
+        for p in &phases { print!(" {:>10}", or_none(p)); }
+        println!(" {:>10}", "total");
+        let mut cells_total = 0.0;
+        for l in &layers {
+            let row: Vec<f64> = phases.iter().map(|p| ms_cell(p, l)).collect();
+            let t: f64 = row.iter().sum();
+            if t == 0.0 { continue; }
+            print!("  {:<14}", or_none(l));
+            for c in &row { print!(" {:>10.3}", c); }
+            println!(" {:>10.3}", t);
+            cells_total += t;
+            ms_parts.1.push(format!("{}:{t:.3}", or_none(l)));
+        }
+        print!("  {:<14}", "total");
+        for p in &phases {
+            let t: f64 = layers.iter().map(|l| ms_cell(p, l)).sum();
+            print!(" {:>10.3}", t);
+            if t > 0.0 { ms_parts.0.push(format!("{}:{t:.3}", or_none(p))); }
+        }
+        println!(" {:>10.3}", cells_total);
+        let op_total = total_ns as f64 / n / 1e6;
+        match event_ms {
+            Some(ev) => println!(
+                "  check: cells sum to {cells_total:.3} ms/step, per-op total {op_total:.3} ms/step (difference {:.3}), \
+                 Launch+cuBLAS event timers {ev:.3} ms/step (difference {:.3})",
+                cells_total - op_total,
+                op_total - ev
+            ),
+            None => println!("  check: cells sum to {cells_total:.3} ms/step, per-op total {op_total:.3} ms/step (difference {:.3})", cells_total - op_total),
+        }
+    }
+
     // Every (phase, layer, op).
     println!("\nkernel launches per step by phase, layer and op:");
     println!("  {:<10} {:<14} {:<20} {:>10}", "phase", "layer", "op", "launches");
@@ -430,13 +483,15 @@ fn report_ops(ops: &BTreeMap<OpKey, OpCount>, launches: u64, steps: usize, top: 
     }
 
     format!(
-        "PROFILE_OPS steps={steps} launches={} attributed={} top_launches={} top_ms={} phase={} layer={}",
+        "PROFILE_OPS steps={steps} launches={} attributed={} top_launches={} top_ms={} phase={} layer={} phase_ms={} layer_ms={}",
         fmt_count(launches),
         fmt_count(attributed),
         top_launches.join(","),
         if top_ms.is_empty() { "-".to_string() } else { top_ms.join(",") },
         phase_parts.join(","),
         layer_parts.join(","),
+        if ms_parts.0.is_empty() { "-".to_string() } else { ms_parts.0.join(",") },
+        if ms_parts.1.is_empty() { "-".to_string() } else { ms_parts.1.join(",") },
     )
 }
 
