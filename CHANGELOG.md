@@ -3,6 +3,34 @@
 All notable changes to FERRUM. Versions follow [SemVer](https://semver.org/);
 while the version is 0.x, a minor release may break the API.
 
+## Unreleased (perf-b2)
+
+Stage 1 of the per-token work: softmax only. No other kernel changed.
+
+- Evidence (T4, batch 256, log `gpu_check_20261208-071219Z.log` at 84124b7):
+  softmax was 5 calls, 76.8 ms per step, 15.4 ms per call, 11.1% of the
+  profiled step. It runs on the attention scores, `[B, H, T, T]` =
+  `[256, 4, 128, 128]` F32, along the last axis (rows of 128). Reading x and
+  writing y once is 134 MB, a floor of 0.42 ms per call at a T4's 320 GB/s;
+  the old kernel took about 37x that. `gpu_profile` now prints the shape,
+  dtype, axis and this floor for softmax, log_softmax and softmax_backward
+  (`--peak-gbs`, default 320).
+- Forward, last axis: a row-parallel kernel replaces the one-thread-per-row
+  kernel: one warp per row up to 1,024 elements, one 256-thread block per
+  row above, coalesced loads, warp-shuffle reductions, max-subtracted.
+  softmax and log_softmax share it. Other axes keep the old kernel.
+- Backward, last axis on the GPU: `dx = y * (g - sum(g * y))` is one fused
+  kernel instead of four launches (mul, sum_dim, sub, mul). Per step this
+  removes 15 launches (20 -> 5): a batch-16 step makes 1,583 kernel launches
+  without gradient clipping and 1,631 with it (1,598 and 1,646 before).
+- `gpu_smoke`: 27 new checks (151 in all): softmax forward and gradient
+  against the CPU for rows of 1, 5, 32, 33, 128, 1000 and 4097, large values
+  (about 5e4, which overflow without the max subtraction), rows of equal
+  values, a causal-masked `[2,3,16,16]`, log_softmax with rows of 4097, and
+  a check that the backward is one launch.
+
+No speed claim: the next Colab log decides.
+
 ## Unreleased (perf-b1)
 
 Measurement only; no kernel changed.

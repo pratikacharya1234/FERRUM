@@ -165,6 +165,15 @@ pub trait GpuBackend: Send + Sync {
         log: bool,
     ) -> Result<(), String>;
 
+    /// Softmax backward over the last axis of contiguous `[rows, len]`
+    /// tensors in one call: `dx = y * (g - sum(g * y))` per row, from the
+    /// softmax output `y` and the output gradient `g`. A backend without it
+    /// returns an error and the caller composes the primitive ops.
+    fn softmax_backward_f32(&self, y: u64, g: u64, dx: u64, rows: usize, len: usize) -> Result<(), String> {
+        let _ = (y, g, dx, rows, len);
+        Err("softmax_backward_f32 not implemented by this backend".into())
+    }
+
     /// `op` over `n` contiguous elements into `out`, and its local
     /// derivative into `deriv` unless `deriv` is 0.
     fn activation_f32(&self, input: u64, out: u64, deriv: u64, n: usize, op: GpuActivation) -> Result<(), String>;
@@ -396,6 +405,30 @@ pub fn op_stats() -> BTreeMap<OpKey, OpCount> {
 /// Clear the per-op totals.
 pub fn reset_op_stats() {
     OP_STATS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    OP_SHAPES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Shapes seen by an attributed op: `(op, description)` -> `(calls, bytes)`.
+static OP_SHAPES: Mutex<BTreeMap<(&'static str, String), (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+/// With op attribution on, note that op `op` (named as in [`record_op`]) ran
+/// on a tensor described by `desc` (shape, dtype, dim) and must read plus
+/// write at least `bytes` bytes of device memory. Does nothing while
+/// attribution is off; `desc` is built only by the closure, so a caller
+/// pays nothing then.
+pub fn note_op_shape(op: &'static str, bytes: u64, desc: impl FnOnce() -> String) {
+    if !op_attribution() {
+        return;
+    }
+    let mut m = OP_SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry((op, desc())).or_default();
+    e.0 += 1;
+    e.1 += bytes;
+}
+
+/// Snapshot of [`note_op_shape`] totals: `(op, description)` -> `(calls, bytes)`.
+pub fn op_shapes() -> BTreeMap<(&'static str, String), (u64, u64)> {
+    OP_SHAPES.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Restores the previous phase or layer when dropped. Inert (sets and

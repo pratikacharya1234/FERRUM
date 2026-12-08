@@ -215,7 +215,8 @@ stand-in for the CUDA libraries that does no math, so call counts, not
 timings). The 6be8679 logs count 1,612 launches, 168 cuBLAS calls and 0
 allocations per step on the A100.
 
-**Kernel launches per step: 1,598 without gradient clipping, 1,646 with it.**
+**Kernel launches per step: 1,598 without gradient clipping, 1,646 with it**
+(through perf-b1; perf-b2 fuses the softmax backward: 1,583 and 1,631).
 When the gradient norm exceeds the limit, `clip_grad_norm_` scales each of
 the 48 parameter gradients, one `mul_scalar` launch each. The 1,612 in the
 logs (printed unrounded as 1612.4) is the average over the 20 measured steps:

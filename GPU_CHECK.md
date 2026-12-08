@@ -10,7 +10,7 @@ What it runs, in order:
 1. `nvidia-smi` and the git commit.
 2. Rust 1.83+, installed if missing.
 3. A release build with `ferrum-core`'s `cuda` feature.
-4. The `gpu_smoke` example: all 124 checks must pass. It runs every check and
+4. The `gpu_smoke` example: all 151 checks must pass. It runs every check and
    lists each failure.
 5. The `ferrum-cuda` unit tests with `FERRUM_REQUIRE_GPU=1`, so the 19 GPU
    tests fail instead of returning early.

@@ -30,6 +30,10 @@ const STRIDED_BINARY_KERNEL: &str = "strided_binary_kernel";
 const STRIDED_COPY_KERNEL: &str = "strided_copy_kernel";
 const REDUCE_DIM_KERNEL: &str = "reduce_dim_kernel";
 const SOFTMAX_KERNEL: &str = "softmax_kernel";
+const SOFTMAX_ROWS_WARP_KERNEL: &str = "softmax_rows_warp_kernel";
+const SOFTMAX_ROWS_BLOCK_KERNEL: &str = "softmax_rows_block_kernel";
+const SOFTMAX_BACKWARD_ROWS_WARP_KERNEL: &str = "softmax_backward_rows_warp_kernel";
+const SOFTMAX_BACKWARD_ROWS_BLOCK_KERNEL: &str = "softmax_backward_rows_block_kernel";
 const ACTIVATION_KERNEL: &str = "activation_kernel";
 const RELU_BACKWARD_KERNEL: &str = "relu_backward_kernel";
 const EMBEDDING_KERNEL: &str = "embedding_kernel";
@@ -302,6 +306,138 @@ extern "C" __global__ void softmax_kernel(
 }
 "#;
 
+/// Row-parallel softmax / log-softmax over the last axis of a contiguous
+/// `[rows, len]` input, and the fused softmax backward
+/// `dx = y * (g - sum(g * y))` over the same layout.
+///
+/// `*_warp_kernel`: one 32-thread warp per row (8 rows per 256-thread
+/// block), for rows of up to `SOFTMAX_WARP_MAX_LEN` elements. `*_block_kernel`:
+/// one 256-thread block per row, for longer rows. Lanes read consecutive
+/// elements (coalesced); reductions are warp shuffles, then shared memory
+/// across the warps of a block. Max-subtracted, so large inputs do not
+/// overflow; a row whose values are all equal gives `1 / len` everywhere.
+/// Same formulas as `softmax_kernel`: `y = exp(x - m) / s` and
+/// `log y = x - m - log(s)`.
+const SRC_SOFTMAX_ROWS: &str = r#"
+#define FULL_MASK 0xffffffffu
+#define NEG_INF __int_as_float(0xff800000)
+
+__device__ __forceinline__ float warp_max(float v) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(FULL_MASK, v, o));
+    return v;
+}
+__device__ __forceinline__ float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(FULL_MASK, v, o);
+    return v;
+}
+// Block-wide max / sum for blockDim.x a multiple of 32, at most 1024.
+// Every thread gets the result. `red` holds 32 floats.
+__device__ float block_max(float v, float* red) {
+    unsigned int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = warp_max(v);
+    __syncthreads();  // a previous reduction may still be reading red[0]
+    if (lane == 0) red[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        v = warp_max(lane < nw ? red[lane] : NEG_INF);
+        if (lane == 0) red[0] = v;
+    }
+    __syncthreads();
+    return red[0];
+}
+__device__ float block_sum(float v, float* red) {
+    unsigned int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = warp_sum(v);
+    __syncthreads();
+    if (lane == 0) red[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        v = warp_sum(lane < nw ? red[lane] : 0.0f);
+        if (lane == 0) red[0] = v;
+    }
+    __syncthreads();
+    return red[0];
+}
+
+extern "C" __global__ void softmax_rows_warp_kernel(
+    const float* __restrict__ in, float* __restrict__ out,
+    unsigned int rows, unsigned int len, unsigned int log_out
+) {
+    size_t row = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    unsigned int lane = threadIdx.x & 31;
+    if (row >= rows) return;  // whole warp: row is the same for all 32 lanes
+    const float* x = in + row * len;
+    float* y = out + row * len;
+    float m = NEG_INF;
+    for (unsigned int j = lane; j < len; j += 32) m = fmaxf(m, x[j]);
+    m = warp_max(m);
+    float s = 0.0f;
+    for (unsigned int j = lane; j < len; j += 32) s += expf(x[j] - m);
+    s = warp_sum(s);
+    if (log_out) {
+        float ls = logf(s);
+        for (unsigned int j = lane; j < len; j += 32) y[j] = x[j] - m - ls;
+    } else {
+        for (unsigned int j = lane; j < len; j += 32) y[j] = expf(x[j] - m) / s;
+    }
+}
+
+extern "C" __global__ void softmax_rows_block_kernel(
+    const float* __restrict__ in, float* __restrict__ out,
+    unsigned int rows, unsigned int len, unsigned int log_out
+) {
+    __shared__ float red[32];
+    size_t row = blockIdx.x;
+    if (row >= rows) return;  // whole block
+    const float* x = in + row * len;
+    float* y = out + row * len;
+    float m = NEG_INF;
+    for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) m = fmaxf(m, x[j]);
+    m = block_max(m, red);
+    float s = 0.0f;
+    for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) s += expf(x[j] - m);
+    s = block_sum(s, red);
+    if (log_out) {
+        float ls = logf(s);
+        for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) y[j] = x[j] - m - ls;
+    } else {
+        for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) y[j] = expf(x[j] - m) / s;
+    }
+}
+
+extern "C" __global__ void softmax_backward_rows_warp_kernel(
+    const float* __restrict__ y, const float* __restrict__ g, float* __restrict__ dx,
+    unsigned int rows, unsigned int len
+) {
+    size_t row = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    unsigned int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const float* yr = y + row * len;
+    const float* gr = g + row * len;
+    float* d = dx + row * len;
+    float dot = 0.0f;
+    for (unsigned int j = lane; j < len; j += 32) dot += gr[j] * yr[j];
+    dot = warp_sum(dot);
+    for (unsigned int j = lane; j < len; j += 32) d[j] = (gr[j] - dot) * yr[j];
+}
+
+extern "C" __global__ void softmax_backward_rows_block_kernel(
+    const float* __restrict__ y, const float* __restrict__ g, float* __restrict__ dx,
+    unsigned int rows, unsigned int len
+) {
+    __shared__ float red[32];
+    size_t row = blockIdx.x;
+    if (row >= rows) return;
+    const float* yr = y + row * len;
+    const float* gr = g + row * len;
+    float* d = dx + row * len;
+    float dot = 0.0f;
+    for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) dot += gr[j] * yr[j];
+    dot = block_sum(dot, red);
+    for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) d[j] = (gr[j] - dot) * yr[j];
+}
+"#;
+
 /// GELU (exact, erf form; op 0) or SiLU (op 1) over `n` elements, and the
 /// local derivative into `deriv` unless it is null. Same formulas as the
 /// CPU path in `ferrum_nn::activation`.
@@ -415,6 +551,10 @@ fn kernel_source(name: &str) -> &'static str {
         STRIDED_COPY_KERNEL => SRC_STRIDED_COPY,
         REDUCE_DIM_KERNEL => SRC_REDUCE_DIM,
         SOFTMAX_KERNEL => SRC_SOFTMAX,
+        SOFTMAX_ROWS_WARP_KERNEL
+        | SOFTMAX_ROWS_BLOCK_KERNEL
+        | SOFTMAX_BACKWARD_ROWS_WARP_KERNEL
+        | SOFTMAX_BACKWARD_ROWS_BLOCK_KERNEL => SRC_SOFTMAX_ROWS,
         ACTIVATION_KERNEL => SRC_ACTIVATION,
         RELU_BACKWARD_KERNEL => SRC_RELU_BACKWARD,
         EMBEDDING_KERNEL => SRC_EMBEDDING,
@@ -977,19 +1117,62 @@ macro_rules! kernel_args {
     };
 }
 
+/// Longest row handled one warp per row; longer rows get a block each.
+pub const SOFTMAX_WARP_MAX_LEN: usize = 1024;
+/// Threads per block of the row-parallel softmax kernels.
+const SOFTMAX_ROWS_BLOCK: u32 = 256;
+
 /// Softmax (`log_out` false) or log-softmax along the middle axis of a
-/// contiguous `[outer, dim, inner]` tensor.
+/// contiguous `[outer, dim, inner]` tensor. When `inner` is 1 (the last axis)
+/// this runs the row-parallel kernels; otherwise `softmax_kernel`, one
+/// thread per (outer, inner) pair.
 pub fn launch_softmax(in_ptr: u64, out_ptr: u64, outer: usize, dim: usize, inner: usize, log_out: bool) -> CudaResult<()> {
     let rows = to_u32(outer * inner, "softmax rows")?;
     to_u32(outer * dim * inner, "softmax elements")?;
     if rows == 0 || dim == 0 {
         return Ok(());
     }
+    let op = if log_out { "log_softmax" } else { "softmax" };
+    if inner == 1 {
+        let (f, grid) = softmax_rows_config(SOFTMAX_ROWS_WARP_KERNEL, SOFTMAX_ROWS_BLOCK_KERNEL, rows, dim)?;
+        let (mut i, mut o) = (in_ptr as *mut c_void, out_ptr as *mut c_void);
+        let (mut r, mut l, mut lg) = (rows, dim as u32, log_out as u32);
+        let mut args = kernel_args!(i, o, r, l, lg);
+        return cuda_launch_kernel_op(op, f, (grid, 1, 1), (SOFTMAX_ROWS_BLOCK, 1, 1), 0, &mut args);
+    }
     let f = get_kernel(SOFTMAX_KERNEL)?;
     let (mut i, mut o) = (in_ptr as *mut c_void, out_ptr as *mut c_void);
     let (mut a, mut d, mut b, mut l) = (outer as u32, dim as u32, inner as u32, log_out as u32);
     let mut args = kernel_args!(i, o, a, d, b, l);
-    cuda_launch_kernel_op(if log_out { "log_softmax" } else { "softmax" }, f, (grid_for(rows), 1, 1), (256, 1, 1), 0, &mut args)
+    cuda_launch_kernel_op(op, f, (grid_for(rows), 1, 1), (256, 1, 1), 0, &mut args)
+}
+
+/// Kernel and grid for `rows` rows of `len` elements: the warp kernel (8
+/// rows per block) up to `SOFTMAX_WARP_MAX_LEN`, else the block kernel.
+fn softmax_rows_config(warp: &'static str, block: &'static str, rows: u32, len: usize) -> CudaResult<(*mut c_void, u32)> {
+    to_u32(len, "softmax row length")?;
+    if len <= SOFTMAX_WARP_MAX_LEN {
+        Ok((get_kernel(warp)?, rows.div_ceil(SOFTMAX_ROWS_BLOCK / 32)))
+    } else {
+        Ok((get_kernel(block)?, rows))
+    }
+}
+
+/// Fused softmax backward over the last axis of contiguous `[rows, len]`
+/// tensors: `dx = y * (g - sum(g * y))` per row, from the softmax output
+/// `y` and the output gradient `g`. One launch.
+pub fn launch_softmax_backward(y_ptr: u64, g_ptr: u64, dx_ptr: u64, rows: usize, len: usize) -> CudaResult<()> {
+    let rows = to_u32(rows, "softmax rows")?;
+    to_u32(rows as usize * len, "softmax elements")?;
+    if rows == 0 || len == 0 {
+        return Ok(());
+    }
+    let (f, grid) =
+        softmax_rows_config(SOFTMAX_BACKWARD_ROWS_WARP_KERNEL, SOFTMAX_BACKWARD_ROWS_BLOCK_KERNEL, rows, len)?;
+    let (mut y, mut g, mut d) = (y_ptr as *mut c_void, g_ptr as *mut c_void, dx_ptr as *mut c_void);
+    let (mut r, mut l) = (rows, len as u32);
+    let mut args = kernel_args!(y, g, d, r, l);
+    cuda_launch_kernel_op("softmax_backward", f, (grid, 1, 1), (SOFTMAX_ROWS_BLOCK, 1, 1), 0, &mut args)
 }
 
 /// GELU (`op` 0) or SiLU (`op` 1); `deriv_ptr` 0 skips the derivative.

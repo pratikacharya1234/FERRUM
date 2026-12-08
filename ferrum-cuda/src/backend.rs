@@ -215,6 +215,10 @@ impl GpuBackend for CudaComputeBackend {
             .map_err(|e| format!("softmax_kernel: {e}"))
     }
 
+    fn softmax_backward_f32(&self, y: u64, g: u64, dx: u64, rows: usize, len: usize) -> Result<(), String> {
+        kernel_launch::launch_softmax_backward(y, g, dx, rows, len).map_err(|e| format!("softmax_backward: {e}"))
+    }
+
     fn activation_f32(&self, input: u64, out: u64, deriv: u64, n: usize, op: GpuActivation) -> Result<(), String> {
         kernel_launch::launch_activation(input, out, deriv, op as u32, n)
             .map_err(|e| format!("activation_kernel: {e}"))

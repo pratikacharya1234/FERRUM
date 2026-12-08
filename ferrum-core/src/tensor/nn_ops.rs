@@ -46,6 +46,11 @@ impl Tensor {
             let inner: usize = shape[dim + 1..].iter().product();
             let x = self.contiguous()?;
             let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            // Profile only: what the softmax runs on, and its memory floor
+            // (read x once, write y once).
+            crate::gpu::note_op_shape(if log { "log_softmax" } else { "softmax" }, 2 * 4 * self.numel() as u64, || {
+                format!("{:?} {:?} dim={dim} rows={} row_len={} inner={inner}", shape, self.dtype, outer * inner, shape[dim])
+            });
             backend
                 .softmax_f32(x.cuda_elem_ptr(), out.cuda_elem_ptr(), outer, shape[dim], inner, log)
                 .map_err(|e| FerrumError::InternalError { message: format!("CUDA softmax failed: {e}") })?;
@@ -55,6 +60,41 @@ impl Tensor {
         {
             let _ = (dim, log);
             Self::no_cuda("softmax")
+        }
+    }
+
+    /// Softmax backward along the last axis of CUDA F32 tensors in one
+    /// kernel: `dx = y * (g - sum(g * y, -1))`, where `self` is the softmax
+    /// output `y` and `grad` the gradient of the output. `grad` is made
+    /// contiguous first if it is not.
+    pub fn cuda_softmax_backward_last_dim(&self, grad: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        {
+            let backend = self.cuda_f32_backend("softmax_backward")?;
+            grad.cuda_f32_backend("softmax_backward")?;
+            if self.shape() != grad.shape() || self.shape().is_empty() {
+                return Err(FerrumError::InvalidShape {
+                    message: format!("softmax_backward: y {:?} and grad {:?}", self.shape(), grad.shape()),
+                });
+            }
+            let len = *self.shape().last().unwrap();
+            let rows = if len == 0 { 0 } else { self.numel() / len };
+            let y = self.contiguous()?;
+            let g = grad.contiguous()?;
+            let dx = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            // Profile only: read y and g, write dx.
+            crate::gpu::note_op_shape("softmax_backward", 3 * 4 * self.numel() as u64, || {
+                format!("{:?} {:?} dim={} rows={rows} row_len={len} inner=1", self.shape(), self.dtype, self.shape().len() - 1)
+            });
+            backend
+                .softmax_backward_f32(y.cuda_elem_ptr(), g.cuda_elem_ptr(), dx.cuda_elem_ptr(), rows, len)
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA softmax backward failed: {e}") })?;
+            Ok(dx)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = grad;
+            Self::no_cuda("softmax_backward")
         }
     }
 
