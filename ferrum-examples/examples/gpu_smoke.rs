@@ -1656,6 +1656,168 @@ fn main() -> Result<()> {
         });
     }
 
+    // ── Backward computes gradients only for operands that require grad ──
+    // add/sub/mul/div with b broadcast [1,5] against a [4,3,5], and a
+    // batched matmul [2,4,6] @ [6,5]: the skipped side would need a
+    // reduction (sum_dim) or a cuBLAS call. For each op: the gradients
+    // that are computed are bit-identical to the run where both operands
+    // require grad; an operand that does not require grad gets no
+    // gradient; the launches of its gradient are gone.
+    {
+        let counting = gpu.is_cuda();
+        type Events = Vec<(String, String, String, u64)>;
+        let count = |ev: &Events, op: &str| -> u64 { ev.iter().filter(|e| e.1 == op).map(|e| e.3).sum() };
+        let cublas = |ev: &Events| -> u64 { ev.iter().filter(|e| e.0 == "Cublas").map(|e| e.3).sum() };
+        let shapes = |op: &str| -> ([usize; 3], Vec<usize>) {
+            if op == "matmul" { ([2, 4, 6], vec![6, 5]) } else { ([4, 3, 5], vec![1, 5]) }
+        };
+        let apply = |op: &str, a: &Tensor, b: &Tensor| -> Result<Tensor> {
+            if op == "matmul" { a.matmul(b) } else { binary(op, a, b) }
+        };
+        // (grad a, grad b, launch events of forward + backward, output requires grad)
+        let run = |op: &str, ra: bool, rb: bool| -> Result<(Option<Tensor>, Option<Tensor>, Events, bool)> {
+            let (ash, bsh) = shapes(op);
+            let bvals: Vec<f32> = det(bsh.iter().product(), 311).iter().map(|v| if op == "div" { v + 2.0 } else { *v }).collect();
+            let a = Tensor::from_slice(&det(ash.iter().product(), 310), ash.to_vec(), gpu)?.with_requires_grad(ra);
+            let b = Tensor::from_slice(&bvals, bsh, gpu)?.with_requires_grad(rb);
+            let mut out_rg = false;
+            let ev = gpu_events_of(|| {
+                forward_backward(|| {
+                    let y = apply(op, &a, &b)?;
+                    out_rg = y.requires_grad();
+                    Ok(y)
+                })
+            })?;
+            Ok((a.grad(), b.grad(), ev, out_rg))
+        };
+        let err = |m: String| FerrumError::InternalError { message: m };
+        for op in ["add", "sub", "mul", "div", "matmul"] {
+            let both = run(op, true, true);
+            let a_only = run(op, true, false);
+            let b_only = run(op, false, true);
+            let neither = run(op, false, false);
+            h.check_exact(&format!("{op} backward, only a requires grad: grad a bit-identical to both requiring"), || {
+                let (Ok(x), Ok(y)) = (&both, &a_only) else { return Err(err("run failed".into())) };
+                Ok((x.0.clone().ok_or_else(|| err("both: no grad a".into()))?, y.0.clone().ok_or_else(|| err("a only: no grad a".into()))?))
+            });
+            h.check_exact(&format!("{op} backward, only b requires grad: grad b bit-identical to both requiring"), || {
+                let (Ok(x), Ok(y)) = (&both, &b_only) else { return Err(err("run failed".into())) };
+                Ok((x.1.clone().ok_or_else(|| err("both: no grad b".into()))?, y.1.clone().ok_or_else(|| err("b only: no grad b".into()))?))
+            });
+            h.check_ok(&format!("{op} backward: constants get no gradient and no launch for it (a only, b only, neither)"), || {
+                let (Ok(x), Ok(ya), Ok(yb), Ok(yn)) = (&both, &a_only, &b_only, &neither) else {
+                    return Err(err("run failed".into()));
+                };
+                if ya.1.is_some() || yb.0.is_some() || yn.0.is_some() || yn.1.is_some() || yn.3 {
+                    return Err(err(format!(
+                        "a constant got a gradient or the output requires grad: a-only b {:?}, b-only a {:?}, neither {:?}/{:?}/{}",
+                        ya.1.is_some(), yb.0.is_some(), yn.0.is_some(), yn.1.is_some(), yn.3
+                    )));
+                }
+                if !counting {
+                    return Ok("self-test: grads only; no GPU launches to count".into());
+                }
+                let total = |ev: &Events| ev.iter().map(|e| e.3).sum::<u64>();
+                // b is the broadcast side (sum_dim to reduce its gradient);
+                // for matmul each gradient is one cuBLAS call.
+                let ok = if op == "matmul" {
+                    cublas(&x.2) == 3 && cublas(&ya.2) == 2 && cublas(&yb.2) == 2 && cublas(&yn.2) == 1
+                        && count(&ya.2, "sum_dim") == 0 && count(&yb.2, "sum_dim") > 0
+                } else {
+                    count(&x.2, "sum_dim") > 0 && count(&ya.2, "sum_dim") == 0 && count(&yb.2, "sum_dim") > 0
+                        && (op != "div" || count(&ya.2, "pow_scalar") == 0)
+                };
+                let summary = format!(
+                    "launches+cuBLAS both {} a-only {} b-only {} neither {}; cuBLAS {}/{}/{}/{}; sum_dim {}/{}/{}/{}",
+                    total(&x.2), total(&ya.2), total(&yb.2), total(&yn.2),
+                    cublas(&x.2), cublas(&ya.2), cublas(&yb.2), cublas(&yn.2),
+                    count(&x.2, "sum_dim"), count(&ya.2, "sum_dim"), count(&yb.2, "sum_dim"), count(&yn.2, "sum_dim")
+                );
+                // Skipping b (broadcast) always saves launches. Skipping a
+                // saves none for add/sub: grad a is grad_output itself.
+                let fewer = total(&ya.2) < total(&x.2)
+                    && if op == "add" || op == "sub" { total(&yb.2) == total(&x.2) } else { total(&yb.2) < total(&x.2) };
+                if ok && fewer { Ok(summary) } else { Err(err(format!("{summary}; events a-only {:?}", ya.2))) }
+            });
+        }
+
+        // A view of a requires-grad tensor: x (constant) @ wᵀ, wᵀ a
+        // transpose view of the leaf w. w gets its gradient, bit-identical
+        // to the run where x also requires grad; x gets none; one cuBLAS
+        // call fewer.
+        let view_run = |rx: bool| -> Result<(Option<Tensor>, Option<Tensor>, Events)> {
+            let w = leaf(&det(30, 320), &[5, 6], gpu)?;
+            let x = Tensor::from_slice(&det(48, 321), [2, 4, 6], gpu)?.with_requires_grad(rx);
+            let ev = gpu_events_of(|| forward_backward(|| x.matmul(&w.transpose(0, 1)?)))?;
+            Ok((w.grad(), x.grad(), ev))
+        };
+        let (v_both, v_w) = (view_run(true), view_run(false));
+        h.check_exact("view of a requires-grad leaf (x @ wᵀ, x constant): grad w bit-identical to x requiring", || {
+            let (Ok(a), Ok(b)) = (&v_both, &v_w) else { return Err(err("run failed".into())) };
+            Ok((a.0.clone().ok_or_else(|| err("both: no grad w".into()))?, b.0.clone().ok_or_else(|| err("x constant: no grad w".into()))?))
+        });
+        h.check_ok("view of a requires-grad leaf: constant x gets no gradient, one cuBLAS call fewer", || {
+            let (Ok(a), Ok(b)) = (&v_both, &v_w) else { return Err(err("run failed".into())) };
+            if b.1.is_some() {
+                return Err(err("constant x got a gradient".into()));
+            }
+            if !counting {
+                return Ok("self-test: grads only".into());
+            }
+            if cublas(&a.2) == 3 && cublas(&b.2) == 2 {
+                Ok(format!("cuBLAS {} -> {}", cublas(&a.2), cublas(&b.2)))
+            } else {
+                Err(err(format!("cuBLAS {} -> {}, want 3 -> 2", cublas(&a.2), cublas(&b.2))))
+            }
+        });
+
+        // requires_grad changed between steps on the same two tensors
+        // (a [4,3,5], b [1,5], a * b): step 1 a only, step 2 b only, step 3
+        // a only again. Each step's gradients match the single-step runs
+        // bit for bit, a gradient is never added while its tensor does not
+        // require grad, and b's reduction runs only in step 2.
+        h.check_ok("requires_grad changed between steps (a, then b, then a): grads and launches follow the flag", || {
+            let mut a = Tensor::from_slice(&det(60, 310), [4, 3, 5], gpu)?.with_requires_grad(true);
+            let mut b = Tensor::from_slice(&det(5, 311), [1, 5], gpu)?;
+            let step = |a: &Tensor, b: &Tensor| -> Result<Events> { gpu_events_of(|| forward_backward(|| a.mul(b))) };
+            let bits = |t: &Option<Tensor>| -> Result<Option<Vec<u32>>> {
+                t.as_ref().map(|t| t.to_vec::<f32>().map(|v| v.iter().map(|x| x.to_bits()).collect())).transpose()
+            };
+            let ev1 = step(&a, &b)?;
+            let (ga1, gb1) = (bits(&a.grad())?, bits(&b.grad())?);
+            a.set_requires_grad(false);
+            b.set_requires_grad(true);
+            let ev2 = step(&a, &b)?;
+            let (ga2, gb2) = (bits(&a.grad())?, bits(&b.grad())?);
+            a.set_requires_grad(true);
+            b.set_requires_grad(false);
+            let ev3 = step(&a, &b)?;
+            let (ga3, gb3) = (bits(&a.grad())?, bits(&b.grad())?);
+            let (Ok(single_a), Ok(single_b)) = (run("mul", true, false), run("mul", false, true)) else {
+                return Err(err("single-step run failed".into()));
+            };
+            let (sa, sb) = (bits(&single_a.0)?, bits(&single_b.1)?);
+            // Step 3 adds a's gradient to the one kept from step 1: 2x, exact.
+            let doubled: Option<Vec<u32>> = sa.as_ref().map(|v| v.iter().map(|x| (f32::from_bits(*x) * 2.0).to_bits()).collect());
+            let mut why = Vec::new();
+            if ga1.is_none() || ga1 != sa { why.push("step 1: grad a differs from the a-only run"); }
+            if gb1.is_some() { why.push("step 1: constant b got a gradient"); }
+            if ga2 != ga1 { why.push("step 2: grad a changed while a did not require grad"); }
+            if gb2.is_none() || gb2 != sb { why.push("step 2: grad b differs from the b-only run"); }
+            if ga3 != doubled { why.push("step 3: grad a is not step 1 + step 3"); }
+            if gb3 != gb2 { why.push("step 3: grad b changed while b did not require grad"); }
+            let sd = [count(&ev1, "sum_dim"), count(&ev2, "sum_dim"), count(&ev3, "sum_dim")];
+            if counting && !(sd[0] == 0 && sd[1] > 0 && sd[2] == 0) {
+                why.push("sum_dim (b's reduction) should run in step 2 only");
+            }
+            if why.is_empty() {
+                Ok(format!("sum_dim per step {sd:?}"))
+            } else {
+                Err(err(format!("{} (sum_dim per step {sd:?})", why.join("; "))))
+            }
+        });
+    }
+
     // ── CIFAR-sized section ─────────────────────────────────────────
     // The checks above use tiny shapes. Training runs [128,3072] matmuls
     // and the full cross-entropy chain; replicate both here and compare
