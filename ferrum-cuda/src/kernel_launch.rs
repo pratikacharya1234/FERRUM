@@ -69,6 +69,7 @@ const ACTIVATION_BACKWARD_KERNEL: &str = "activation_backward_kernel";
 const RELU_BACKWARD_KERNEL: &str = "relu_backward_kernel";
 const EMBEDDING_KERNEL: &str = "embedding_kernel";
 const EMBEDDING_BACKWARD_KERNEL: &str = "embedding_backward_kernel";
+const EMBEDDING_BACKWARD_ORDERED_KERNEL: &str = "embedding_backward_ordered_kernel";
 const FILL_KERNEL: &str = "fill_kernel";
 /// Fused rotary embedding, forward and backward (`SRC_ROPE`).
 const ROPE_KERNEL: &str = "rope_kernel";
@@ -1281,6 +1282,36 @@ extern "C" __global__ void rope_kernel(
 }
 "#;
 
+/// Diagnostic embedding backward with a fixed summation order (selected by
+/// `FERRUM_DETERMINISTIC_EMBEDDING=1`): one thread per weight element
+/// `(k, c)` adds `g[r, c]` over the rows `r` with `idx[r] == k`, in
+/// increasing `r`, and writes the sum (0 for unused rows and the padding
+/// row). No atomics, so the result is the same on every run. Each thread
+/// reads every index: `num * rows` index reads, fine for a diagnostic.
+const SRC_EMBEDDING_BACKWARD_ORDERED: &str = r#"
+extern "C" __global__ void embedding_backward_ordered_kernel(
+    const float* __restrict__ g,
+    const long long* __restrict__ idx,
+    float* __restrict__ gw,
+    unsigned int rows,
+    unsigned int num,
+    unsigned int dim,
+    long long padding
+) {
+    unsigned int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= num * dim) return;
+    unsigned int k = t / dim;
+    unsigned int c = t % dim;
+    float acc = 0.0f;
+    if ((long long)k != padding) {
+        for (unsigned int r = 0; r < rows; ++r) {
+            if (idx[r] == (long long)k) acc += g[(size_t)r * dim + c];
+        }
+    }
+    gw[t] = acc;
+}
+"#;
+
 /// `out[i] = value` over `n` elements.
 const SRC_FILL: &str = r#"
 extern "C" __global__ void fill_kernel(float* __restrict__ out, float value, unsigned int n) {
@@ -1298,6 +1329,7 @@ fn kernel_source(name: &str) -> &'static str {
         STRIDED_BINARY_KERNEL => SRC_STRIDED_BINARY,
         STRIDED_COPY_KERNEL => SRC_STRIDED_COPY,
         FLAT_BINARY_KERNEL => SRC_FLAT_BINARY,
+        EMBEDDING_BACKWARD_ORDERED_KERNEL => SRC_EMBEDDING_BACKWARD_ORDERED,
         n if n.starts_with("bcast_row_") || n.starts_with("bcast_col_") || n.starts_with("nd_binary_r") => {
             SRC_BCAST_BINARY
         }
@@ -2612,6 +2644,9 @@ pub fn launch_embedding_backward(
     dim: usize,
     padding: i64,
 ) -> CudaResult<()> {
+    if embedding_backward_ordered() {
+        return launch_embedding_backward_ordered(g_ptr, idx_ptr, gw_ptr, rows, num, dim, padding);
+    }
     launch_fill(gw_ptr, 0.0, num * dim)?;
     let total = to_u32(rows * dim, "embedding gradient elements")?;
     if total == 0 {
@@ -2628,6 +2663,40 @@ pub fn launch_embedding_backward(
         bytes: 12 * rows as u64 * dim as u64 + 8 * rows as u64,
     };
     cuda_launch_kernel_desc("embedding_backward", desc, f, (grid_for(total), 1, 1), (256, 1, 1), 0, &mut args)
+}
+
+/// Whether `FERRUM_DETERMINISTIC_EMBEDDING=1` asks for the fixed-order
+/// embedding backward (read once per process). Diagnostic, off by default.
+pub fn embedding_backward_ordered() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_DETERMINISTIC_EMBEDDING").as_deref() == Ok("1"))
+}
+
+/// [`launch_embedding_backward`] in a fixed summation order
+/// (`embedding_backward_ordered_kernel`); writes every element of `gw`.
+fn launch_embedding_backward_ordered(
+    g_ptr: u64,
+    idx_ptr: u64,
+    gw_ptr: u64,
+    rows: usize,
+    num: usize,
+    dim: usize,
+    padding: i64,
+) -> CudaResult<()> {
+    let total = to_u32(num * dim, "embedding weight elements")?;
+    if total == 0 {
+        return Ok(());
+    }
+    let f = get_kernel(EMBEDDING_BACKWARD_ORDERED_KERNEL)?;
+    let (mut g, mut ix, mut gw) = (g_ptr as *mut c_void, idx_ptr as *mut c_void, gw_ptr as *mut c_void);
+    let (mut r, mut nm, mut d, mut pad) = (to_u32(rows, "embedding rows")?, num as u32, dim as u32, padding);
+    let mut args = kernel_args!(g, ix, gw, r, nm, d, pad);
+    let desc = || LaunchDesc {
+        sig: format!("grad[{rows},{dim}] idx[{rows}] -> [{num},{dim}]"),
+        flags: "ordered".into(),
+        bytes: 4 * (rows * dim + num * dim) as u64 + 8 * (rows * num) as u64,
+    };
+    cuda_launch_kernel_desc("embedding_backward_ordered", desc, f, (grid_for(total), 1, 1), (256, 1, 1), 0, &mut args)
 }
 
 /// `out[i] = value` over `n` floats.
