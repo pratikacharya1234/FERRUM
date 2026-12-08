@@ -235,6 +235,10 @@ impl crate::function::Function for BackwardFnAdapter {
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
         self.0.backward(saved, grad_output)
     }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        self.0.backward_needed(saved, grad_output, needs)
+    }
     
     fn clone_box(&self) -> Box<dyn crate::function::Function> {
         Box::new(BackwardFnAdapter(self.0.clone_box()))

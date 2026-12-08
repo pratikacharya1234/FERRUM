@@ -92,8 +92,9 @@ pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
         // to the layer that recorded it.
         let _scope = ferrum_core::gpu::layer_scope(node.scope);
 
-        // Compute gradients for inputs
-        let input_grads = node.backward(&grad_output)?;
+        // Compute gradients for the inputs that require grad; an input
+        // that does not (a constant: RoPE tables, mask, rotation) gets none.
+        let input_grads = node.backward_needed(&grad_output)?;
 
         // Route each input gradient by position: to the input tensor itself
         // (leaves and intermediates that require grad), and to the producer

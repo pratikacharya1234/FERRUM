@@ -85,6 +85,15 @@ impl Node {
     pub fn backward(&self, grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
         self.function.backward(&self.saved_tensors, grad_output)
     }
+
+    /// [`Self::backward`], computing only the gradients of inputs that
+    /// require grad now (read from the inputs at backward time, so a flag
+    /// changed after an earlier step is honoured). Without recorded input
+    /// tensors every gradient is computed.
+    pub fn backward_needed(&self, grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        let needs: SmallVec<[bool; 4]> = self.input_tensors.iter().map(|t| t.requires_grad()).collect();
+        self.function.backward_needed(&self.saved_tensors, grad_output, &needs)
+    }
 }
 
 impl std::fmt::Debug for Node {

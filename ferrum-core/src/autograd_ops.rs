@@ -31,9 +31,31 @@ pub trait BackwardFn: Send + Sync {
         saved_tensors: &[Tensor],
         grad_output: &Tensor,
     ) -> Result<Vec<Option<Tensor>>>;
-    
+
+    /// [`Self::backward`], told which inputs need a gradient: `needs[i]` is
+    /// false when input `i` does not require grad, and the function may then
+    /// return `None` for it without computing it. `needs` is empty when the
+    /// caller does not know; then every gradient is wanted. The default
+    /// computes all of them; [`AddBackward`], [`SubBackward`],
+    /// [`MulBackward`], [`DivBackward`] and [`MatMulBackward`] skip.
+    fn backward_needed(
+        &self,
+        saved_tensors: &[Tensor],
+        grad_output: &Tensor,
+        needs: &[bool],
+    ) -> Result<Vec<Option<Tensor>>> {
+        let _ = needs;
+        self.backward(saved_tensors, grad_output)
+    }
+
     /// Clone into a boxed trait object.
     fn clone_box(&self) -> Box<dyn BackwardFn>;
+}
+
+/// Whether input `i` needs a gradient (`needs` empty: every input does).
+#[inline]
+pub fn input_needed(needs: &[bool], i: usize) -> bool {
+    needs.get(i).copied().unwrap_or(true)
 }
 
 // ============================================================================
@@ -270,10 +292,14 @@ pub struct AddBackward {
 impl BackwardFn for AddBackward {
     fn name(&self) -> &'static str { "add_backward" }
     
-    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
-        let grad_a = reduce_to_shape(grad_output, &self.a_shape)?;
-        let grad_b = reduce_to_shape(grad_output, &self.b_shape)?;
-        Ok(vec![Some(grad_a), Some(grad_b)])
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, _saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        let grad_a = if input_needed(needs, 0) { Some(reduce_to_shape(grad_output, &self.a_shape)?) } else { None };
+        let grad_b = if input_needed(needs, 1) { Some(reduce_to_shape(grad_output, &self.b_shape)?) } else { None };
+        Ok(vec![grad_a, grad_b])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
@@ -291,10 +317,15 @@ pub struct SubBackward {
 impl BackwardFn for SubBackward {
     fn name(&self) -> &'static str { "sub_backward" }
     
-    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
-        let grad_a = reduce_to_shape(grad_output, &self.a_shape)?;
-        let grad_b = reduce_to_shape(&grad_output.neg()?, &self.b_shape)?;
-        Ok(vec![Some(grad_a), Some(grad_b)])
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, _saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        let grad_a = if input_needed(needs, 0) { Some(reduce_to_shape(grad_output, &self.a_shape)?) } else { None };
+        let grad_b =
+            if input_needed(needs, 1) { Some(reduce_to_shape(&grad_output.neg()?, &self.b_shape)?) } else { None };
+        Ok(vec![grad_a, grad_b])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
@@ -310,10 +341,14 @@ impl BackwardFn for MulBackward {
     fn name(&self) -> &'static str { "mul_backward" }
     
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
         let (a, b) = (&saved[0], &saved[1]);
-        let grad_a = reduce_to_shape(&grad_output.mul(b)?, a.shape_obj())?;
-        let grad_b = reduce_to_shape(&grad_output.mul(a)?, b.shape_obj())?;
-        Ok(vec![Some(grad_a), Some(grad_b)])
+        let grad_a = if input_needed(needs, 0) { Some(reduce_to_shape(&grad_output.mul(b)?, a.shape_obj())?) } else { None };
+        let grad_b = if input_needed(needs, 1) { Some(reduce_to_shape(&grad_output.mul(a)?, b.shape_obj())?) } else { None };
+        Ok(vec![grad_a, grad_b])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
@@ -329,11 +364,19 @@ impl BackwardFn for DivBackward {
     fn name(&self) -> &'static str { "div_backward" }
     
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
         let (a, b) = (&saved[0], &saved[1]);
-        let grad_a = reduce_to_shape(&grad_output.div(b)?, a.shape_obj())?;
-        let b_sq = b.pow(2.0)?;
-        let grad_b = reduce_to_shape(&grad_output.mul(&a.neg()?)?.div(&b_sq)?, b.shape_obj())?;
-        Ok(vec![Some(grad_a), Some(grad_b)])
+        let grad_a = if input_needed(needs, 0) { Some(reduce_to_shape(&grad_output.div(b)?, a.shape_obj())?) } else { None };
+        let grad_b = if input_needed(needs, 1) {
+            let b_sq = b.pow(2.0)?;
+            Some(reduce_to_shape(&grad_output.mul(&a.neg()?)?.div(&b_sq)?, b.shape_obj())?)
+        } else {
+            None
+        };
+        Ok(vec![grad_a, grad_b])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
@@ -352,13 +395,22 @@ impl BackwardFn for MatMulBackward {
     fn name(&self) -> &'static str { "matmul_backward" }
     
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
         let (a, b) = (&saved[0], &saved[1]);
-        let grad_a = grad_output.matmul(&b.transpose(-1, -2)?)?;
-        let grad_b = a.transpose(-1, -2)?.matmul(grad_output)?;
-        Ok(vec![
-            Some(reduce_to_shape(&grad_a, a.shape_obj())?),
-            Some(reduce_to_shape(&grad_b, b.shape_obj())?),
-        ])
+        let grad_a = if input_needed(needs, 0) {
+            Some(reduce_to_shape(&grad_output.matmul(&b.transpose(-1, -2)?)?, a.shape_obj())?)
+        } else {
+            None
+        };
+        let grad_b = if input_needed(needs, 1) {
+            Some(reduce_to_shape(&a.transpose(-1, -2)?.matmul(grad_output)?, b.shape_obj())?)
+        } else {
+            None
+        };
+        Ok(vec![grad_a, grad_b])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
