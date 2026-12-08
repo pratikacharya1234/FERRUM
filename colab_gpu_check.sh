@@ -55,7 +55,7 @@ export FERRUM_REQUIRE_GPU=1
 # Defaults only: full-FP32 matmul and a real GPU run of gpu_smoke.
 unset FERRUM_ALLOW_TF32 FERRUM_SMOKE_SELFTEST
 # gpu_smoke checks in this commit; fewer passing means some did not run.
-SMOKE_CHECKS=310
+SMOKE_CHECKS=322
 export CARGO_TERM_COLOR=never
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
 
@@ -243,8 +243,25 @@ else
     record FAIL "ferrum-cuda tests" "exit $rc; ${#missing[@]} of ${#GPU_TESTS[@]} GPU tests not ok: ${missing[*]:-none}"
 fi
 
+# GPU clocks, power, temperature and throttle reasons, logged at the start
+# and end of the benchmark sections (6-9) and before the profile, to tell a
+# slower session from a slower build. Logging only; nothing is checked.
+# Newer drivers call the throttle reasons clocks_event_reasons; older ones
+# only know clocks_throttle_reasons.
+gpu_clocks() {
+    local q="clocks.sm,clocks.mem,power.draw,temperature.gpu"
+    local line
+    line="$(nvidia-smi --query-gpu="$q,clocks_event_reasons.active,clocks_event_reasons.sw_power_cap,clocks_event_reasons.hw_slowdown,clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.hw_power_brake_slowdown" --format=csv,noheader 2>/dev/null | head -1)" \
+        || line=""
+    if [ -z "$line" ] || [[ "$line" == *"Field"* ]]; then
+        line="$(nvidia-smi --query-gpu="$q,clocks_throttle_reasons.active,clocks_throttle_reasons.sw_power_cap,clocks_throttle_reasons.hw_slowdown,clocks_throttle_reasons.sw_thermal_slowdown,clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.hw_power_brake_slowdown" --format=csv,noheader 2>&1 | head -1)"
+    fi
+    echo "GPU_CLOCKS at=$1 $(date -u +%H:%M:%SZ) sm,mem,power,temp,reasons_active,sw_power_cap,hw_slowdown,sw_thermal,hw_thermal,hw_power_brake: $line"
+}
+
 # ── 6. Matmul benchmark: FERRUM vs PyTorch ────────────────────────────
 section "Matmul benchmark: FERRUM"
+gpu_clocks benchmarks_start
 FERRUM_BENCH=""
 if [ "$BUILT" = 1 ]; then
     run_capture "$EX/gpu_matmul_bench"; FERRUM_BENCH="$out"; frc=$rc
@@ -389,6 +406,7 @@ fi
 
 # ── 8. Profile one training step, batch 16 and batch 256 ──────────────
 section "Profile: one train_shakespeare step on GPU (batch 16 and 256)"
+gpu_clocks profile_start
 # Per batch size: counts per step (kernel launches, cuBLAS calls,
 # cuMemAlloc/cuMemFree, copies and bytes, syncs) from ferrum_core::gpu::stats;
 # then the same steps with a device sync around every call, to split the time
@@ -485,6 +503,7 @@ else
         record FAIL "batch sweep" "a run failed; see the section above"
     fi
 fi
+gpu_clocks benchmarks_end
 
 # ── 10. CIFAR-10 on GPU (FERRUM_SKIP_CIFAR=1 turns it off) ────────────
 section "CIFAR-10 short run on GPU"

@@ -276,6 +276,53 @@ fn permuted_values(raw: &[f32], dims: [usize; 4], perm: [usize; 4]) -> Vec<f32> 
     out
 }
 
+/// Logical values of the tensor stored row-major as `stored` (`raw`) with
+/// every axis reversed (`transpose(0,R-1)`, `transpose(1,R-2)`, ...): the
+/// element at logical index `(i0..iR-1)` is the stored one at `(iR-1..i0)`.
+fn reversed_values(raw: &[f32], stored: &[usize]) -> Vec<f32> {
+    let r = stored.len();
+    let logical: Vec<usize> = stored.iter().rev().copied().collect();
+    let mut st = vec![1usize; r];
+    for k in (0..r.saturating_sub(1)).rev() {
+        st[k] = st[k + 1] * stored[k + 1];
+    }
+    (0..raw.len())
+        .map(|i| {
+            let (mut rem, mut off) = (i, 0);
+            for k in (0..r).rev() {
+                off += (rem % logical[k]) * st[r - 1 - k];
+                rem /= logical[k];
+            }
+            raw[off]
+        })
+        .collect()
+}
+
+/// Reverse every axis of `t` with transposes (a view; no copy).
+fn reverse_axes(t: &Tensor) -> Result<Tensor> {
+    let r = t.ndim();
+    let mut v = t.clone();
+    for k in 0..r / 2 {
+        v = v.transpose(k as i64, (r - 1 - k) as i64)?;
+    }
+    Ok(v)
+}
+
+/// Forces the `_u64` broadcast kernels while alive (test hook), and turns
+/// that off again when dropped, error or panic included.
+struct ForceU64;
+impl ForceU64 {
+    fn on() -> Self {
+        ferrum_cuda::kernel_launch::set_bcast_force_u64(true);
+        ForceU64
+    }
+}
+impl Drop for ForceU64 {
+    fn drop(&mut self) {
+        ferrum_cuda::kernel_launch::set_bcast_force_u64(false);
+    }
+}
+
 /// Deterministic values in [-1, 1].
 fn det(n: usize, seed: u32) -> Vec<f32> {
     (0..n).map(|i| ((i as f32) * 0.731 + seed as f32 * 1.37).sin()).collect()
@@ -1150,6 +1197,98 @@ fn main() -> Result<()> {
             }
             Ok(format!("add_flat; {} broadcast/strided launches, none on strided_binary_kernel", all.iter().map(|c| c.2).sum::<u64>()))
         });
+
+        // Kernels no check above reaches: the general kernel at rank 1, 5
+        // and 6, and every _u64 variant (forced by the test hook on small
+        // tensors). Bit-exact against raw-value references, both orders.
+        {
+            // Rank 1: [1000] op [1] (a scalar broadcast; no row/column form).
+            let x1 = det(1000, 140).iter().map(|v| v * 3.0).collect::<Vec<_>>();
+            let s1 = [1.75f32];
+            // Rank 5 and 6: every axis reversed against a contiguous operand,
+            // so no two dimensions merge.
+            let st5 = [2usize, 3, 4, 5, 6];
+            let st6 = [2usize, 3, 2, 3, 2, 3];
+            let raw5 = det(st5.iter().product(), 141);
+            let raw6 = det(st6.iter().product(), 142);
+            let (l5, l6): (Vec<usize>, Vec<usize>) = (st5.iter().rev().copied().collect(), st6.iter().rev().copied().collect());
+            let (v5, v6) = (reversed_values(&raw5, &st5), reversed_values(&raw6, &st6));
+            let c5 = det(raw5.len(), 143).iter().map(|v| v + 2.5).collect::<Vec<_>>();
+            let c6 = det(raw6.len(), 144).iter().map(|v| v - 2.5).collect::<Vec<_>>();
+            // Rank 2 to 4 general shapes and the row/column kernels, reused
+            // under the u64 hook.
+            let col11 = det(11, 145);
+            let row5 = det(5, 146).iter().map(|v| v + 1.5).collect::<Vec<_>>();
+            let (b, hh, t, dh) = (3usize, 2usize, 16usize, 8usize);
+            let d4 = [b, hh, t, dh];
+            let raw4 = det(b * hh * t * dh, 147);
+            let rope = det(t * dh, 148).iter().map(|v| v + 2.0).collect::<Vec<_>>();
+            let tr4 = permuted_values(&raw4, d4, [0, 1, 3, 2]);
+            let sw4 = permuted_values(&raw4, d4, [0, 2, 1, 3]);
+            let full = det(37 * 128, 149);
+            let rowv = det(128, 150).iter().map(|v| v + 1.25).collect::<Vec<_>>();
+            let colv = det(37, 151).iter().map(|v| v - 1.25).collect::<Vec<_>>();
+
+            type Case<'a> = (&'a str, &'a str, Box<dyn Fn() -> Result<(Tensor, Tensor)> + 'a>, Box<dyn Fn() -> Result<Tensor> + 'a>, &'a str);
+            let cases: Vec<Case> = vec![
+                ("rank 1: [1000] sub [1]", "sub_nd", Box::new(|| pair("sub", &up(&x1, &[1000])?, &x1, &[1000], &up(&s1, &[1])?, &s1, &[1])),
+                    Box::new(|| up(&x1, &[1000])?.sub(&up(&s1, &[1])?)), "nd1"),
+                ("rank 2: [11,1] div [1,5]", "div_nd", Box::new(|| pair("div", &up(&col11, &[11, 1])?, &col11, &[11, 1], &up(&row5, &[1, 5])?, &row5, &[1, 5])),
+                    Box::new(|| up(&col11, &[11, 1])?.div(&up(&row5, &[1, 5])?)), "nd2"),
+                ("rank 3: transposed [B,H,T,Dh] mul [1,1,T,Dh]", "mul_nd", Box::new(|| pair("mul", &up(&raw4, &[b, hh, dh, t])?.transpose(2, 3)?, &tr4, &d4, &up(&rope, &[1, 1, t, dh])?, &rope, &[1, 1, t, dh])),
+                    Box::new(|| up(&raw4, &[b, hh, dh, t])?.transpose(2, 3)?.mul(&up(&rope, &[1, 1, t, dh])?)), "nd3"),
+                ("rank 4: heads/time swapped [B,H,T,Dh] sub [1,1,T,Dh]", "sub_nd", Box::new(|| pair("sub", &up(&raw4, &[b, t, hh, dh])?.transpose(1, 2)?, &sw4, &d4, &up(&rope, &[1, 1, t, dh])?, &rope, &[1, 1, t, dh])),
+                    Box::new(|| up(&raw4, &[b, t, hh, dh])?.transpose(1, 2)?.sub(&up(&rope, &[1, 1, t, dh])?)), "nd4"),
+                ("rank 5: axes reversed [6,5,4,3,2] div contiguous", "div_nd", Box::new(|| pair("div", &reverse_axes(&up(&raw5, &st5)?)?, &v5, &l5, &up(&c5, &l5)?, &c5, &l5)),
+                    Box::new(|| reverse_axes(&up(&raw5, &st5)?)?.div(&up(&c5, &l5)?)), "nd5"),
+                ("rank 6: axes reversed [3,2,3,2,3,2] sub contiguous", "sub_nd", Box::new(|| pair("sub", &reverse_axes(&up(&raw6, &st6)?)?, &v6, &l6, &up(&c6, &l6)?, &c6, &l6)),
+                    Box::new(|| reverse_axes(&up(&raw6, &st6)?)?.sub(&up(&c6, &l6)?)), "nd6"),
+                ("row: [37,128] div [128]", "div_row", Box::new(|| pair("div", &up(&full, &[37, 128])?, &full, &[37, 128], &up(&rowv, &[128])?, &rowv, &[128])),
+                    Box::new(|| up(&full, &[37, 128])?.div(&up(&rowv, &[128])?)), "row,vec4"),
+                ("col: [37,128] sub [37,1]", "sub_col", Box::new(|| pair("sub", &up(&full, &[37, 128])?, &full, &[37, 128], &up(&colv, &[37, 1])?, &colv, &[37, 1])),
+                    Box::new(|| up(&full, &[37, 128])?.sub(&up(&colv, &[37, 1])?)), "col,vec4"),
+            ];
+            for (what, _, f, _, tag) in &cases {
+                if tag.starts_with("nd1") || tag.starts_with("nd5") || tag.starts_with("nd6") {
+                    h.check_exact(&format!("bcast general kernel {what} (both orders)"), || f());
+                }
+            }
+            for (what, _, f, _, _) in &cases {
+                h.check_exact(&format!("bcast u64 kernel (forced) {what} (both orders)"), || {
+                    let _u64 = ForceU64::on();
+                    f()
+                });
+            }
+            h.check_ok("bcast kernel coverage: launch names (u32 rank 1/5/6, every u64 kernel)", || {
+                if !gpu.is_cuda() {
+                    return Ok("self-test: no GPU launches to count".into());
+                }
+                let mut seen = Vec::new();
+                for (wide, list) in [(false, &cases[..]), (true, &cases[..])] {
+                    for (what, want, _, single, tag) in list {
+                        if !wide && !(tag.starts_with("nd1") || tag.starts_with("nd5") || tag.starts_with("nd6")) {
+                            continue;
+                        }
+                        let width = if wide { "u64" } else { "u32" };
+                        let l = {
+                            let _g = wide.then(ForceU64::on);
+                            launches_of(|| single())?
+                        };
+                        match l.as_slice() {
+                            [(name, fl, 1)] if name == want && fl.contains(tag) && fl.ends_with(width) => {
+                                seen.push(format!("{what} -> {name} [{fl}]"))
+                            }
+                            _ => {
+                                return Err(FerrumError::InternalError {
+                                    message: format!("{what} ({width}): launches {l:?}, want one {want} with {tag} and {width}"),
+                                })
+                            }
+                        }
+                    }
+                }
+                Ok(seen.join("; "))
+            });
+        }
     }
 
     // ── CIFAR-sized section ─────────────────────────────────────────

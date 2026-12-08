@@ -1411,6 +1411,16 @@ pub fn bcast_needs_u64(c: &CoalescedBinary) -> bool {
     n >= BCAST_U32_LIMIT || reach(&c.a) >= BCAST_U32_LIMIT || reach(&c.b) >= BCAST_U32_LIMIT
 }
 
+/// Test hook: when set, every broadcast/strided launch uses the `_u64`
+/// kernels, so they can be checked against references on small tensors.
+static BCAST_FORCE_U64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Force the `_u64` broadcast kernels for every launch (`true`) or pick by
+/// size again (`false`). For tests only (gpu_smoke); it is process-wide.
+pub fn set_bcast_force_u64(on: bool) {
+    BCAST_FORCE_U64.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Threads per block and most blocks of the broadcast kernels (grid-stride
 /// beyond that).
 const BCAST_BLOCK: u32 = 256;
@@ -1475,7 +1485,7 @@ pub fn launch_broadcast_binary(
     }
     let c = coalesce_binary(dims, a_strides, b_strides);
     let n: usize = c.dims.iter().product();
-    let wide = bcast_needs_u64(&c);
+    let wide = bcast_needs_u64(&c) || BCAST_FORCE_U64.load(std::sync::atomic::Ordering::Relaxed);
     let kind = classify_binary(&c);
 
     let mut a = a_ptr as *mut c_void;
@@ -2005,6 +2015,19 @@ mod tests {
         // D = 1 row broadcast collapses to a column of the [N] operand.
         let c = co(&[7, 1], &[1, 1], &[0, 1]);
         assert_eq!(c, cb(&[7], &[1], &[0]));
+    }
+
+    #[test]
+    fn gpu_smoke_coverage_shapes_reach_ranks_1_5_6() {
+        // [1000] - [1]: rank 1, general kernel.
+        let c = co(&[1000], &[1], &[0]);
+        assert_eq!((c.dims.len(), classify_binary(&c)), (1, BcastKind::Nd));
+        // Stored [2,3,4,5,6] with every axis reversed vs contiguous [6,5,4,3,2].
+        let c = co(&[6, 5, 4, 3, 2], &[1, 6, 30, 120, 360], &[120, 24, 6, 2, 1]);
+        assert_eq!(c.dims, vec![6, 5, 4, 3, 2]);
+        // Stored [2,3,2,3,2,3] reversed vs contiguous [3,2,3,2,3,2].
+        let c = co(&[3, 2, 3, 2, 3, 2], &[1, 3, 6, 18, 36, 108], &[72, 36, 12, 6, 2, 1]);
+        assert_eq!(c.dims.len(), 6);
     }
 
     #[test]
