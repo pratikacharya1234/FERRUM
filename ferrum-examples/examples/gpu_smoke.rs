@@ -183,10 +183,13 @@ fn binary(op: &str, x: &Tensor, y: &Tensor) -> Result<Tensor> {
 /// buffer: on the GPU its address is 4 mod 16, so the flat kernel cannot
 /// use float4 for it.
 fn offset_by_one(data: &[f32], dev: Device) -> Result<Tensor> {
-    let mut v = Vec::with_capacity(data.len() + 1);
-    v.push(0.0f32);
-    v.extend_from_slice(data);
+    let v = padded(data);
     Tensor::from_slice(&v, [v.len()], dev)?.narrow(0, 1, data.len())
+}
+
+/// `data` behind one leading 0.0: the buffer [`offset_by_one`] views.
+fn padded(data: &[f32]) -> Vec<f32> {
+    std::iter::once(0.0f32).chain(data.iter().copied()).collect()
 }
 
 /// Run `f` with op attribution on; returns the kernel launches it made as
@@ -747,13 +750,19 @@ fn main() -> Result<()> {
     for op in FLAT_OPS {
         let n = 1027usize;
         let (x, y) = (det(n, 72), det(n, 73).iter().map(|v| v * 2.0 - 0.5).collect::<Vec<_>>());
+        // The CPU reference is built from the raw values (`src[1..]` of
+        // the padded buffer), not from the CPU view, so it does not depend
+        // on the CPU's handling of view offsets; the GPU runs on the view.
+        let (xs, ys) = (padded(&x), padded(&y));
+        let plain = |src: &[f32]| Tensor::from_vec(src[1..].to_vec(), [n], Device::Cpu);
         h.check_exact(&format!("flat {op} misaligned a"), || {
-            let (xc, yc) = (offset_by_one(&x, Device::Cpu)?, Tensor::from_slice(&y, [n], Device::Cpu)?);
-            Ok((binary(op, &xc, &yc)?, binary(op, &offset_by_one(&x, gpu)?, &yc.to_device(gpu)?)?))
+            let (xc, yc) = (plain(&xs)?, Tensor::from_slice(&y, [n], Device::Cpu)?);
+            let xg = Tensor::from_slice(&xs, [n + 1], gpu)?.narrow(0, 1, n)?;
+            Ok((binary(op, &xc, &yc)?, binary(op, &xg, &yc.to_device(gpu)?)?))
         });
         h.check_exact(&format!("flat {op} misaligned a and b"), || {
-            let c = binary(op, &offset_by_one(&x, Device::Cpu)?, &offset_by_one(&y, Device::Cpu)?)?;
-            Ok((c, binary(op, &offset_by_one(&x, gpu)?, &offset_by_one(&y, gpu)?)?))
+            let (xg, yg) = (Tensor::from_slice(&xs, [n + 1], gpu)?.narrow(0, 1, n)?, Tensor::from_slice(&ys, [n + 1], gpu)?.narrow(0, 1, n)?);
+            Ok((binary(op, &plain(&xs)?, &plain(&ys)?)?, binary(op, &xg, &yg)?))
         });
     }
     // NaN, infinities, signed zeros and zero divisors, each op over every
