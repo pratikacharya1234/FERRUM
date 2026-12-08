@@ -323,6 +323,122 @@ impl Drop for ForceU64 {
     }
 }
 
+/// A matmul operand of `nb` (0: a plain 2-D tensor) `rows×cols` matrices on
+/// `dev`, laid out as asked, with its logical values (matrix after matrix,
+/// row-major) taken from the raw buffer. `trans`: stored as `cols×rows` and
+/// viewed through `transpose(-1, -2)`. `pad > 0`: `pad` extra stored
+/// columns and the view starts at column 1 (leading dimension above the
+/// column count). `row_off`: stored rows skipped before the view, so the
+/// view starts at a nonzero offset.
+#[allow(clippy::too_many_arguments)]
+fn gemm_operand(
+    nb: usize,
+    rows: usize,
+    cols: usize,
+    trans: bool,
+    pad: usize,
+    row_off: usize,
+    seed: u32,
+    dev: Device,
+) -> Result<(Tensor, Vec<f32>)> {
+    let (r, c) = if trans { (cols, rows) } else { (rows, cols) };
+    let (sr, sc) = (r + row_off, c + pad);
+    let co = usize::from(pad > 0);
+    let nbs = nb.max(1);
+    let raw = det(nbs * sr * sc, seed);
+    let mut v = if nb == 0 {
+        Tensor::from_slice(&raw, [sr, sc], dev)?
+    } else {
+        Tensor::from_slice(&raw, [nb, sr, sc], dev)?
+    };
+    let d0 = usize::from(nb > 0);
+    if row_off > 0 || pad > 0 {
+        v = v.narrow(d0, row_off, r)?.narrow(d0 + 1, co, c)?;
+    }
+    if trans {
+        v = v.transpose(-1, -2)?;
+    }
+    let mut logical = Vec::with_capacity(nbs * rows * cols);
+    for t in 0..nbs {
+        for i in 0..rows {
+            for j in 0..cols {
+                let (si, sj) = if trans { (j, i) } else { (i, j) };
+                logical.push(raw[t * sr * sc + (row_off + si) * sc + co + sj]);
+            }
+        }
+    }
+    Ok((v, logical))
+}
+
+/// f64 products `a[m,k] @ b[k,n]` and, per element, `sum_p |a_ip b_pj|`.
+fn gemm_ref(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> (Vec<f64>, Vec<f64>) {
+    let (mut r, mut mag) = (vec![0f64; m * n], vec![0f64; m * n]);
+    for i in 0..m {
+        for j in 0..n {
+            for p in 0..k {
+                let t = a[i * k + p] as f64 * b[p * n + j] as f64;
+                r[i * n + j] += t;
+                mag[i * n + j] += t.abs();
+            }
+        }
+    }
+    (r, mag)
+}
+
+/// Unit roundoff of f32.
+const F32_U: f64 = 1.0 / (1u64 << 24) as f64;
+
+/// Compare `got` with an f64 reference. `bound[i]` is the allowed absolute
+/// error of element `i`. Reports max abs error, max relative error (over
+/// elements with |ref| >= 1e-3 max|ref|) and the worst err/bound.
+fn tol_compare(got: &Tensor, reference: &[f64], bound: &[f64]) -> Result<String> {
+    let g = got.to_vec::<f32>()?;
+    if g.len() != reference.len() {
+        return Err(FerrumError::InternalError { message: format!("{} values, reference has {}", g.len(), reference.len()) });
+    }
+    let scale = reference.iter().fold(0f64, |m, r| m.max(r.abs()));
+    let (mut max_abs, mut max_rel, mut worst, mut bad) = (0f64, 0f64, 0f64, 0usize);
+    for i in 0..g.len() {
+        let err = (g[i] as f64 - reference[i]).abs();
+        if !err.is_finite() || err > bound[i] {
+            bad += 1;
+        }
+        max_abs = max_abs.max(err);
+        if reference[i].abs() >= 1e-3 * scale && scale > 0.0 {
+            max_rel = max_rel.max(err / reference[i].abs());
+        }
+        if bound[i] > 0.0 {
+            worst = worst.max(err / bound[i]);
+        }
+    }
+    let msg = format!("{} values, max abs err {max_abs:.2e}, max rel err {max_rel:.2e}, worst err/bound {worst:.3}", g.len());
+    if bad > 0 {
+        return Err(FerrumError::InternalError { message: format!("{bad} values over the bound; {msg}") });
+    }
+    Ok(msg)
+}
+
+/// GEMM tolerance: |err| <= 2 k u sum_p |a_ip b_pj| (twice the standard
+/// dot-product bound, valid for any summation order).
+fn gemm_bound(mag: &[f64], k: usize) -> Vec<f64> {
+    mag.iter().map(|m| 2.0 * k.max(1) as f64 * F32_U * m).collect()
+}
+
+/// Every launch and cuBLAS call `f` makes: (event, op, flags, count).
+fn gpu_events_of<T>(f: impl FnOnce() -> Result<T>) -> Result<Vec<(String, String, String, u64)>> {
+    use ferrum::core::gpu;
+    gpu::reset_op_stats();
+    gpu::set_op_attribution(true);
+    let r = f();
+    gpu::set_op_attribution(false);
+    r?;
+    Ok(gpu::launch_stats()
+        .into_iter()
+        .filter(|(k, _)| matches!(k.event, gpu::GpuEvent::Launch | gpu::GpuEvent::Cublas))
+        .map(|(k, c)| (format!("{:?}", k.event), k.op.to_string(), k.flags, c.count))
+        .collect())
+}
+
 /// Deterministic values in [-1, 1].
 fn det(n: usize, seed: u32) -> Vec<f32> {
     (0..n).map(|i| ((i as f32) * 0.731 + seed as f32 * 1.37).sin()).collect()
@@ -1289,6 +1405,255 @@ fn main() -> Result<()> {
                 Ok(seen.join("; "))
             });
         }
+    }
+
+    // ── Matmul on transposed / strided views (cuBLAS flags, no copy) ──
+    // References: f64 products of the logical values taken from the raw
+    // buffers (`gemm_operand`), never from a CPU view. Tolerance per
+    // element: |err| <= 2 k u sum_p |a_ip b_pj| (u = 2^-24).
+    {
+        let tn = |t: bool| if t { "T" } else { "N" };
+        for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (m, k, n) in [(1usize, 3usize, 5usize), (33, 1, 127), (5, 344, 3), (127, 33, 344)] {
+                h.check_ok(&format!("matmul {}{} [{m},{k}]@[{k},{n}]", tn(ta), tn(tb)), || {
+                    let (a, av) = gemm_operand(0, m, k, ta, 0, 0, 200 + m as u32, gpu)?;
+                    let (b, bv) = gemm_operand(0, k, n, tb, 0, 0, 300 + n as u32, gpu)?;
+                    let (r, mag) = gemm_ref(&av, &bv, m, k, n);
+                    tol_compare(&a.matmul(&b)?, &r, &gemm_bound(&mag, k))
+                });
+            }
+            let (m, k, n) = (33usize, 127usize, 5usize);
+            h.check_ok(&format!("matmul {}{} [{m},{k}]@[{k},{n}], column-sliced (ld > cols), view offset", tn(ta), tn(tb)), || {
+                let (a, av) = gemm_operand(0, m, k, ta, 3, 1, 210, gpu)?;
+                let (b, bv) = gemm_operand(0, k, n, tb, 5, 2, 310, gpu)?;
+                let (r, mag) = gemm_ref(&av, &bv, m, k, n);
+                tol_compare(&a.matmul(&b)?, &r, &gemm_bound(&mag, k))
+            });
+        }
+        // Batched: per-matrix references.
+        let batched_ref = |av: &[f32], bv: &[f32], pairs: &[(usize, usize)], m: usize, k: usize, n: usize| {
+            let (mut r, mut mag) = (Vec::new(), Vec::new());
+            for &(ia, ib) in pairs {
+                let (x, y) = gemm_ref(&av[ia * m * k..(ia + 1) * m * k], &bv[ib * k * n..(ib + 1) * k * n], m, k, n);
+                r.extend(x);
+                mag.extend(gemm_bound(&y, k));
+            }
+            (r, mag)
+        };
+        h.check_ok("bmm TN [3,33,5]@[3,5,127]", || {
+            let (a, av) = gemm_operand(3, 33, 5, true, 0, 0, 220, gpu)?;
+            let (b, bv) = gemm_operand(3, 5, 127, false, 0, 0, 320, gpu)?;
+            let (r, bd) = batched_ref(&av, &bv, &[(0, 0), (1, 1), (2, 2)], 33, 5, 127);
+            tol_compare(&a.matmul(&b)?, &r, &bd)
+        });
+        h.check_ok("bmm NT [3,5,344]@[3,344,3], column-sliced, view offset", || {
+            let (a, av) = gemm_operand(3, 5, 344, false, 2, 1, 221, gpu)?;
+            let (b, bv) = gemm_operand(3, 344, 3, true, 4, 3, 321, gpu)?;
+            let (r, bd) = batched_ref(&av, &bv, &[(0, 0), (1, 1), (2, 2)], 5, 344, 3);
+            tol_compare(&a.matmul(&b)?, &r, &bd)
+        });
+        h.check_ok("bmm broadcast batch [2,1,5,33]ᵀ-view @ [3,33,3] -> [2,3,5,3]", || {
+            let (a, av) = gemm_operand(2, 5, 33, true, 0, 0, 222, gpu)?;
+            let (b, bv) = gemm_operand(3, 33, 3, false, 0, 0, 322, gpu)?;
+            let a = a.unsqueeze(1)?;
+            let pairs: Vec<(usize, usize)> = (0..2).flat_map(|i| (0..3).map(move |j| (i, j))).collect();
+            let (r, bd) = batched_ref(&av, &bv, &pairs, 5, 33, 3);
+            tol_compare(&a.matmul(&b)?, &r, &bd)
+        });
+        // Attention layouts: [B,H,T,D] views of [B,T,H,D] buffers (two
+        // batch dimensions that do not merge).
+        let (bb, tt, hh, dd) = (2usize, 16usize, 3usize, 8usize);
+        let bthd = |seed: u32| -> Result<(Tensor, Vec<f32>)> {
+            let raw = det(bb * tt * hh * dd, seed);
+            let v = Tensor::from_slice(&raw, [bb, tt, hh, dd], gpu)?.transpose(1, 2)?;
+            // Logical [B,H,T,D] values, matrix (b,h) after matrix.
+            let mut l = Vec::with_capacity(raw.len());
+            for b in 0..bb {
+                for hd in 0..hh {
+                    for t in 0..tt {
+                        for d in 0..dd {
+                            l.push(raw[((b * tt + t) * hh + hd) * dd + d]);
+                        }
+                    }
+                }
+            }
+            Ok((v, l))
+        };
+        let transpose_each = |v: &[f32], nb: usize, r: usize, c: usize| -> Vec<f32> {
+            let mut o = Vec::with_capacity(v.len());
+            for t in 0..nb {
+                for j in 0..c {
+                    for i in 0..r {
+                        o.push(v[t * r * c + i * c + j]);
+                    }
+                }
+            }
+            o
+        };
+        let same: Vec<(usize, usize)> = (0..bb * hh).map(|i| (i, i)).collect();
+        h.check_ok("bmm attention q @ kᵀ, q and k [B,H,T,D] views of [B,T,H,D]", || {
+            let (q, qv) = bthd(230)?;
+            let (k, kv) = bthd(231)?;
+            let (r, bd) = batched_ref(&qv, &transpose_each(&kv, bb * hh, tt, dd), &same, tt, dd, tt);
+            tol_compare(&q.matmul(&k.transpose(-1, -2)?)?, &r, &bd)
+        });
+        h.check_ok("bmm attention p @ v, v a [B,H,T,D] view of [B,T,H,D]", || {
+            let pv = det(bb * hh * tt * tt, 232);
+            let p = Tensor::from_slice(&pv, [bb, hh, tt, tt], gpu)?;
+            let (v, vv) = bthd(233)?;
+            let (r, bd) = batched_ref(&pv, &vv, &same, tt, tt, dd);
+            tol_compare(&p.matmul(&v)?, &r, &bd)
+        });
+        h.check_ok("bmm RoPE-style [B,H,T,D] view @ [D,D]", || {
+            let (x, xv) = bthd(234)?;
+            let rv = det(dd * dd, 235);
+            let rot = Tensor::from_slice(&rv, [dd, dd], gpu)?;
+            let pairs: Vec<(usize, usize)> = (0..bb * hh).map(|i| (i, 0)).collect();
+            let (r, bd) = batched_ref(&xv, &rv, &pairs, tt, dd, dd);
+            tol_compare(&x.matmul(&rot)?, &r, &bd)
+        });
+
+        // Linear layer as ferrum_nn::Linear computes it: y = x @ W + b with
+        // W [in, out]; backward dx = G Wᵀ (NT), dW = xᵀ G (TN), db = sum G.
+        {
+            let (nr, fin, fout) = (33usize, 127usize, 344usize);
+            let (xv, wv, bv) = (det(nr * fin, 240), det(fin * fout, 241), det(fout, 242));
+            let gv = det(nr * fout, 99); // weighted_sum's upstream gradient
+            let grads = || -> Result<(Tensor, Tensor, Tensor)> {
+                let x = leaf(&xv, &[nr, fin], gpu)?;
+                let w = leaf(&wv, &[fin, fout], gpu)?;
+                let b = leaf(&bv, &[fout], gpu)?;
+                forward_backward(|| x.matmul(&w)?.add(&b))?;
+                Ok((grad(&x, "x")?, grad(&w, "W")?, grad(&b, "b")?))
+            };
+            let wt = transpose_each(&wv, 1, fin, fout);
+            let xt = transpose_each(&xv, 1, nr, fin);
+            h.check_ok("linear grad dx = G Wᵀ [33,344]@[344,127]", || {
+                let (r, mag) = gemm_ref(&gv, &wt, nr, fout, fin);
+                tol_compare(&grads()?.0, &r, &gemm_bound(&mag, fout))
+            });
+            h.check_ok("linear grad dW = xᵀ G [127,33]@[33,344]", || {
+                let (r, mag) = gemm_ref(&xt, &gv, fin, nr, fout);
+                tol_compare(&grads()?.1, &r, &gemm_bound(&mag, nr))
+            });
+            h.check_ok("linear grad db = column sums of G", || {
+                let ones = vec![1f32; nr];
+                let (r, mag) = gemm_ref(&ones, &gv, 1, nr, fout);
+                tol_compare(&grads()?.2, &r, &gemm_bound(&mag, nr))
+            });
+        }
+
+        // Attention gradients: q, k, v leaves [B,T,H,D], used as [B,H,T,D]
+        // views; out = softmax(s q kᵀ + causal mask) v. f64 reference by
+        // hand. Tolerance (chained products and softmax): normwise,
+        // max |err| <= 1e-4 max |ref| per gradient.
+        {
+            let sc = 1.0 / (dd as f64).sqrt();
+            let raws = [det(bb * tt * hh * dd, 250), det(bb * tt * hh * dd, 251), det(bb * tt * hh * dd, 252)];
+            let idx = |b: usize, t: usize, hd: usize, d: usize| ((b * tt + t) * hh + hd) * dd + d;
+            // Upstream gradient: weighted_sum over out [B,H,T,D].
+            let g = det(bb * hh * tt * dd, 99);
+            let gi = |b: usize, hd: usize, t: usize, d: usize| ((b * hh + hd) * tt + t) * dd + d;
+            let (mut dq, mut dk, mut dv) = (vec![0f64; raws[0].len()], vec![0f64; raws[0].len()], vec![0f64; raws[0].len()]);
+            for b in 0..bb {
+                for hd in 0..hh {
+                    let q = |t: usize, d: usize| raws[0][idx(b, t, hd, d)] as f64;
+                    let k = |t: usize, d: usize| raws[1][idx(b, t, hd, d)] as f64;
+                    let v = |t: usize, d: usize| raws[2][idx(b, t, hd, d)] as f64;
+                    let mut p = vec![0f64; tt * tt];
+                    for i in 0..tt {
+                        let s: Vec<f64> = (0..=i).map(|j| sc * (0..dd).map(|d| q(i, d) * k(j, d)).sum::<f64>()).collect();
+                        let mx = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                        let z: f64 = s.iter().map(|x| (x - mx).exp()).sum();
+                        for j in 0..=i {
+                            p[i * tt + j] = (s[j] - mx).exp() / z;
+                        }
+                    }
+                    let gg = |t: usize, d: usize| g[gi(b, hd, t, d)] as f64;
+                    // dV = Pᵀ G; dP = G Vᵀ; dS = P (dP - rowsum(dP P)).
+                    for j in 0..tt {
+                        for d in 0..dd {
+                            dv[idx(b, j, hd, d)] = (0..tt).map(|i| p[i * tt + j] * gg(i, d)).sum();
+                        }
+                    }
+                    let mut ds = vec![0f64; tt * tt];
+                    for i in 0..tt {
+                        let dp: Vec<f64> = (0..tt).map(|j| (0..dd).map(|d| gg(i, d) * v(j, d)).sum()).collect();
+                        let rs: f64 = (0..tt).map(|j| dp[j] * p[i * tt + j]).sum();
+                        for j in 0..tt {
+                            ds[i * tt + j] = p[i * tt + j] * (dp[j] - rs);
+                        }
+                    }
+                    for i in 0..tt {
+                        for d in 0..dd {
+                            dq[idx(b, i, hd, d)] = sc * (0..tt).map(|j| ds[i * tt + j] * k(j, d)).sum::<f64>();
+                            dk[idx(b, i, hd, d)] = sc * (0..tt).map(|j| ds[j * tt + i] * q(j, d)).sum::<f64>();
+                        }
+                    }
+                }
+            }
+            let mut mask = vec![0f32; tt * tt];
+            for i in 0..tt {
+                for j in i + 1..tt {
+                    mask[i * tt + j] = f32::NEG_INFINITY;
+                }
+            }
+            let run = || -> Result<Vec<Tensor>> {
+                let l: Vec<Tensor> = raws.iter().map(|r| leaf(r, &[bb, tt, hh, dd], gpu)).collect::<Result<_>>()?;
+                let m = Tensor::from_slice(&mask, [tt, tt], gpu)?;
+                forward_backward(|| {
+                    let (q, k, v) = (l[0].transpose(1, 2)?, l[1].transpose(1, 2)?, l[2].transpose(1, 2)?);
+                    let s = q.matmul(&k.transpose(-1, -2)?)?.mul_scalar(sc)?.add(&m)?;
+                    ferrum_nn::softmax(&s, -1)?.matmul(&v)
+                })?;
+                l.iter().zip(["q", "k", "v"]).map(|(t, n)| grad(t, n)).collect()
+            };
+            for (i, (name, r)) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().enumerate() {
+                h.check_ok(&format!("attention grad {name} [B,T,H,D] (q, k, v used as [B,H,T,D] views)"), || {
+                    let scale = r.iter().fold(0f64, |m, x| m.max(x.abs()));
+                    tol_compare(&run()?[i], r, &vec![1e-4 * scale; r.len()])
+                });
+            }
+        }
+
+        // Which path ran: no copy_strided, and the cuBLAS flags.
+        h.check_ok("matmul views: no copy_strided, cuBLAS transpose flags in the labels", || {
+            if !gpu.is_cuda() {
+                return Ok("self-test: no GPU launches to count".into());
+            }
+            let one = |what: &str, f: &dyn Fn() -> Result<Tensor>, want: &[(&str, &str, u64)]| -> Result<String> {
+                let ev = gpu_events_of(f)?;
+                let copies: u64 = ev.iter().filter(|e| e.1 == "copy_strided").map(|e| e.3).sum();
+                let gemms: Vec<_> = ev.iter().filter(|e| e.0 == "Cublas").collect();
+                let ok = copies == 0
+                    && gemms.len() == want.len()
+                    && want.iter().all(|(op, fl, c)| gemms.iter().any(|g| g.1 == *op && g.2.starts_with(fl) && g.3 == *c));
+                if ok {
+                    Ok(format!("{what} -> {}", gemms.iter().map(|g| format!("{}x{} [{}]", g.3, g.1, g.2)).collect::<Vec<_>>().join(" + ")))
+                } else {
+                    Err(FerrumError::InternalError { message: format!("{what}: copy_strided {copies}, events {ev:?}, want {want:?}") })
+                }
+            };
+            let op = |nb, r, c, t, pad, ro, seed| gemm_operand(nb, r, c, t, pad, ro, seed, gpu).map(|x| x.0);
+            let (a_n, a_t) = (op(0, 5, 33, false, 0, 0, 260)?, op(0, 5, 33, true, 0, 0, 261)?);
+            let (b_n, b_t) = (op(0, 33, 7, false, 0, 0, 262)?, op(0, 33, 7, true, 0, 0, 263)?);
+            let a_s = op(0, 5, 33, false, 3, 1, 264)?;
+            let a3 = op(3, 5, 33, true, 0, 0, 265)?;
+            let b3 = op(3, 33, 7, false, 2, 1, 266)?;
+            let (q, _) = bthd(267)?;
+            let (k, _) = bthd(268)?;
+            let rot = Tensor::from_slice(&det(dd * dd, 269), [dd, dd], gpu)?;
+            let mut seen = Vec::new();
+            seen.push(one("NN", &|| a_n.matmul(&b_n), &[("gemm", "NN,lda=33,ldb=7", 1)])?);
+            seen.push(one("NT", &|| a_n.matmul(&b_t), &[("gemm", "NT,lda=33,ldb=33", 1)])?);
+            seen.push(one("TN", &|| a_t.matmul(&b_n), &[("gemm", "TN,lda=5,ldb=7", 1)])?);
+            seen.push(one("TT", &|| a_t.matmul(&b_t), &[("gemm", "TT,lda=5,ldb=33", 1)])?);
+            seen.push(one("column-sliced a", &|| a_s.matmul(&b_n), &[("gemm", "NN,lda=36,ldb=7", 1)])?);
+            seen.push(one("bmm Tᵀ-view @ sliced", &|| a3.matmul(&b3), &[("gemm_batched", "TN,lda=5,ldb=9,bs=165/306/35", 1)])?);
+            seen.push(one("attention q @ kᵀ", &|| q.matmul(&k.transpose(-1, -2)?), &[("gemm_batched", "NT,lda=24,ldb=24,bs=8/8/256", 2)])?);
+            seen.push(one("RoPE-style view @ [D,D]", &|| q.matmul(&rot), &[("gemm_batched", "NN,lda=24,ldb=8,bs=8/0/128", 2)])?);
+            Ok(seen.join("; "))
+        });
     }
 
     // ── CIFAR-sized section ─────────────────────────────────────────

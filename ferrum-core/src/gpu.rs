@@ -62,8 +62,54 @@ pub enum GpuActivation {
     Silu = 1,
 }
 
+/// One operand of [`GpuBackend::gemm_strided_f32`]: a batch of row-major
+/// `rows×cols` matrices (`rows×cols` is `m×k` for `a`, `k×n` for `b`) read
+/// from device memory without a copy.
+///
+/// - `trans == false`: element `(i, j)` of matrix `t` is at
+///   `ptr + (t·batch_stride + i·ld + j)·4`; needs `ld >= cols`.
+/// - `trans == true`: the matrix is the transpose of a stored row-major
+///   `cols×rows` one: `(i, j)` is at `ptr + (t·batch_stride + j·ld + i)·4`;
+///   needs `ld >= rows`.
+///
+/// `ptr` already includes the view offset. `batch_stride` may be 0 (the
+/// same matrix for every batch entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GemmOperand {
+    pub ptr: u64,
+    pub trans: bool,
+    pub ld: usize,
+    pub batch_stride: usize,
+}
+
 /// Compute backend for `Device::Cuda` tensors.
 pub trait GpuBackend: Send + Sync {
+    /// Whether [`Self::gemm_strided_f32`] is implemented. When false, matmul
+    /// makes its operands contiguous and calls [`Self::matmul_f32`] /
+    /// [`Self::matmul_batched_f32`].
+    fn supports_gemm_strided(&self) -> bool {
+        false
+    }
+
+    /// `batch` row-major products `C_t[m,n] = A_t[m,k] @ B_t[k,n]` with each
+    /// operand read through its own layout ([`GemmOperand`]); `C_t` is
+    /// contiguous `m×n` at `c + t·stride_c·4`. One cuBLAS call.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_strided_f32(
+        &self,
+        a: GemmOperand,
+        b: GemmOperand,
+        c: u64,
+        stride_c: usize,
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        let _ = (a, b, c, stride_c, batch, m, k, n);
+        Err("gemm_strided_f32 is not implemented by this backend".into())
+    }
+
     /// Row-major matmul: `c[m,n] = a[m,k] @ b[k,n]`, all contiguous.
     /// `batch` contiguous row-major matmuls: matrix `i` of `a` (`m×k`), `b`
     /// (`k×n`) and `c` (`m×n`) starts `i·m·k`, `i·k·n`, `i·m·n` elements in.

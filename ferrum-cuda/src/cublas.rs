@@ -341,6 +341,74 @@ impl CublasHandle {
         Ok(())
     }
 
+    /// [`Self::sgemm_strided_batched`] with transposes and leading dimensions,
+    /// in the same row-major convention as [`Self::sgemm`]: `transa` means A
+    /// (`m×k`) is stored as a row-major `k×m` matrix with row stride `lda`
+    /// (so `lda >= m`), otherwise `m×k` with row stride `lda >= k`; likewise
+    /// `transb` / `ldb` for B (`k×n`). C is row-major `m×n`, row stride `ldc`.
+    /// Batch strides are in elements; 0 repeats the same matrix.
+    ///
+    /// Row-major to column-major: cuBLAS reads a buffer holding row-major
+    /// `X[r×c]` (row stride `ld`) as the column-major `c×r` matrix `Xᵀ` with
+    /// the same `ld`. The row-major product `C = op(A)·op(B)` is, transposed,
+    /// `Cᵀ = op(B)ᵀ·op(A)ᵀ`, and `Cᵀ` (`n×m`, column-major, `ld = ldc`) is
+    /// exactly the buffer of row-major C. So cuBLAS is called with the
+    /// operands swapped (B first, then A), `m` and `n` swapped, and each
+    /// operand's flag unchanged: a non-transposed A is seen as `Aᵀ` already
+    /// (flag N), a transposed one (stored `k×m`) is seen as `A` and needs
+    /// flag T to give `Aᵀ`; the same for B.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sgemm_strided_batched_ex(
+        &self,
+        transa: bool,
+        transb: bool,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a_ptr: u64,
+        lda: i32,
+        stride_a: i64,
+        b_ptr: u64,
+        ldb: i32,
+        stride_b: i64,
+        beta: f32,
+        c_ptr: u64,
+        ldc: i32,
+        stride_c: i64,
+        batch: i32,
+    ) -> CudaResult<()> {
+        let fns = get_cublas_fns()?;
+        let result = unsafe {
+            (fns.sgemm_strided_batched)(
+                self.handle,
+                transb as i32,
+                transa as i32,
+                n,
+                m,
+                k,
+                &alpha,
+                b_ptr as *const f32,
+                ldb,
+                stride_b,
+                a_ptr as *const f32,
+                lda,
+                stride_a,
+                &beta,
+                c_ptr as *mut f32,
+                ldc,
+                stride_c,
+                batch,
+            )
+        };
+        if result != 0 {
+            return Err(CudaError::DriverError {
+                message: format!("cublasSgemmStridedBatched failed: {result}"),
+            });
+        }
+        Ok(())
+    }
+
     /// Generic matrix multiplication with type support.
     ///
     /// Supports FP32, FP16, BF16 via Tensor Cores.

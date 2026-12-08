@@ -143,6 +143,40 @@ impl GpuBackend for CudaComputeBackend {
         .map_err(|e| format!("cublasSgemmStridedBatched: {e}"))
     }
 
+    fn supports_gemm_strided(&self) -> bool {
+        true
+    }
+
+    fn gemm_strided_f32(
+        &self,
+        a: ferrum_core::gpu::GemmOperand,
+        b: ferrum_core::gpu::GemmOperand,
+        c: u64,
+        stride_c: usize,
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        let i32_of = |v: usize, what: &str| i32::try_from(v).map_err(|_| format!("{what} {v} exceeds i32"));
+        let i64_of = |v: usize, what: &str| i64::try_from(v).map_err(|_| format!("{what} {v} exceeds i64"));
+        let (mi, ki, ni, bi) = (i32_of(m, "m")?, i32_of(k, "k")?, i32_of(n, "n")?, i32_of(batch, "batch")?);
+        let (lda, ldb) = (i32_of(a.ld, "lda")?, i32_of(b.ld, "ldb")?);
+        let handle = cublas_for_matmul()?;
+        let desc = || Some(gemm_strided_desc(&a, &b, stride_c, batch, m, k, n));
+        if batch == 1 {
+            return ferrum_core::gpu::record_op_desc(ferrum_core::gpu::GpuEvent::Cublas, "gemm", 0, desc, || {
+                handle.sgemm(a.trans, b.trans, mi, ni, ki, 1.0, a.ptr, lda, b.ptr, ldb, 0.0, c, ni)
+            })
+            .map_err(|e| format!("cublasSgemm: {e}"));
+        }
+        let (sa, sb, sc) = (i64_of(a.batch_stride, "stride_a")?, i64_of(b.batch_stride, "stride_b")?, i64_of(stride_c, "stride_c")?);
+        ferrum_core::gpu::record_op_desc(ferrum_core::gpu::GpuEvent::Cublas, "gemm_batched", 0, desc, || {
+            handle.sgemm_strided_batched_ex(a.trans, b.trans, mi, ni, ki, 1.0, a.ptr, lda, sa, b.ptr, ldb, sb, 0.0, c, ni, sc, bi)
+        })
+        .map_err(|e| format!("cublasSgemmStridedBatched: {e}"))
+    }
+
     fn binary_f32(
         &self,
         a: u64,
@@ -274,6 +308,27 @@ impl GpuBackend for CudaComputeBackend {
 /// registered). Safe to call multiple times.
 pub fn register_gpu_backend() -> bool {
     ferrum_core::gpu::register_gpu_backend(Box::new(CudaComputeBackend))
+}
+
+/// Attribution of a [`GpuBackend::gemm_strided_f32`] call. Flags: the
+/// transpose of each operand in row-major terms (`NN`, `NT`, `TN`, `TT`;
+/// `T` = read as the transpose of its stored matrix), the leading dimensions
+/// and, when batched, the batch strides of A, B and C in elements.
+fn gemm_strided_desc(
+    a: &ferrum_core::gpu::GemmOperand,
+    b: &ferrum_core::gpu::GemmOperand,
+    stride_c: usize,
+    batch: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> ferrum_core::gpu::LaunchDesc {
+    let t = |x: bool| if x { 'T' } else { 'N' };
+    let mut flags = format!("{}{},lda={},ldb={}", t(a.trans), t(b.trans), a.ld, b.ld);
+    if batch > 1 {
+        flags.push_str(&format!(",bs={}/{}/{}", a.batch_stride, b.batch_stride, stride_c));
+    }
+    ferrum_core::gpu::LaunchDesc { flags, ..gemm_desc(batch, m, k, n) }
 }
 
 /// Attribution description of `batch` row-major `[m,k] @ [k,n]` products:

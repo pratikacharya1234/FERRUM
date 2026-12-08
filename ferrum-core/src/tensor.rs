@@ -1259,11 +1259,14 @@ impl Tensor {
         self.cuda_f32_only("matmul")?;
         let backend = Self::gpu_backend("matmul")?;
 
-        let a = self.contiguous()?;
-        let b = other.contiguous()?;
         if m == 0 || n == 0 || k == 0 {
             return Ok(Self::zeros([m, n], self.dtype, self.device));
         }
+        if let Some(result) = self.cuda_matmul_strided(other, &[], m, k, n)? {
+            return Ok(result);
+        }
+        let a = self.contiguous()?;
+        let b = other.contiguous()?;
         let result = Self::cuda_output([m, n], self.dtype, self.device);
         backend
             .matmul_f32(
@@ -3464,6 +3467,10 @@ impl Tensor {
         if nb == 0 || m == 0 || n == 0 || k == 0 {
             return Ok(Self::zeros(out_shape, self.dtype, self.device));
         }
+        if let Some(mut result) = self.cuda_matmul_strided(other, &batch, m, k, n)? {
+            result.requires_grad = self.requires_grad || other.requires_grad;
+            return Ok(result);
+        }
         let err = |e: String| FerrumError::InternalError { message: format!("CUDA matmul failed: {e}") };
         // Detached: these copies are inputs to the GEMMs only; the caller
         // records one MatMulBackward on the original operands.
@@ -3490,6 +3497,103 @@ impl Tensor {
         Ok(result)
     }
 
+    /// `[..., m, k] @ [..., k, n]` on the GPU reading both operands where
+    /// they are, without a contiguous copy: each operand's last two
+    /// dimensions must be a row-major matrix or the transpose of one
+    /// ([`gemm_matrix_layout`]), and the batch dimensions (broadcast to
+    /// `batch`) must coalesce, jointly for A, B and the output, to at most
+    /// two. `None` when that does not hold or the backend lacks
+    /// `gemm_strided_f32`; the caller then copies as before. `m`, `k` and
+    /// `n` are nonzero.
+    ///
+    /// Calls: no batch dimension left, one GEMM; one batch dimension, one
+    /// strided-batched GEMM, or one GEMM of `nb·m` rows when B is the same
+    /// matrix throughout and A's rows run on with one stride; two (as for
+    /// a `[B,H,T,D]` view of a `[B,T,H,D]` buffer), one strided-batched
+    /// GEMM per index of the smaller dimension.
+    #[cfg(feature = "cuda")]
+    fn cuda_matmul_strided(&self, other: &Tensor, batch: &[usize], m: usize, k: usize, n: usize) -> Result<Option<Self>> {
+        use crate::gpu::GemmOperand;
+        let backend = Self::gpu_backend("matmul")?;
+        if !backend.supports_gemm_strided() || self.dtype != DType::F32 {
+            return Ok(None);
+        }
+        let (and, bnd) = (self.ndim(), other.ndim());
+        let Some((ta, lda)) = gemm_matrix_layout(m, k, self.strides[and - 2], self.strides[and - 1]) else {
+            return Ok(None);
+        };
+        let Some((tb, ldb)) = gemm_matrix_layout(k, n, other.strides[bnd - 2], other.strides[bnd - 1]) else {
+            return Ok(None);
+        };
+        // Element stride of each operand along every dimension of `batch`
+        // (0 where it broadcasts), and of the contiguous output.
+        let batch_strides = |t: &Tensor| -> Vec<usize> {
+            let own = &t.shape()[..t.ndim() - 2];
+            let st = &t.strides[..t.ndim() - 2];
+            let lead = batch.len() - own.len();
+            (0..batch.len()).map(|i| if i < lead || own[i - lead] == 1 { 0 } else { st[i - lead] }).collect()
+        };
+        let (sa, sb) = (batch_strides(self), batch_strides(other));
+        let mut sc = vec![0usize; batch.len()];
+        let mut acc = m * n;
+        for i in (0..batch.len()).rev() {
+            sc[i] = acc;
+            acc *= batch[i];
+        }
+        // Coalesce: drop size-1 dimensions, merge a dimension into the one
+        // outside it when all three operands step through both as one.
+        let mut dims: Vec<[usize; 4]> = Vec::new(); // [size, stride a, stride b, stride c]
+        for i in 0..batch.len() {
+            let d = batch[i];
+            if d == 1 {
+                continue;
+            }
+            if let Some(p) = dims.last_mut() {
+                if p[1] == sa[i] * d && p[2] == sb[i] * d && p[3] == sc[i] * d {
+                    *p = [p[0] * d, sa[i], sb[i], sc[i]];
+                    continue;
+                }
+            }
+            dims.push([d, sa[i], sb[i], sc[i]]);
+        }
+        if dims.len() > 2 {
+            return Ok(None);
+        }
+
+        let mut out_shape = batch.to_vec();
+        out_shape.extend([m, n]);
+        let result = Self::cuda_output(out_shape, self.dtype, self.device);
+        let (pa, pb, pc) = (self.cuda_elem_ptr(), other.cuda_elem_ptr(), result.cuda_elem_ptr());
+        let opa = |ptr: u64, batch_stride: usize| GemmOperand { ptr, trans: ta, ld: lda, batch_stride };
+        let opb = |ptr: u64, batch_stride: usize| GemmOperand { ptr, trans: tb, ld: ldb, batch_stride };
+        let at = |base: u64, i: usize, stride: usize| base + (i * stride * 4) as u64;
+        let r = match dims.as_slice() {
+            [] => backend.gemm_strided_f32(opa(pa, 0), opb(pb, 0), pc, 0, 1, m, k, n),
+            [[nb, s_a, 0, _]] if !ta && *s_a == m * lda => {
+                backend.gemm_strided_f32(opa(pa, 0), opb(pb, 0), pc, 0, 1, nb * m, k, n)
+            }
+            [[nb, s_a, s_b, s_c]] => backend.gemm_strided_f32(opa(pa, *s_a), opb(pb, *s_b), pc, *s_c, *nb, m, k, n),
+            [outer, inner] => {
+                let (lp, bt) = if outer[0] <= inner[0] { (outer, inner) } else { (inner, outer) };
+                (0..lp[0]).try_for_each(|i| {
+                    backend.gemm_strided_f32(
+                        opa(at(pa, i, lp[1]), bt[1]),
+                        opb(at(pb, i, lp[2]), bt[2]),
+                        at(pc, i, lp[3]),
+                        bt[3],
+                        bt[0],
+                        m,
+                        k,
+                        n,
+                    )
+                })
+            }
+            _ => unreachable!("at most two batch dimensions after the check above"),
+        };
+        r.map_err(|e| FerrumError::InternalError { message: format!("CUDA matmul failed: {e}") })?;
+        Ok(Some(result))
+    }
+
     /// 2-D matmul on the GPU backend.
     #[cfg(feature = "cuda")]
     fn cuda_matmul(&self, other: &Tensor) -> Result<Self> {
@@ -3511,6 +3615,30 @@ impl Tensor {
 // ============================================================================
 // HELPER FUNCTIONS
 // ============================================================================
+
+/// How cuBLAS can read a `rows×cols` matrix with row stride `sr` and column
+/// stride `sc` in place: `(false, ld)` for a row-major matrix (`sc == 1`,
+/// row stride `ld >= cols`, e.g. a column slice), `(true, ld)` for the
+/// transpose of a row-major `cols×rows` one (`sr == 1`, `ld = sc >= rows`,
+/// e.g. `x.transpose(-1, -2)`), `None` otherwise (broadcast or overlapping
+/// rows, other strides). The stride of a size-1 dimension is never used, so
+/// it is not checked. See `GemmOperand` in `gpu.rs`.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn gemm_matrix_layout(rows: usize, cols: usize, sr: usize, sc: usize) -> Option<(bool, usize)> {
+    if cols == 1 || sc == 1 {
+        let ld = if rows == 1 { cols.max(1) } else { sr };
+        if ld >= cols.max(1) {
+            return Some((false, ld));
+        }
+    }
+    if rows == 1 || sr == 1 {
+        let ld = if cols == 1 { rows.max(1) } else { sc };
+        if ld >= rows.max(1) {
+            return Some((true, ld));
+        }
+    }
+    None
+}
 
 /// Broadcast two batch shapes (the dimensions before the last two of a
 /// matmul operand) by NumPy rules; `None` if they are incompatible.
@@ -3714,6 +3842,29 @@ mod nn_ops;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn gemm_matrix_layout_reads_row_major_and_transposed_views() {
+        use super::gemm_matrix_layout as g;
+        // Contiguous [3,5]: row-major, ld 5.
+        assert_eq!(g(3, 5, 5, 1), Some((false, 5)));
+        // Columns 1..4 of a [3,8] buffer: ld 8 > cols.
+        assert_eq!(g(3, 3, 8, 1), Some((false, 8)));
+        // t() of a contiguous [5,3]: shape [3,5], strides {1,3}.
+        assert_eq!(g(3, 5, 1, 3), Some((true, 3)));
+        // t() of a column slice of [5,8]: strides {1,8}, ld 8 >= rows 3.
+        assert_eq!(g(3, 5, 1, 8), Some((true, 8)));
+        // Size-1 dimensions: their stride is ignored.
+        assert_eq!(g(1, 4, 99, 1), Some((false, 4)));
+        assert_eq!(g(1, 4, 0, 7), Some((true, 7)));
+        assert_eq!(g(4, 1, 3, 0), Some((false, 3)));
+        assert_eq!(g(1, 1, 0, 0), Some((false, 1)));
+        // Broadcast rows, overlapping rows, two non-unit strides: no.
+        assert_eq!(g(4, 3, 0, 1), None);
+        assert_eq!(g(4, 3, 2, 1), None);
+        assert_eq!(g(4, 3, 6, 2), None);
+        assert_eq!(g(4, 1, 0, 5), None);
+    }
     use super::*;
 
     #[test]
