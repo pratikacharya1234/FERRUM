@@ -88,6 +88,9 @@ pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
             Some(g) => g.clone(),
             None => continue, // No gradient to propagate
         };
+        // Attribute this node's GPU calls, gradient accumulation included,
+        // to the layer that recorded it.
+        let _scope = ferrum_core::gpu::layer_scope(node.scope);
 
         // Compute gradients for inputs
         let input_grads = node.backward(&grad_output)?;
@@ -178,6 +181,7 @@ fn topological_sort(nodes: &[Node]) -> Result<Vec<Node>> {
                 saved_tensors: node.saved_tensors.clone(),
                 input_tensors: node.input_tensors.clone(),
                 input_node_ids: node.input_node_ids.clone(),
+                scope: node.scope,
             });
         }
 

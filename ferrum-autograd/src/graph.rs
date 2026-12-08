@@ -56,6 +56,10 @@ pub struct Node {
     /// Producer node of each input, positionally aligned with `input_tensors`
     /// (`None` for inputs with no producer, i.e. leaves).
     pub input_node_ids: Vec<Option<NodeId>>,
+    /// The layer scope (`ferrum_core::gpu::layer_scope`) that was current
+    /// when the op was recorded; the backward pass restores it while this
+    /// node runs, so GPU calls are attributed to the layer that made them.
+    pub scope: &'static str,
 }
 
 impl Node {
@@ -73,6 +77,7 @@ impl Node {
             saved_tensors,
             input_tensors: Vec::new(),
             input_node_ids: Vec::new(),
+            scope: ferrum_core::gpu::current_layer(),
         }
     }
 
@@ -200,6 +205,7 @@ impl ComputationGraph {
             saved_tensors: n.saved_tensors.clone(),
             input_tensors: n.input_tensors.clone(),
             input_node_ids: n.input_node_ids.clone(),
+            scope: n.scope,
         })
     }
 
@@ -216,6 +222,7 @@ impl ComputationGraph {
                 saved_tensors: n.saved_tensors.clone(),
                 input_tensors: n.input_tensors.clone(),
                 input_node_ids: n.input_node_ids.clone(),
+            scope: n.scope,
             })
             .collect()
     }

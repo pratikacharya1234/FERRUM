@@ -20,9 +20,12 @@
 # must reach the loss in LM_MAX_LOSS; both report tokens/s.
 #
 # Everything goes to gpu_check_<UTC date-time>.log in the repo root. The log
-# ends with one line per check: PASS, FAIL or SKIP. A check that did not run
-# is SKIP or FAIL, never PASS. The exit code is 0 only when every check passed.
-# With no GPU the script stops at once with exit code 2.
+# ends with one line per check: PASS, FAIL, SKIP, NA or OFF. A check that did
+# not run is SKIP or FAIL, never PASS. NA is a check that does not apply to
+# this GPU (TF32 matmuls below compute capability 8.0) and OFF one turned off
+# by an environment variable; neither stops a pass. The exit code is 0 only
+# when no check failed or was skipped. With no GPU the script stops at once
+# with exit code 2. Logs are never deleted or overwritten.
 
 set -uo pipefail
 
@@ -34,7 +37,7 @@ while [ $# -gt 0 ]; do
         --cifar10=*) CIFAR_ARG="${1#*=}"; shift ;;
         --shakespeare) SHAKES_ARG="${2:-}"; shift 2 ;;
         --shakespeare=*) SHAKES_ARG="${1#*=}"; shift ;;
-        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1 (see --help)" >&2; exit 64 ;;
     esac
 done
@@ -56,8 +59,15 @@ SMOKE_CHECKS=124
 export CARGO_TERM_COLOR=never
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
 
+# classify_check and summarize_checks (also run against saved logs by
+# tools/gpu_check/test_summary.sh).
+. "$REPO/tools/gpu_check/summary.sh"
 CHECKS=()   # "STATUS|name|detail"
-record() { CHECKS+=("$1|$2|$3"); echo ">>> $1: $2${3:+ ($3)}"; }
+GPU_CC=""   # compute capability, e.g. 7.5
+record() {
+    local st; st="$(classify_check "$1" "$2" "$GPU_CC")"
+    CHECKS+=("$st|$2|$3"); echo ">>> $st: $2${3:+ ($3)}"
+}
 # Run a command; its combined output goes to $out and its exit status to $rc.
 # Through a file, with NUL bytes dropped: `out="$(cmd)"` makes bash warn
 # "ignored null byte in input" when a program prints one.
@@ -78,16 +88,9 @@ section() {
 
 summary() {
     section "SUMMARY"
-    local pass=0 fail=0 skip=0 off=0 c status name detail
     echo "commit:  ${COMMIT:-unknown}${DIRTY:+ (working tree has uncommitted changes)}"
-    echo "GPU:     ${GPU_NAME:-none}"
+    echo "GPU:     ${GPU_NAME:-none}${GPU_CC:+ (compute capability $GPU_CC)}"
     echo "log:     $LOG"
-    echo
-    for c in "${CHECKS[@]}"; do
-        IFS='|' read -r status name detail <<<"$c"
-        printf '%-5s %s%s\n' "$status" "$name" "${detail:+  -- $detail}"
-        case "$status" in PASS) pass=$((pass+1));; FAIL) fail=$((fail+1));; OFF) off=$((off+1));; *) skip=$((skip+1));; esac
-    done
     echo
     echo "Time per step:"
     local i total=0
@@ -97,14 +100,7 @@ summary() {
     done
     printf '  %6ss  total\n' "$total"
     echo
-    echo "passed: $pass   failed: $fail   skipped: $skip   turned off: $off"
-    if [ "$fail" -eq 0 ] && [ "$skip" -eq 0 ] && [ "$pass" -gt 0 ]; then
-        if [ "$off" -gt 0 ]; then echo "RESULT: ALL $pass CHECKS PASSED ($off turned off)"
-        else echo "RESULT: ALL $pass CHECKS PASSED"; fi
-        return 0
-    fi
-    echo "RESULT: NOT PASSED ($fail failed, $skip skipped)"
-    return 1
+    summarize_checks "${CHECKS[@]}"
 }
 
 # ── 1. Commit and GPU ─────────────────────────────────────────────────
@@ -133,6 +129,7 @@ fi
 nvidia-smi
 nvidia-smi --query-gpu=name,memory.total,compute_cap,driver_version --format=csv
 GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)"
+GPU_CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d ' ')"
 record PASS "GPU present" "$GPU_NAME"
 
 section "PyTorch settings (the comparison side)"
@@ -395,7 +392,10 @@ section "Profile: one train_shakespeare step on GPU (batch 16)"
 # Counts per step (kernel launches, cuBLAS calls, cuMemAlloc/cuMemFree, copies
 # and bytes, syncs) from ferrum_core::gpu::stats; then the same steps with a
 # device sync around every call, to split the time into cuBLAS, NVRTC
-# kernels, copies, alloc/free and host.
+# kernels, copies, alloc/free and host; then per-op attribution of the same
+# profiled steps: top 15 ops by launch count and by GPU time, launches per
+# phase (forward, backward, optimizer) and layer type, and a PROFILE_OPS line.
+# The groups must sum to the launch counter.
 if [ "$BUILT" != 1 ]; then
     record SKIP "profile one step" "build failed"
 elif [ "$SHAKES_OK" != 1 ]; then
@@ -404,11 +404,17 @@ else
     run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch 16 --warmup 5 --steps 20 --profile
     echo "$out"
     line="$(echo "$out" | grep -E '^PROFILE ' | tail -1)"
-    if [ $rc -eq 0 ] && [ -n "$line" ]; then
-        pf() { echo "$line" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
-        record PASS "profile one step" "$(pf step_ms) ms/step; $(pf launches) launches, $(pf cublas) cuBLAS, $(pf alloc) cuMemAlloc, $(pf free) cuMemFree, $(pf h2d)+$(pf d2h) H2D+D2H copies, $(pf syncs) syncs"
-    else
+    ops="$(echo "$out" | grep -E '^PROFILE_OPS ' | tail -1)"
+    pf() { echo "$line" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+    po() { echo "$ops" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+    if [ $rc -ne 0 ] || [ -z "$line" ]; then
         record FAIL "profile one step" "exit $rc"
+    elif [ -z "$ops" ]; then
+        record FAIL "profile one step" "no PROFILE_OPS line"
+    elif [ "$(po launches)" != "$(po attributed)" ]; then
+        record FAIL "profile one step" "per-op groups sum to $(po attributed) launches/step, counter says $(po launches)"
+    else
+        record PASS "profile one step" "$(pf step_ms) ms/step; $(pf launches) launches, $(pf cublas) cuBLAS, $(pf alloc) cuMemAlloc, $(pf free) cuMemFree, $(pf h2d)+$(pf d2h) H2D+D2H copies, $(pf syncs) syncs; top ms $(po top_ms | cut -d, -f1-3)"
     fi
 fi
 

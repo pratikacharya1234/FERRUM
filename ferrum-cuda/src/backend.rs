@@ -92,7 +92,7 @@ impl GpuBackend for CudaComputeBackend {
         n: usize,
     ) -> Result<(), String> {
         let handle = cublas_for_matmul()?;
-        ferrum_core::gpu::record(ferrum_core::gpu::GpuEvent::Cublas, 0, || handle
+        ferrum_core::gpu::record_op(ferrum_core::gpu::GpuEvent::Cublas, "gemm", 0, || handle
             .sgemm(
                 false,
                 false,
@@ -124,7 +124,7 @@ impl GpuBackend for CudaComputeBackend {
         let as_i32 = |v: usize, what: &str| i32::try_from(v).map_err(|_| format!("{what} {v} exceeds i32"));
         let handle = cublas_for_matmul()?;
         let (bi, mi, ki, ni) = (as_i32(batch, "batch")?, as_i32(m, "m")?, as_i32(k, "k")?, as_i32(n, "n")?);
-        ferrum_core::gpu::record(ferrum_core::gpu::GpuEvent::Cublas, 0, || {
+        ferrum_core::gpu::record_op(ferrum_core::gpu::GpuEvent::Cublas, "gemm_batched", 0, || {
             handle.sgemm_strided_batched(
                 mi,
                 ni,

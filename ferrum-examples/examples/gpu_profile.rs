@@ -23,11 +23,27 @@
 //! the step is host time (Rust, autograd, launch overhead). The syncs make
 //! that step slower than a normal one; the split is the useful part, and the
 //! unprofiled `step_ms` of a run without `--profile` is the speed.
+//!
+//! Per-op attribution: one more set of `--steps` steps (the profiled steps
+//! when `--profile` is given, otherwise extra unsynchronized ones) runs with
+//! `gpu::set_op_attribution(true)`, which tags every kernel launch and cuBLAS
+//! call with its op (`mul`, `copy_strided`, `softmax`, `gemm`...), the phase
+//! of the step (forward, backward, optimizer) and the layer type (embedding,
+//! attention, rmsnorm, swiglu, residual, lm_head, cross_entropy, clip_grad,
+//! adamw; set in `ferrum_examples::lm`). It prints, per step, the top 15 ops
+//! by launch count and (with `--profile`) by GPU time, the launches of every
+//! phase x layer group and op, a check that the groups sum to the launch
+//! counter, and one line
+//!
+//!     PROFILE_OPS steps=.. launches=.. attributed=.. top_launches=op:n,.. top_ms=op:ms,.. phase=.. layer=..
+//!
+//! `--top N` changes 15.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ferrum::core::gpu::{self, GpuEvent, EVENT_NAMES, N_EVENTS};
+use ferrum::core::gpu::{self, GpuEvent, OpCount, OpKey, EVENT_NAMES, N_EVENTS};
 use ferrum::core::Device;
 use ferrum::data::text::{split_by_position, CharTokenizer, Tokenizer};
 use ferrum_examples::lm::{LmConfig, Trainer};
@@ -40,6 +56,7 @@ struct Args {
     warmup: usize,
     steps: usize,
     profile: bool,
+    top: usize,
 }
 
 fn parse_args() -> Args {
@@ -51,6 +68,7 @@ fn parse_args() -> Args {
         warmup: 5,
         steps: 20,
         profile: false,
+        top: 15,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -69,6 +87,7 @@ fn parse_args() -> Args {
             "--warmup" => a.warmup = v().parse().expect("--warmup"),
             "--steps" => a.steps = v().parse().expect("--steps"),
             "--profile" => a.profile = true,
+            "--top" => a.top = v().parse().expect("--top"),
             o => panic!("unknown argument {o}"),
         }
     }
@@ -158,13 +177,23 @@ fn main() -> ferrum::core::Result<()> {
         c(GpuEvent::Sync), c(GpuEvent::SymbolLookup),
     );
 
+    // Attribution runs: the profiled steps (counts and times), or the same
+    // number of plain steps (counts only).
+    gpu::reset_op_stats();
+    gpu::set_op_attribution(true);
+    let launches_before = gpu::stats().count(GpuEvent::Launch);
+    // Launches of each step: gradient clipping adds one launch per
+    // parameter on the steps where the norm exceeds the limit.
+    let mut step_launches: Vec<u64> = Vec::with_capacity(a.steps);
     if a.profile {
         // Same number of steps again, now with a sync around every call.
         gpu::set_profiling(true);
         let before = gpu::stats();
         let start = Instant::now();
         for _ in 0..a.steps {
+            let l0 = gpu::stats().count(GpuEvent::Launch);
             trainer.train_step()?;
+            step_launches.push(gpu::stats().count(GpuEvent::Launch) - l0);
         }
         let wall = start.elapsed().as_secs_f64() / n * 1e3;
         let s = gpu::stats() - before;
@@ -190,7 +219,154 @@ fn main() -> ferrum::core::Result<()> {
             ms(GpuEvent::Cublas),
             ms(GpuEvent::Launch)
         );
+    } else {
+        for _ in 0..a.steps {
+            let l0 = gpu::stats().count(GpuEvent::Launch);
+            trainer.train_step()?;
+            step_launches.push(gpu::stats().count(GpuEvent::Launch) - l0);
+        }
     }
+    gpu::set_op_attribution(false);
+    let launches = gpu::stats().count(GpuEvent::Launch) - launches_before;
+    let ops_line = report_ops(&gpu::op_stats(), launches, a.steps, a.top, a.profile);
+    let mut hist: BTreeMap<u64, usize> = BTreeMap::new();
+    for l in &step_launches {
+        *hist.entry(*l).or_default() += 1;
+    }
+    let hist = hist.iter().map(|(l, k)| format!("{l}x{k}")).collect::<Vec<_>>().join(",");
+    println!("launches of each attributed step (launches x steps): {hist}");
+    let ops_line = format!("{ops_line} step_launches={hist}");
     println!("\n{line}");
+    println!("{ops_line}");
     Ok(())
+}
+
+/// Phases and layer types in report order; anything else is listed after.
+const PHASES: [&str; 3] = ["forward", "backward", "optimizer"];
+const LAYERS: [&str; 10] = [
+    "embedding", "attention", "rmsnorm", "swiglu", "residual", "lm_head", "cross_entropy", "clip_grad", "adamw", "",
+];
+
+/// Display name of an attributed op: cuBLAS calls get a `cublas.` prefix.
+fn op_label(k: &OpKey) -> String {
+    match k.event {
+        GpuEvent::Cublas => format!("cublas.{}", k.op),
+        _ => k.op.to_string(),
+    }
+}
+
+fn or_none(s: &str) -> &str {
+    if s.is_empty() { "(none)" } else { s }
+}
+
+/// Print the per-op tables and return the `PROFILE_OPS` line. `ops` holds
+/// `steps` steps; `launches` is the launch counter over the same steps.
+fn report_ops(ops: &BTreeMap<OpKey, OpCount>, launches: u64, steps: usize, top: usize, timed: bool) -> String {
+    let n = steps as f64;
+    let per = |c: u64| c as f64 / n;
+    let fmt_count = |c: u64| {
+        let v = per(c);
+        if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v:.2}") }
+    };
+    let is_launch = |k: &OpKey| k.event == GpuEvent::Launch;
+
+    // By op name, over all phases and layers.
+    let mut by_op: BTreeMap<String, (u64, u64, GpuEvent)> = BTreeMap::new();
+    for (k, c) in ops {
+        let e = by_op.entry(op_label(k)).or_insert((0, 0, k.event));
+        e.0 += c.count;
+        e.1 += c.nanos;
+    }
+    let total_ns: u64 = ops.values().map(|c| c.nanos).sum();
+    let attributed: u64 = ops.iter().filter(|(k, _)| is_launch(k)).map(|(_, c)| c.count).sum();
+
+    let mut rows: Vec<_> = by_op.iter().filter(|(_, v)| v.2 == GpuEvent::Launch).collect();
+    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
+    println!("\nper-op attribution over {steps} steps, per step");
+    println!("top {top} kernel ops by launch count:");
+    println!("  {:<4} {:<20} {:>10} {:>7} {:>11}", "#", "op", "launches", "%", "ms (sync)");
+    let mut top_launches = Vec::new();
+    for (i, (name, (c, ns, _))) in rows.iter().take(top).enumerate() {
+        let ms = if timed { format!("{:.3}", *ns as f64 / n / 1e6) } else { "-".into() };
+        println!("  {:<4} {:<20} {:>10} {:>6.1}% {:>11}", i + 1, name, fmt_count(*c), 100.0 * *c as f64 / attributed.max(1) as f64, ms);
+        top_launches.push(format!("{name}:{}", fmt_count(*c)));
+    }
+
+    let mut top_ms = Vec::new();
+    if timed {
+        let mut rows: Vec<_> = by_op.iter().collect();
+        rows.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then(a.0.cmp(b.0)));
+        println!("top {top} ops by GPU time (sync around every call; cuBLAS included):");
+        println!("  {:<4} {:<20} {:>10} {:>11} {:>7} {:>10}", "#", "op", "calls", "ms", "%", "us/call");
+        for (i, (name, (c, ns, _))) in rows.iter().take(top).enumerate() {
+            let ms = *ns as f64 / n / 1e6;
+            println!(
+                "  {:<4} {:<20} {:>10} {:>11.3} {:>6.1}% {:>10.2}",
+                i + 1, name, fmt_count(*c), ms, 100.0 * *ns as f64 / total_ns.max(1) as f64,
+                *ns as f64 / (*c).max(1) as f64 / 1e3
+            );
+            top_ms.push(format!("{name}:{ms:.3}"));
+        }
+    }
+
+    // Launches per phase x layer.
+    let mut phases: Vec<&str> = PHASES.to_vec();
+    let mut layers: Vec<&str> = LAYERS.to_vec();
+    for k in ops.keys() {
+        if !phases.contains(&k.phase) { phases.push(k.phase); }
+        if !layers.contains(&k.layer) { layers.push(k.layer); }
+    }
+    let cell = |p: &str, l: &str| -> u64 {
+        ops.iter().filter(|(k, _)| is_launch(k) && k.phase == p && k.layer == l).map(|(_, c)| c.count).sum()
+    };
+    println!("\nkernel launches per step by phase and layer type:");
+    print!("  {:<14}", "layer");
+    for p in &phases { print!(" {:>10}", or_none(p)); }
+    println!(" {:>10}", "total");
+    let mut layer_parts = Vec::new();
+    for l in &layers {
+        let row: Vec<u64> = phases.iter().map(|p| cell(p, l)).collect();
+        let t: u64 = row.iter().sum();
+        if t == 0 { continue; }
+        print!("  {:<14}", or_none(l));
+        for c in &row { print!(" {:>10}", fmt_count(*c)); }
+        println!(" {:>10}", fmt_count(t));
+        layer_parts.push(format!("{}:{}", or_none(l), fmt_count(t)));
+    }
+    print!("  {:<14}", "total");
+    let mut phase_parts = Vec::new();
+    for p in &phases {
+        let t: u64 = layers.iter().map(|l| cell(p, l)).sum();
+        print!(" {:>10}", fmt_count(t));
+        if t > 0 { phase_parts.push(format!("{}:{}", or_none(p), fmt_count(t))); }
+    }
+    println!(" {:>10}", fmt_count(attributed));
+    let diff = launches as i64 - attributed as i64;
+    println!(
+        "  check: groups sum to {} launches/step, launch counter {} launches/step, difference {}",
+        fmt_count(attributed), fmt_count(launches), if diff == 0 { "0".to_string() } else { format!("{:.2}", diff as f64 / n) }
+    );
+
+    // Every (phase, layer, op).
+    println!("\nkernel launches per step by phase, layer and op:");
+    println!("  {:<10} {:<14} {:<20} {:>10}", "phase", "layer", "op", "launches");
+    for p in &phases {
+        for l in &layers {
+            let mut r: Vec<_> = ops.iter().filter(|(k, _)| is_launch(k) && k.phase == *p && k.layer == *l).collect();
+            r.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.0.op.cmp(b.0.op)));
+            for (k, c) in r {
+                println!("  {:<10} {:<14} {:<20} {:>10}", or_none(p), or_none(l), k.op, fmt_count(c.count));
+            }
+        }
+    }
+
+    format!(
+        "PROFILE_OPS steps={steps} launches={} attributed={} top_launches={} top_ms={} phase={} layer={}",
+        fmt_count(launches),
+        fmt_count(attributed),
+        top_launches.join(","),
+        if top_ms.is_empty() { "-".to_string() } else { top_ms.join(",") },
+        phase_parts.join(","),
+        layer_parts.join(","),
+    )
 }

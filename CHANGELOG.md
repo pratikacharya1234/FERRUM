@@ -3,6 +3,25 @@
 All notable changes to FERRUM. Versions follow [SemVer](https://semver.org/);
 while the version is 0.x, a minor release may break the API.
 
+## Unreleased (perf-b1)
+
+Measurement only; no kernel changed.
+
+- Per-op attribution: every kernel launch and cuBLAS call is tagged with its
+  op, and with the phase (forward, backward, optimizer) and layer type set by
+  `ferrum_core::gpu::phase_scope` / `layer_scope`. The autograd graph keeps
+  each op's layer for its backward. `gpu_profile` prints the top 15 ops by
+  launch count and by GPU time, launches by phase and layer, and a
+  `PROFILE_OPS` line; `colab_gpu_check.sh` checks that the groups sum to the
+  launch counter.
+- A batch-16 step makes 1,598 kernel launches, plus one per parameter (48)
+  when gradient clipping scales the gradients. The 1,612 in the 0.5.1 GPU
+  logs is a 20-step average (1612.4: 6 of 20 steps clipped).
+- `colab_gpu_check.sh`: a TF32 check skipped on a GPU below compute
+  capability 8.0 is NA (not applicable) and no longer makes the RESULT
+  NOT PASSED; it reads `ALL APPLICABLE CHECKS PASSED (N not applicable on
+  this GPU)`. Tested against the saved T4, A100 and L4 logs.
+
 ## 0.5.1 — 2026-12-07
 
 GPU fixes and GPU training. Run on an NVIDIA A100 at 6be8679 (two

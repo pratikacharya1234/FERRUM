@@ -1,9 +1,9 @@
 # GPU check on Colab
 
 `colab_gpu_check.sh` tests one commit on one GPU and writes everything to
-`gpu_check_<UTC date-time>.log`. Each check in the log is PASS, FAIL or SKIP;
-a check that did not run is never PASS. With no GPU the script stops with exit
-code 2.
+`gpu_check_<UTC date-time>.log`. Each check in the log is PASS, FAIL, SKIP,
+NA (not applicable on this GPU) or OFF (turned off); a check that did not run
+is never PASS. With no GPU the script stops with exit code 2.
 
 What it runs, in order:
 
@@ -27,7 +27,11 @@ What it runs, in order:
    cuBLAS calls, `cuMemAlloc`/`cuMemFree` calls, copies and bytes each way,
    syncs, and the time spent in cuBLAS, NVRTC kernels, copies, alloc/free and
    host. Timing syncs the device around every call, so that step is slower
-   than a normal one; its speed comes from the untimed steps.
+   than a normal one; its speed comes from the untimed steps. The same timed
+   steps are attributed per op: the top 15 ops by launch count and by GPU
+   time, launches by phase (forward, backward, optimizer) and layer type,
+   and a `PROFILE_OPS` line. The check fails if the groups do not sum to the
+   launch counter.
 9. A batch sweep: FERRUM and PyTorch tokens/s at batch 16, 64 and 256
    (sequence 128), and a fit of step time = fixed + per-token cost for each.
 10. A 3-epoch CIFAR-10 run on `cuda:0`, unless `FERRUM_SKIP_CIFAR=1`; then it
@@ -36,11 +40,14 @@ What it runs, in order:
 The summary ends with the wall time of each step.
 
 On a GPU below compute capability 8.0 (a T4 is 7.5), the three TF32 matmul
-rows are SKIP, because the GPU has no TF32. The RESULT line then reads
-`NOT PASSED (0 failed, 3 skipped)`, as in the a5d1eb0 T4 log. What counts is
-`failed: 0`: a run with no failures and only those three skips is a passing
-run. The script will be changed later so that the RESULT line says this
-itself.
+checks are NA, because the GPU has no TF32, and do not stop a pass: the
+RESULT line reads `ALL APPLICABLE CHECKS PASSED (3 not applicable on this
+GPU)`. A TF32 SKIP on a GPU of 8.0 or above is still a SKIP and the run is
+NOT PASSED. Logs from before perf-b1, such as the a5d1eb0 T4 log, say
+`NOT PASSED (0 failed, 3 skipped)` for the same run;
+`bash tools/gpu_check/test_summary.sh LOG...` prints what a saved log gets
+now, and with no arguments tests the summary against excerpts of the saved
+T4, A100 and L4 logs in `tools/gpu_check/fixtures/`.
 
 ### Settings on each side
 

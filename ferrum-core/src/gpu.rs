@@ -220,7 +220,7 @@ pub fn backend() -> Option<&'static dyn GpuBackend> {
 // ── Call counters and the profiling mode ──────────────────────────────
 
 /// A kind of CUDA call counted by [`stats`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GpuEvent {
     /// `cuLaunchKernel` (an NVRTC kernel: elementwise, softmax, embedding...).
     Launch = 0,
@@ -254,7 +254,10 @@ pub const EVENT_NAMES: [&str; N_EVENTS] = [
     "copies D2D", "memsets", "explicit syncs", "dlopen/dlsym lookups", "cached allocs",
 ];
 
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::Mutex;
 
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
@@ -297,9 +300,32 @@ pub fn note(event: GpuEvent, bytes: usize) {
 /// event's total. A call made while another is being timed is counted but
 /// not timed twice.
 pub fn record<R>(event: GpuEvent, bytes: usize, call: impl FnOnce() -> R) -> R {
+    timed(event, bytes, call).0
+}
+
+/// [`record`] for a call that is one op: a kernel launch or a cuBLAS call
+/// named `op` (`"mul"`, `"softmax"`, `"gemm"`...). When op attribution is on
+/// ([`set_op_attribution`]), the call is also counted, and in profiling mode
+/// timed, under `(event, phase, layer, op)` with the current
+/// [`phase_scope`] and [`layer_scope`]; see [`op_stats`].
+pub fn record_op<R>(event: GpuEvent, op: &'static str, bytes: usize, call: impl FnOnce() -> R) -> R {
+    let (out, nanos) = timed(event, bytes, call);
+    if op_attribution() {
+        let key = OpKey { event, phase: current_phase(), layer: current_layer(), op };
+        let mut m = OP_STATS.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry(key).or_default();
+        e.count += 1;
+        e.nanos += nanos;
+    }
+    out
+}
+
+/// Count `event`, run `call`, and in profiling mode time it; returns the
+/// result and the nanoseconds recorded (0 when not timed).
+fn timed<R>(event: GpuEvent, bytes: usize, call: impl FnOnce() -> R) -> (R, u64) {
     note(event, bytes);
     if !profiling() || IN_TIMED.swap(true, Relaxed) {
-        return call();
+        return (call(), 0);
     }
     #[cfg(feature = "cuda")]
     crate::storage::cuda_synchronize();
@@ -307,9 +333,101 @@ pub fn record<R>(event: GpuEvent, bytes: usize, call: impl FnOnce() -> R) -> R {
     let out = call();
     #[cfg(feature = "cuda")]
     crate::storage::cuda_synchronize();
-    NANOS[event as usize].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    let nanos = start.elapsed().as_nanos() as u64;
+    NANOS[event as usize].fetch_add(nanos, Relaxed);
     IN_TIMED.store(false, Relaxed);
-    out
+    (out, nanos)
+}
+
+// ── Per-op attribution ────────────────────────────────────────────────
+//
+// Measurement only: with attribution on, every kernel launch and cuBLAS call
+// is counted (and, in profiling mode, timed) under the op it runs, the phase
+// of the training step (`phase_scope`: forward, backward, optimizer) and the
+// layer that asked for it (`layer_scope`: embedding, attention, ...). The
+// autograd graph stores the layer that was current when each op was recorded
+// and restores it while that op's backward runs, so backward launches are
+// attributed to the layer whose forward created them.
+
+thread_local! {
+    static PHASE: Cell<&'static str> = const { Cell::new("") };
+    static LAYER: Cell<&'static str> = const { Cell::new("") };
+}
+static ATTRIBUTION: AtomicBool = AtomicBool::new(false);
+static OP_STATS: Mutex<BTreeMap<OpKey, OpCount>> = Mutex::new(BTreeMap::new());
+
+/// Turn per-op attribution on or off (off by default). Costs a lock per
+/// kernel launch while on; counts and timings of [`stats`] are unaffected.
+pub fn set_op_attribution(on: bool) {
+    ATTRIBUTION.store(on, Relaxed);
+}
+
+/// Whether per-op attribution is on.
+pub fn op_attribution() -> bool {
+    ATTRIBUTION.load(Relaxed)
+}
+
+/// Where one attributed call came from. An empty `phase` or `layer` means
+/// no scope was set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OpKey {
+    /// [`GpuEvent::Launch`] or [`GpuEvent::Cublas`].
+    pub event: GpuEvent,
+    pub phase: &'static str,
+    pub layer: &'static str,
+    pub op: &'static str,
+}
+
+/// Calls and (profiling mode only) nanoseconds under one [`OpKey`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpCount {
+    pub count: u64,
+    pub nanos: u64,
+}
+
+/// Snapshot of the per-op totals since the last [`reset_op_stats`].
+pub fn op_stats() -> BTreeMap<OpKey, OpCount> {
+    OP_STATS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Clear the per-op totals.
+pub fn reset_op_stats() {
+    OP_STATS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Restores the previous phase or layer when dropped.
+#[must_use = "the scope ends when the guard is dropped"]
+pub struct ScopeGuard {
+    layer: bool,
+    prev: &'static str,
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        let slot = if self.layer { &LAYER } else { &PHASE };
+        slot.with(|c| c.set(self.prev));
+    }
+}
+
+/// Attribute calls on this thread to training-step phase `name` until the
+/// guard is dropped.
+pub fn phase_scope(name: &'static str) -> ScopeGuard {
+    ScopeGuard { layer: false, prev: PHASE.with(|c| c.replace(name)) }
+}
+
+/// Attribute calls on this thread to layer `name` until the guard is dropped.
+pub fn layer_scope(name: &'static str) -> ScopeGuard {
+    ScopeGuard { layer: true, prev: LAYER.with(|c| c.replace(name)) }
+}
+
+/// The current phase (`""` outside any [`phase_scope`]).
+pub fn current_phase() -> &'static str {
+    PHASE.with(|c| c.get())
+}
+
+/// The current layer (`""` outside any [`layer_scope`]).
+pub fn current_layer() -> &'static str {
+    LAYER.with(|c| c.get())
 }
 
 /// Totals of every [`GpuEvent`] since the process started. Subtract two
@@ -397,4 +515,34 @@ pub fn cached_bytes() -> u64 {
 /// True once a GPU compute backend has been registered.
 pub fn backend_registered() -> bool {
     GPU_BACKEND.get().is_some()
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+
+    #[test]
+    fn record_op_attributes_to_phase_layer_and_op() {
+        // Other tests may record ops on other threads; count only this key.
+        let key = |op| OpKey { event: GpuEvent::Launch, phase: "test_phase", layer: "test_layer", op };
+        set_op_attribution(true);
+        {
+            let _p = phase_scope("test_phase");
+            let _l = layer_scope("outer");
+            {
+                let _l = layer_scope("test_layer");
+                assert_eq!(current_layer(), "test_layer");
+                record_op(GpuEvent::Launch, "attr_test_op", 0, || ());
+                record_op(GpuEvent::Launch, "attr_test_op", 0, || ());
+            }
+            assert_eq!(current_layer(), "outer");
+        }
+        assert_eq!(current_phase(), "");
+        assert_eq!(current_layer(), "");
+        let s = op_stats();
+        assert_eq!(s.get(&key("attr_test_op")).map(|c| c.count), Some(2));
+        set_op_attribution(false);
+        record_op(GpuEvent::Launch, "attr_test_off", 0, || ());
+        assert!(!op_stats().keys().any(|k| k.op == "attr_test_off"));
+    }
 }

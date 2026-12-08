@@ -1,0 +1,25 @@
+# Excerpt of gpu_check_20261207-094356Z.extracted.log (sha256 013276c305296970): the nvidia-smi
+# name/compute_cap lines, the '>>> ' check lines and the summary, verbatim.
+name, memory.total [MiB], compute_cap, driver_version
+Tesla T4, 15360 MiB, 7.5, 580.82.07
+>>> PASS: GPU present (Tesla T4)
+>>> PASS: Rust >= 1.83.0 (rustc 1.100.1 (20ddd0171 2026-11-25))
+>>> PASS: build with cuda feature
+>>> PASS: gpu_smoke (124 passed, 0 failed)
+>>> PASS: ferrum-cuda tests (ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.03s; all 19 GPU tests ran and passed)
+>>> PASS: matmul ferrum f32 (5 shapes)
+>>> SKIP: matmul ferrum tf32 (not supported on this GPU)
+>>> PASS: matmul ferrum f16 (5 shapes)
+>>> PASS: matmul ferrum tensor_f32 (5 shapes)
+>>> SKIP: matmul ferrum tensor_tf32 (not supported on this GPU)
+>>> PASS: matmul pytorch f32 (5 shapes)
+>>> SKIP: matmul pytorch tf32 (not supported on this GPU)
+>>> PASS: matmul pytorch f16 (5 shapes)
+>>> PASS: train_shakespeare FERRUM GPU (loss(191-200) 2.0265 <= 2.15, 44252 tokens/s)
+>>> PASS: train_shakespeare PyTorch GPU (loss(191-200) 2.0210 <= 2.15, 136164 tokens/s)
+>>> PASS: profile one step (46.603 ms/step; 1612 launches, 168 cuBLAS, 0 cuMemAlloc, 0 cuMemFree, 28+2 H2D+D2H copies, 0 syncs)
+>>> PASS: batch sweep (b16 43821/137062 b64 48801/218973 b256 47982/238336 tok/s FERRUM/PyTorch)
+>>> OFF: CIFAR-10 on GPU (FERRUM_SKIP_CIFAR=1)
+commit:  a5d1eb076c78350974c15aabfbe8fa2093cc4b1a
+passed: 14   failed: 0   skipped: 3   turned off: 1
+RESULT: NOT PASSED (0 failed, 3 skipped)

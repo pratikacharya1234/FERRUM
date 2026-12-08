@@ -1,0 +1,21 @@
+# Excerpt of gpu_check_20261206-095657Z.log (sha256 87bd6b2f4b1041a3): the nvidia-smi
+# name/compute_cap lines, the '>>> ' check lines and the summary, verbatim.
+name, memory.total [MiB], compute_cap, driver_version
+NVIDIA L4, 23034 MiB, 8.9, 580.82.07
+>>> PASS: GPU present (NVIDIA L4)
+>>> PASS: Rust >= 1.83.0 (rustc 1.100.1 (20ddd0171 2026-11-25))
+>>> PASS: build with cuda feature
+>>> PASS: gpu_smoke (76 passed, 0 failed)
+>>> FAIL: ferrum-cuda tests (exit 101; 1 of 19 GPU tests not ok: fusion::tests::test_fuse_and_compile)
+>>> PASS: matmul ferrum f32 (5 shapes)
+>>> PASS: matmul ferrum tf32 (5 shapes)
+>>> PASS: matmul ferrum f16 (5 shapes)
+>>> PASS: matmul ferrum tensor_f32 (5 shapes)
+>>> PASS: matmul ferrum tensor_tf32 (5 shapes)
+>>> PASS: matmul pytorch f32 (5 shapes)
+>>> PASS: matmul pytorch tf32 (5 shapes)
+>>> PASS: matmul pytorch f16 (5 shapes)
+>>> PASS: CIFAR-10 on GPU (Epoch 3/3: train loss 1.3889, train acc 53.0%, test acc 40.1% (0.2s))
+commit:  f39a901b5c7e6377635c6f8ba85e438d2b051a78
+passed: 13   failed: 1   skipped: 0
+RESULT: NOT PASSED (1 failed, 0 skipped)

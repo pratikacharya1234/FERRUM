@@ -1,0 +1,23 @@
+# Excerpt of gpu_check_20261207-074758Z.log (sha256 40fc91abc26135a2): the nvidia-smi
+# name/compute_cap lines, the '>>> ' check lines and the summary, verbatim.
+name, memory.total [MiB], compute_cap, driver_version
+NVIDIA A100-SXM4-80GB, 81920 MiB, 8.0, 580.82.07
+>>> PASS: GPU present (NVIDIA A100-SXM4-80GB)
+>>> PASS: Rust >= 1.83.0 (rustc 1.100.1 (20ddd0171 2026-11-25))
+>>> PASS: build with cuda feature
+>>> PASS: gpu_smoke (111 passed, 0 failed)
+>>> PASS: ferrum-cuda tests (ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.31s; all 19 GPU tests ran and passed)
+>>> PASS: matmul ferrum f32 (5 shapes)
+>>> PASS: matmul ferrum tf32 (5 shapes)
+>>> PASS: matmul ferrum f16 (5 shapes)
+>>> PASS: matmul ferrum tensor_f32 (5 shapes)
+>>> PASS: matmul ferrum tensor_tf32 (5 shapes)
+>>> PASS: matmul pytorch f32 (5 shapes)
+>>> PASS: matmul pytorch tf32 (5 shapes)
+>>> PASS: matmul pytorch f16 (5 shapes)
+>>> PASS: CIFAR-10 on GPU (Epoch 3/3: train loss 1.3764, train acc 52.8%, test acc 39.5% (0.2s))
+>>> PASS: train_shakespeare FERRUM GPU (loss(191-200) 2.0225 <= 2.15, 22539 tokens/s)
+>>> PASS: train_shakespeare PyTorch GPU (loss(191-200) 2.0283 <= 2.15, 130588 tokens/s)
+commit:  bb747d0f9a8ff3104cc4f1dc6bfc32aa0bffad3d
+passed: 16   failed: 0   skipped: 0
+RESULT: ALL 16 CHECKS PASSED

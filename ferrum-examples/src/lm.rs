@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use ferrum::autograd::tape::GradientTape;
 use ferrum::core::autograd_ops::no_grad;
+use ferrum::core::gpu;
 use ferrum::core::{AutogradTensor, Device, FerrumError, Result, Tensor};
 use ferrum::data::text::{CharTokenizer, SplitMix64, Tokenizer, WindowSampler};
 use ferrum::nn::module::{move_tensor, parameters_device};
@@ -210,13 +211,25 @@ impl TinyLm {
     }
 
     /// tokens `[batch, seq]` (I64) -> logits `[batch, seq, vocab]`.
+    ///
+    /// Each part runs in a `gpu::layer_scope` named after its layer type, so
+    /// `gpu_profile` can attribute GPU calls to it (forward and backward).
     pub fn forward(&self, tokens: &Tensor) -> Result<Tensor> {
-        let mut x = self.emb.forward(tokens)?;
+        let scoped = |layer: &'static str, f: &dyn Fn() -> Result<Tensor>| {
+            let _s = gpu::layer_scope(layer);
+            f()
+        };
+        let mut x = scoped("embedding", &|| self.emb.forward(tokens))?;
         for b in &self.blocks {
-            x = x.add(&b.attn.forward(&b.norm1.forward(&x)?)?)?;
-            x = x.add(&b.mlp.forward(&b.norm2.forward(&x)?)?)?;
+            let h = scoped("rmsnorm", &|| b.norm1.forward(&x))?;
+            let h = scoped("attention", &|| b.attn.forward(&h))?;
+            x = scoped("residual", &|| x.add(&h))?;
+            let h = scoped("rmsnorm", &|| b.norm2.forward(&x))?;
+            let h = scoped("swiglu", &|| b.mlp.forward(&h))?;
+            x = scoped("residual", &|| x.add(&h))?;
         }
-        self.head.forward(&self.norm_f.forward(&x)?)
+        let h = scoped("rmsnorm", &|| self.norm_f.forward(&x))?;
+        scoped("lm_head", &|| self.head.forward(&h))
     }
 
     /// Parameters in `param_names` order.
@@ -240,6 +253,7 @@ impl TinyLm {
 
 /// Mean cross-entropy of `logits [b, t, v]` against `targets [b, t]` (I64).
 pub fn lm_loss(logits: &Tensor, targets: &Tensor) -> Result<Tensor> {
+    let _s = gpu::layer_scope("cross_entropy");
     let s = logits.shape().to_vec();
     let (rows, v) = (s[0] * s[1], s[2]);
     let mut onehot = vec![0.0f32; rows * v];
@@ -352,14 +366,31 @@ impl Trainer {
         // Token ids stay on the host: the embedding checks and uploads them,
         // and the loss builds its one-hot targets from them.
         let (x, y) = self.sampler.next_batch()?;
-        self.opt.zero_grad();
+        // Phases and layers for gpu_profile's per-op attribution; the
+        // backward pass takes each op's layer from the autograd graph.
+        {
+            let _p = gpu::phase_scope("optimizer");
+            let _l = gpu::layer_scope("adamw");
+            self.opt.zero_grad();
+        }
         let model = &self.model;
         let loss = GradientTape::with_tape(|_| -> Result<f64> {
-            let l = lm_loss(&model.forward(&x)?, &y)?;
+            let l = {
+                let _p = gpu::phase_scope("forward");
+                lm_loss(&model.forward(&x)?, &y)?
+            };
+            let _p = gpu::phase_scope("backward");
+            // The seed gradient of the loss; every node sets its own layer.
+            let _l = gpu::layer_scope("cross_entropy");
             l.backward()?;
             l.item()
         })?;
-        let grad_norm = clip_grad_norm_(self.opt.params(), self.cfg.grad_clip)?;
+        let _p = gpu::phase_scope("optimizer");
+        let grad_norm = {
+            let _l = gpu::layer_scope("clip_grad");
+            clip_grad_norm_(self.opt.params(), self.cfg.grad_clip)?
+        };
+        let _l = gpu::layer_scope("adamw");
         self.opt.set_learning_rate(lr);
         self.opt.step()?;
         self.step += 1;
