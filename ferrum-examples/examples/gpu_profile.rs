@@ -37,6 +37,11 @@
 //!
 //!     PROFILE_OPS steps=.. launches=.. attributed=.. top_launches=op:n,.. top_ms=op:ms,.. phase=.. layer=..
 //!
+//! For ops that note their shapes (softmax, log_softmax, softmax_backward)
+//! it also prints the shape, dtype and dim each ran on and the memory floor:
+//! bytes read plus written divided by `--peak-gbs` (default 320, a T4's
+//! peak), next to the measured time per call.
+//!
 //! `--top N` changes 15; `--no-ops` skips the attribution steps. The
 //! steps before them, which give `step_ms`, run with attribution off.
 
@@ -59,6 +64,7 @@ struct Args {
     profile: bool,
     top: usize,
     ops: bool,
+    peak_gbs: f64,
 }
 
 fn parse_args() -> Args {
@@ -72,6 +78,7 @@ fn parse_args() -> Args {
         profile: false,
         top: 15,
         ops: true,
+        peak_gbs: 320.0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -92,6 +99,7 @@ fn parse_args() -> Args {
             "--profile" => a.profile = true,
             "--top" => a.top = v().parse().expect("--top"),
             "--no-ops" => a.ops = false,
+            "--peak-gbs" => a.peak_gbs = v().parse().expect("--peak-gbs"),
             o => panic!("unknown argument {o}"),
         }
     }
@@ -238,6 +246,7 @@ fn main() -> ferrum::core::Result<()> {
         return Ok(());
     }
     let ops_line = report_ops(&gpu::op_stats(), launches, a.steps, a.top, a.profile);
+    let ops_line = format!("{ops_line}{}", report_shapes(&gpu::op_stats(), a.steps, a.peak_gbs, a.profile));
     let ops_line = ops_line.replacen("PROFILE_OPS ", &format!("PROFILE_OPS device={:?} batch={} seq={} ", a.device, a.batch, a.seq), 1);
     let mut hist: BTreeMap<u64, usize> = BTreeMap::new();
     for l in &step_launches {
@@ -379,4 +388,44 @@ fn report_ops(ops: &BTreeMap<OpKey, OpCount>, launches: u64, steps: usize, top: 
         phase_parts.join(","),
         layer_parts.join(","),
     )
+}
+
+/// Print the shapes noted by `gpu::note_op_shape` with their memory floor,
+/// and return ` shape_<op>=.. floor_ms_<op>=.. ms_<op>=..` for PROFILE_OPS.
+fn report_shapes(ops: &BTreeMap<OpKey, OpCount>, steps: usize, peak_gbs: f64, timed: bool) -> String {
+    let shapes = gpu::op_shapes();
+    if shapes.is_empty() {
+        return String::new();
+    }
+    let n = steps as f64;
+    println!("\nop shapes, per step (floor = bytes read + written / {peak_gbs} GB/s):");
+    println!(
+        "  {:<18} {:>6} {:<58} {:>12} {:>12} {:>9}",
+        "op", "calls", "shape dtype dim", "floor ms/call", "ms/call", "x floor"
+    );
+    let mut out = String::new();
+    for ((op, desc), (calls, bytes)) in &shapes {
+        let per_call_bytes = *bytes as f64 / *calls as f64;
+        let floor_ms = per_call_bytes / (peak_gbs * 1e9) * 1e3;
+        let (launch_ns, launches): (u64, u64) = ops
+            .iter()
+            .filter(|(k, _)| k.event == GpuEvent::Launch && k.op == *op)
+            .fold((0, 0), |(t, c), (_, v)| (t + v.nanos, c + v.count));
+        let ms_call = if timed && launches > 0 { Some(launch_ns as f64 / launches as f64 / 1e6) } else { None };
+        println!(
+            "  {:<18} {:>6} {:<58} {:>12.4} {:>12} {:>9}",
+            op,
+            format!("{:.0}", *calls as f64 / n),
+            desc,
+            floor_ms,
+            ms_call.map_or("-".into(), |m| format!("{m:.4}")),
+            ms_call.map_or("-".into(), |m| format!("{:.1}", m / floor_ms)),
+        );
+        let compact: String = desc.chars().filter(|c| !c.is_whitespace()).collect();
+        out += &format!(" shape_{op}={compact} floor_ms_{op}={floor_ms:.4}");
+        if let Some(m) = ms_call {
+            out += &format!(" ms_{op}={m:.4}");
+        }
+    }
+    out
 }

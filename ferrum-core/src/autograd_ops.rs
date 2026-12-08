@@ -798,6 +798,7 @@ pub fn record_elementwise(
 /// `grad_x = y * (grad_y - sum(grad_y * y, dim))`.
 #[derive(Clone)]
 pub struct SoftmaxBackward {
+    /// Non-negative axis (as recorded by `record_softmax`).
     pub dim: i64,
 }
 
@@ -806,6 +807,18 @@ impl BackwardFn for SoftmaxBackward {
 
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
         let y = &saved[0];
+        // Last axis on the GPU: one fused kernel. Other axes, and the CPU,
+        // compose the primitive ops below (mul, sum_dim, sub, mul).
+        let last = y.shape().len() as i64 - 1;
+        if y.device().is_cuda()
+            && grad_output.device().is_cuda()
+            && (self.dim == last || self.dim == -1)
+            && y.dtype() == crate::DType::F32
+            && grad_output.dtype() == crate::DType::F32
+            && y.shape() == grad_output.shape()
+        {
+            return Ok(vec![Some(y.cuda_softmax_backward_last_dim(grad_output)?)]);
+        }
         let dot = grad_output.mul(y)?.sum_dim(self.dim, true)?;
         let grad = grad_output.sub(&dot)?.mul(y)?;
         Ok(vec![Some(grad)])

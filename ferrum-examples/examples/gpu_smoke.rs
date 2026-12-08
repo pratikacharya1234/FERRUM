@@ -933,6 +933,89 @@ fn main() -> Result<()> {
             Ok(vec![y, grad(&x, "x")?])
         })
     });
+    // ── Row-parallel softmax over the last axis (perf-b2) ─────────────────
+    // Warp-per-row kernel up to 1024 elements, block-per-row above; the
+    // fused backward over the same layout. 11 rows leave a partly filled
+    // block of 8 rows for the warp kernel.
+    for len in [1usize, 5, 32, 33, 128, 1000, 4097] {
+        let (fwd, bwd) = (format!("softmax(-1) row {len} [11,{len}]"), format!("softmax(-1) row {len}: grad"));
+        h.group(&[fwd.as_str(), bwd.as_str()], || {
+            both_on_device(gpu, 0, |d| {
+                let x = leaf(&det(11 * len, 40 + len as u32).iter().map(|v| v * 4.0).collect::<Vec<_>>(), &[11, len], d)?;
+                let y = forward_backward(|| ferrum_nn::softmax(&x, -1))?;
+                Ok(vec![y, grad(&x, "x")?])
+            })
+        });
+    }
+    // Large values: without subtracting the row max, exp overflows to inf.
+    for len in [128usize, 4097] {
+        let (fwd, bwd) = (format!("softmax(-1) large values row {len}"), format!("softmax(-1) large values row {len}: grad"));
+        h.group(&[fwd.as_str(), bwd.as_str()], || {
+            both_on_device(gpu, 0, |d| {
+                let v: Vec<f32> = det(2 * len, 61).iter().map(|v| 5.0e4 + v * 1.0e4).collect();
+                let x = leaf(&v, &[2, len], d)?;
+                let y = forward_backward(|| ferrum_nn::softmax(&x, -1))?;
+                Ok(vec![y, grad(&x, "x")?])
+            })
+        });
+    }
+    // Every entry of a row the same: 1 / len everywhere.
+    for len in [33usize, 4097] {
+        let (fwd, bwd) = (format!("softmax(-1) equal row {len}"), format!("softmax(-1) equal row {len}: grad"));
+        h.group(&[fwd.as_str(), bwd.as_str()], || {
+            both_on_device(gpu, 0, |d| {
+                let x = leaf(&vec![7.5f32; 3 * len], &[3, len], d)?;
+                let y = forward_backward(|| ferrum_nn::softmax(&x, -1))?;
+                Ok(vec![y, grad(&x, "x")?])
+            })
+        });
+    }
+    // The attention shape [B,H,T,T] with the causal mask's -inf entries.
+    h.group(&["softmax(-1) causal [2,3,16,16]", "softmax(-1) causal [2,3,16,16]: grad"], || {
+        both_on_device(gpu, 0, |d| {
+            let mut v = det(2 * 3 * 16 * 16, 62).iter().map(|v| v * 3.0).collect::<Vec<_>>();
+            for (i, e) in v.iter_mut().enumerate() {
+                if (i % 16) > (i / 16) % 16 {
+                    *e = f32::NEG_INFINITY;
+                }
+            }
+            let x = leaf(&v, &[2, 3, 16, 16], d)?;
+            let y = forward_backward(|| ferrum_nn::softmax(&x, -1))?;
+            Ok(vec![y, grad(&x, "x")?])
+        })
+    });
+    // log_softmax shares the forward kernel: the block-per-row case.
+    h.group(&["log_softmax(-1) row 4097 [3,4097]", "log_softmax(-1) row 4097: grad"], || {
+        both_on_device(gpu, 0, |d| {
+            let x = leaf(&det(3 * 4097, 63).iter().map(|v| v * 4.0).collect::<Vec<_>>(), &[3, 4097], d)?;
+            let y = forward_backward(|| ferrum_nn::log_softmax(&x, -1))?;
+            Ok(vec![y, grad(&x, "x")?])
+        })
+    });
+    // The softmax backward on the GPU is one fused launch, not mul/sum_dim/sub/mul.
+    h.check_ok("softmax(-1) backward: one fused launch", || {
+        use ferrum::core::gpu;
+        if !gpu.is_cuda() {
+            return Ok("self-test: no GPU launches to count".into());
+        }
+        let x = leaf(&det(4 * 128, 64), &[4, 128], gpu)?;
+        gpu::reset_op_stats();
+        gpu::set_op_attribution(true);
+        let r = forward_backward(|| ferrum_nn::softmax(&x, -1));
+        gpu::set_op_attribution(false);
+        r?;
+        let count = |op: &str| -> u64 {
+            gpu::op_stats().iter().filter(|(k, _)| k.event == gpu::GpuEvent::Launch && k.op == op).map(|(_, c)| c.count).sum()
+        };
+        let (fused, sum_dim, sub) = (count("softmax_backward"), count("sum_dim"), count("sub"));
+        if fused == 1 && sum_dim == 0 && sub == 0 {
+            Ok("1 softmax_backward launch, 0 sum_dim, 0 sub".into())
+        } else {
+            Err(FerrumError::InternalError {
+                message: format!("softmax_backward {fused}, sum_dim {sum_dim}, sub {sub} launches; want 1, 0, 0"),
+            })
+        }
+    });
     h.group(&["gelu", "gelu: grad"], || {
         both_on_device(gpu, 0, |d| {
             let x = leaf(&det(24, 23).iter().map(|v| v * 4.0).collect::<Vec<_>>(), &[4, 6], d)?;
