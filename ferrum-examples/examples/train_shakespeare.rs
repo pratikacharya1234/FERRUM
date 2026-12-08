@@ -248,6 +248,7 @@ fn run() -> ferrum::core::Result<()> {
     // checkpoint) summed over the steps after the first 10 of this run.
     let tokens_per_step = (cfg.batch * cfg.grad_accum * cfg.seq_len) as f64;
     let (mut timed_steps, mut timed_secs) = (0usize, 0.0f64);
+    let print_step_loss = std::env::var("FERRUM_PRINT_STEP_LOSS").as_deref() == Ok("1");
     while trainer.step < end {
         let s = trainer.train_step()?;
         losses.push(s.loss);
@@ -256,6 +257,12 @@ fn run() -> ferrum::core::Result<()> {
             timed_secs += tokens_per_step / s.tokens_per_sec;
         }
         writeln!(log, "{}", metrics_step_line(&s, start.elapsed().as_secs_f64())).unwrap();
+        // Diagnostic (FERRUM_PRINT_STEP_LOSS=1): every step's loss, 9
+        // digits and its exact f64 bits, for bitwise run-to-run comparison.
+        // The loss is already on the host; nothing else changes.
+        if print_step_loss {
+            eprintln!("STEPLOSS {} {:.9} {:016x}", s.step, s.loss, s.loss.to_bits());
+        }
         if s.step % 10 == 0 {
             eprintln!("step {:5}  loss {:.4}  lr {:.2e}  {:.0} tok/s", s.step, s.loss, s.lr, s.tokens_per_sec);
         }
