@@ -74,6 +74,8 @@ const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 const CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING: c_int = 41;
+const CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE: c_int = 36;
+const CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH: c_int = 37;
 
 // ── Driver Handle ─────────────────────────────────────────────────────
 
@@ -242,6 +244,23 @@ pub struct DeviceProperties {
     pub shared_memory_per_block: usize,
     /// Whether unified (managed) memory is supported.
     pub unified_memory: bool,
+    /// Peak memory clock in kHz (`CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE`);
+    /// 0 if the driver did not report it.
+    pub memory_clock_khz: usize,
+    /// Global memory bus width in bits; 0 if not reported.
+    pub memory_bus_width_bits: usize,
+}
+
+impl DeviceProperties {
+    /// Theoretical peak DRAM bandwidth in bytes/s:
+    /// `2 x memory clock x bus width / 8` (double data rate), or `None`
+    /// when the driver reported neither attribute.
+    pub fn peak_memory_bandwidth(&self) -> Option<f64> {
+        if self.memory_clock_khz == 0 || self.memory_bus_width_bits == 0 {
+            return None;
+        }
+        Some(2.0 * self.memory_clock_khz as f64 * 1e3 * self.memory_bus_width_bits as f64 / 8.0)
+    }
 }
 
 impl Default for DeviceProperties {
@@ -259,6 +278,8 @@ impl Default for DeviceProperties {
             warp_size: 32,
             shared_memory_per_block: 0,
             unified_memory: false,
+            memory_clock_khz: 0,
+            memory_bus_width_bits: 0,
         }
     }
 }
@@ -499,6 +520,8 @@ fn query_device_properties(driver: &CudaDriver, device: CUdevice) -> DevicePrope
         attr!(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, props.shared_memory_per_block);
         attr!(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, props.multiprocessor_count);
         attr!(CU_DEVICE_ATTRIBUTE_WARP_SIZE, props.warp_size);
+        attr!(CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, props.memory_clock_khz);
+        attr!(CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, props.memory_bus_width_bits);
 
         if (driver.cu_device_get_attribute)(&mut val, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device) == 0 {
             props.compute_major = val as u32;
@@ -727,6 +750,17 @@ pub(crate) mod test_gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_memory_bandwidth_is_ddr_clock_times_bus_width() {
+        // T4: 5001 MHz, 256 bit -> 320.064 GB/s. A100 80GB: 1593 MHz,
+        // 5120 bit -> 2039.04 GB/s.
+        let p = |khz, bits| DeviceProperties { memory_clock_khz: khz, memory_bus_width_bits: bits, ..Default::default() };
+        assert_eq!(p(5_001_000, 256).peak_memory_bandwidth(), Some(320.064e9));
+        assert_eq!(p(1_593_000, 5120).peak_memory_bandwidth(), Some(2039.04e9));
+        assert_eq!(p(0, 256).peak_memory_bandwidth(), None);
+        assert_eq!(DeviceProperties::default().peak_memory_bandwidth(), None);
+    }
 
     #[test]
     fn test_init_cuda_does_not_panic() {

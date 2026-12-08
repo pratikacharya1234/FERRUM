@@ -39,8 +39,19 @@
 //!
 //! For ops that note their shapes (softmax, log_softmax, softmax_backward)
 //! it also prints the shape, dtype and dim each ran on and the memory floor:
-//! bytes read plus written divided by `--peak-gbs` (default 320, a T4's
-//! peak), next to the measured time per call.
+//! bytes read plus written divided by the peak bandwidth below, next to
+//! the measured time per call.
+//!
+//! Per launch, the same attribution run also records the operands: input
+//! shapes and strides, `contig`/`bcast`/`strided` flags, output shape,
+//! grid x block, and the bytes the launch must read plus write. Launches
+//! are aggregated by (phase, layer, op, signature, flags) and the top 30 by
+//! total time are printed (by bytes without `--profile`, which has no
+//! times) with calls, ms per call, achieved GB/s and percent of the peak
+//! DRAM bandwidth, `2 x memory clock x bus width / 8` from the device
+//! attributes (`--peak-gbs` overrides; `--launch-top N` changes 30). A
+//! check compares the aggregated launches with the launch counter, and a
+//! `PROFILE_LAUNCHES` line closes the output.
 //!
 //! `--top N` changes 15; `--no-ops` skips the attribution steps. The
 //! steps before them, which give `step_ms`, run with attribution off.
@@ -64,7 +75,9 @@ struct Args {
     profile: bool,
     top: usize,
     ops: bool,
-    peak_gbs: f64,
+    /// Peak DRAM bandwidth override; `None`: from the device attributes.
+    peak_gbs: Option<f64>,
+    launch_top: usize,
 }
 
 fn parse_args() -> Args {
@@ -78,7 +91,8 @@ fn parse_args() -> Args {
         profile: false,
         top: 15,
         ops: true,
-        peak_gbs: 320.0,
+        peak_gbs: None,
+        launch_top: 30,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -99,7 +113,8 @@ fn parse_args() -> Args {
             "--profile" => a.profile = true,
             "--top" => a.top = v().parse().expect("--top"),
             "--no-ops" => a.ops = false,
-            "--peak-gbs" => a.peak_gbs = v().parse().expect("--peak-gbs"),
+            "--peak-gbs" => a.peak_gbs = Some(v().parse().expect("--peak-gbs")),
+            "--launch-top" => a.launch_top = v().parse().expect("--launch-top"),
             o => panic!("unknown argument {o}"),
         }
     }
@@ -110,11 +125,35 @@ fn parse_args() -> Args {
 
 fn main() -> ferrum::core::Result<()> {
     let a = parse_args();
+    // GPU name and peak DRAM bandwidth: 2 x memory clock x bus width / 8
+    // from the device attributes, unless --peak-gbs overrides it.
+    let mut gpu_name = String::from("-");
+    let mut peak: Option<(f64, String)> = a.peak_gbs.map(|g| (g, "--peak-gbs".to_string()));
     if let Device::Cuda(i) = a.device {
-        if let Err(e) = ferrum_cuda::CudaDevice::new(i) {
-            panic!("--device cuda:{i}: no usable CUDA device ({e})");
+        match ferrum_cuda::CudaDevice::new(i) {
+            Ok(dev) => {
+                let p = dev.properties();
+                gpu_name = p.name.clone();
+                if peak.is_none() {
+                    peak = p.peak_memory_bandwidth().map(|b| {
+                        (
+                            b / 1e9,
+                            format!(
+                                "2 x {:.0} MHz x {} bit / 8 (device attributes)",
+                                p.memory_clock_khz as f64 / 1e3,
+                                p.memory_bus_width_bits
+                            ),
+                        )
+                    });
+                }
+            }
+            Err(e) => panic!("--device cuda:{i}: no usable CUDA device ({e})"),
         }
         ferrum_cuda::backend::register_gpu_backend();
+    }
+    match &peak {
+        Some((g, how)) => println!("GPU: {gpu_name}; peak memory bandwidth {g:.1} GB/s = {how}"),
+        None => println!("GPU: {gpu_name}; peak memory bandwidth unknown (no device attributes; pass --peak-gbs)"),
     }
     let text = std::fs::read_to_string(&a.data).expect("read --data");
     let tok = CharTokenizer::from_text(&text);
@@ -246,7 +285,17 @@ fn main() -> ferrum::core::Result<()> {
         return Ok(());
     }
     let ops_line = report_ops(&gpu::op_stats(), launches, a.steps, a.top, a.profile);
-    let ops_line = format!("{ops_line}{}", report_shapes(&gpu::op_stats(), a.steps, a.peak_gbs, a.profile));
+    let peak_gbs = peak.as_ref().map(|p| p.0);
+    let ops_line = format!("{ops_line}{}", report_shapes(&gpu::op_stats(), a.steps, peak_gbs.unwrap_or(f64::NAN), a.profile));
+    let launches_line = report_launches(&gpu::launch_stats(), launches, a.steps, a.launch_top, a.profile, peak_gbs);
+    let launches_line = format!(
+        "PROFILE_LAUNCHES device={:?} batch={} seq={} gpu={} peak_gbs={} {launches_line}",
+        a.device,
+        a.batch,
+        a.seq,
+        gpu_name.replace(' ', "_"),
+        peak_gbs.map_or("-".into(), |g| format!("{g:.1}")),
+    );
     let ops_line = ops_line.replacen("PROFILE_OPS ", &format!("PROFILE_OPS device={:?} batch={} seq={} ", a.device, a.batch, a.seq), 1);
     let mut hist: BTreeMap<u64, usize> = BTreeMap::new();
     for l in &step_launches {
@@ -257,6 +306,7 @@ fn main() -> ferrum::core::Result<()> {
     let ops_line = format!("{ops_line} step_launches={hist}");
     println!("\n{line}");
     println!("{ops_line}");
+    println!("{launches_line}");
     Ok(())
 }
 
@@ -428,4 +478,85 @@ fn report_shapes(ops: &BTreeMap<OpKey, OpCount>, steps: usize, peak_gbs: f64, ti
         }
     }
     out
+}
+
+/// Print the top `top` launch groups and return the tail of the
+/// `PROFILE_LAUNCHES` line. `stats` holds `steps` steps; `launches` is the
+/// launch counter over the same steps.
+fn report_launches(
+    stats: &BTreeMap<gpu::LaunchKey, gpu::LaunchStat>,
+    launches: u64,
+    steps: usize,
+    top: usize,
+    timed: bool,
+    peak_gbs: Option<f64>,
+) -> String {
+    let n = steps as f64;
+    let kernel: u64 = stats.iter().filter(|(k, _)| k.event == GpuEvent::Launch).map(|(_, v)| v.count).sum();
+    let total_ns: u64 = stats.values().map(|v| v.nanos).sum();
+    let mut rows: Vec<_> = stats.iter().collect();
+    if timed {
+        rows.sort_by(|a, b| b.1.nanos.cmp(&a.1.nanos).then(a.0.cmp(b.0)));
+    } else {
+        rows.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then(a.0.cmp(b.0)));
+    }
+    println!(
+        "\ntop {top} launch groups by {} (phase, layer, op, operands; per step; cuBLAS included):",
+        if timed { "total GPU time (sync around every call)" } else { "bytes (no times without --profile)" }
+    );
+    println!(
+        "  {:<3} {:<9} {:<13} {:<16} {:>7} {:>9} {:>9} {:>8} {:>6} {:>6}  {:<22} {}",
+        "#", "phase", "layer", "op", "calls", "ms", "ms/call", "GB/s", "%peak", "%time", "flags", "operands"
+    );
+    let mut parts = Vec::new();
+    for (i, (k, v)) in rows.iter().take(top).enumerate() {
+        let calls = v.count as f64 / n;
+        let ms = v.nanos as f64 / n / 1e6;
+        let per_call_ms = if v.count > 0 { v.nanos as f64 / v.count as f64 / 1e6 } else { 0.0 };
+        let gbs = if v.nanos > 0 { Some(v.bytes as f64 / v.nanos as f64) } else { None };
+        let pct = match (gbs, peak_gbs) {
+            (Some(g), Some(p)) if p > 0.0 => format!("{:.1}", 100.0 * g / p),
+            _ => "-".into(),
+        };
+        let op = if k.event == GpuEvent::Cublas { format!("cublas.{}", k.op) } else { k.op.to_string() };
+        println!(
+            "  {:<3} {:<9} {:<13} {:<16} {:>7} {:>9} {:>9} {:>8} {:>6} {:>6}  {:<22} {}",
+            i + 1,
+            if k.phase.is_empty() { "(none)" } else { k.phase },
+            if k.layer.is_empty() { "(none)" } else { k.layer },
+            op,
+            if calls.fract() == 0.0 { format!("{calls:.0}") } else { format!("{calls:.2}") },
+            if timed { format!("{ms:.3}") } else { "-".into() },
+            if timed { format!("{per_call_ms:.4}") } else { "-".into() },
+            gbs.map_or("-".into(), |g| format!("{g:.1}")),
+            pct,
+            if timed && total_ns > 0 { format!("{:.1}", 100.0 * v.nanos as f64 / total_ns as f64) } else { "-".into() },
+            k.flags,
+            k.sig,
+        );
+        if i < 10 {
+            let sig: String = k.sig.chars().filter(|c| !c.is_whitespace()).collect();
+            parts.push(format!(
+                "{op}@{}/{}:{}:{}",
+                k.layer,
+                k.phase,
+                if timed { format!("{per_call_ms:.4}ms") } else { "-".into() },
+                gbs.map_or("-".into(), |g| format!("{g:.0}GBs")),
+            ) + &format!("[{sig}]"));
+        }
+    }
+    let diff = launches as i64 - kernel as i64;
+    println!(
+        "  check: launch groups hold {} kernel launches/step, launch counter {} launches/step, difference {}",
+        kernel as f64 / n,
+        launches as f64 / n,
+        if diff == 0 { "0".to_string() } else { format!("{:.2}", diff as f64 / n) }
+    );
+    format!(
+        "launches={} attributed={} groups={} top10={}",
+        launches as f64 / n,
+        kernel as f64 / n,
+        stats.len(),
+        parts.join(";")
+    )
 }

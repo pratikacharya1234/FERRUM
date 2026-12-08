@@ -92,7 +92,7 @@ impl GpuBackend for CudaComputeBackend {
         n: usize,
     ) -> Result<(), String> {
         let handle = cublas_for_matmul()?;
-        ferrum_core::gpu::record_op(ferrum_core::gpu::GpuEvent::Cublas, "gemm", 0, || handle
+        ferrum_core::gpu::record_op_desc(ferrum_core::gpu::GpuEvent::Cublas, "gemm", 0, || Some(gemm_desc(1, m, k, n)), || handle
             .sgemm(
                 false,
                 false,
@@ -124,7 +124,7 @@ impl GpuBackend for CudaComputeBackend {
         let as_i32 = |v: usize, what: &str| i32::try_from(v).map_err(|_| format!("{what} {v} exceeds i32"));
         let handle = cublas_for_matmul()?;
         let (bi, mi, ki, ni) = (as_i32(batch, "batch")?, as_i32(m, "m")?, as_i32(k, "k")?, as_i32(n, "n")?);
-        ferrum_core::gpu::record_op(ferrum_core::gpu::GpuEvent::Cublas, "gemm_batched", 0, || {
+        ferrum_core::gpu::record_op_desc(ferrum_core::gpu::GpuEvent::Cublas, "gemm_batched", 0, || Some(gemm_desc(batch, m, k, n)), || {
             handle.sgemm_strided_batched(
                 mi,
                 ni,
@@ -265,4 +265,14 @@ impl GpuBackend for CudaComputeBackend {
 /// registered). Safe to call multiple times.
 pub fn register_gpu_backend() -> bool {
     ferrum_core::gpu::register_gpu_backend(Box::new(CudaComputeBackend))
+}
+
+/// Attribution description of `batch` row-major `[m,k] @ [k,n]` products:
+/// reads both operands, writes the result.
+fn gemm_desc(batch: usize, m: usize, k: usize, n: usize) -> ferrum_core::gpu::LaunchDesc {
+    ferrum_core::gpu::LaunchDesc {
+        sig: if batch == 1 { format!("[{m},{k}]@[{k},{n}]") } else { format!("{batch}x[{m},{k}]@[{k},{n}]") },
+        flags: "contig".into(),
+        bytes: 4 * batch as u64 * (m * k + k * n + m * n) as u64,
+    }
 }

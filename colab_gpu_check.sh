@@ -395,8 +395,10 @@ section "Profile: one train_shakespeare step on GPU (batch 16 and 256)"
 # into cuBLAS, NVRTC kernels, copies, alloc/free and host; then per-op
 # attribution of those profiled steps: top 15 ops by launch count and by GPU
 # time, launches per phase (forward, backward, optimizer) and layer type, and
-# a PROFILE_OPS line. At each batch size the groups must sum to the launch
-# counter.
+# a PROFILE_OPS line; then per launch (op, phase, layer, operand shapes,
+# strides and layout, bytes) the top 30 groups by GPU time with achieved GB/s
+# and percent of the peak from the device attributes, and a PROFILE_LAUNCHES
+# line. At each batch size both groupings must sum to the launch counter.
 for B in 16 256; do
     echo; echo "---- gpu_profile --profile, batch $B ----"
     if [ "$BUILT" != 1 ]; then
@@ -408,6 +410,8 @@ for B in 16 256; do
     echo "$out"
     line="$(echo "$out" | grep -E '^PROFILE ' | tail -1)"
     ops="$(echo "$out" | grep -E '^PROFILE_OPS ' | tail -1)"
+    lau="$(echo "$out" | grep -E '^PROFILE_LAUNCHES ' | tail -1)"
+    pl() { echo "$lau" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
     pf() { echo "$line" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
     po() { echo "$ops" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
     if [ $rc -ne 0 ] || [ -z "$line" ]; then
@@ -418,8 +422,12 @@ for B in 16 256; do
         record FAIL "profile one step batch $B" "PROFILE_OPS is for batch $(po batch)"
     elif [ "$(po launches)" != "$(po attributed)" ]; then
         record FAIL "profile one step batch $B" "per-op groups sum to $(po attributed) launches/step, counter says $(po launches)"
+    elif [ -z "$lau" ]; then
+        record FAIL "profile one step batch $B" "no PROFILE_LAUNCHES line"
+    elif [ "$(pl launches)" != "$(pl attributed)" ]; then
+        record FAIL "profile one step batch $B" "launch groups hold $(pl attributed) launches/step, counter says $(pl launches)"
     else
-        record PASS "profile one step batch $B" "$(pf step_ms) ms/step; $(pf launches) launches, $(pf cublas) cuBLAS, $(pf alloc) cuMemAlloc, $(pf free) cuMemFree, $(pf h2d)+$(pf d2h) H2D+D2H copies, $(pf syncs) syncs; top ms $(po top_ms | cut -d, -f1-3)"
+        record PASS "profile one step batch $B" "$(pf step_ms) ms/step; $(pf launches) launches, $(pf cublas) cuBLAS, $(pf alloc) cuMemAlloc, $(pf free) cuMemFree, $(pf h2d)+$(pf d2h) H2D+D2H copies, $(pf syncs) syncs; top ms $(po top_ms | cut -d, -f1-3); peak $(pl peak_gbs) GB/s"
     fi
 done
 

@@ -318,15 +318,79 @@ pub fn record<R>(event: GpuEvent, bytes: usize, call: impl FnOnce() -> R) -> R {
 /// timed, under `(event, phase, layer, op)` with the current
 /// [`phase_scope`] and [`layer_scope`]; see [`op_stats`].
 pub fn record_op<R>(event: GpuEvent, op: &'static str, bytes: usize, call: impl FnOnce() -> R) -> R {
+    record_op_desc(event, op, bytes, || None, call)
+}
+
+/// [`record_op`] with a description of the call's operands, built by `desc`
+/// only when op attribution is on. Attributed calls are also aggregated by
+/// `(event, phase, layer, op, signature, flags)` in [`launch_stats`]; a call
+/// with no description is aggregated under the signature `"?"`.
+pub fn record_op_desc<R>(
+    event: GpuEvent,
+    op: &'static str,
+    bytes: usize,
+    desc: impl FnOnce() -> Option<LaunchDesc>,
+    call: impl FnOnce() -> R,
+) -> R {
     let (out, nanos) = timed(event, bytes, call);
     if op_attribution() {
-        let key = OpKey { event, phase: current_phase(), layer: current_layer(), op };
-        let mut m = OP_STATS.lock().unwrap_or_else(|e| e.into_inner());
+        let (phase, layer) = (current_phase(), current_layer());
+        {
+            let key = OpKey { event, phase, layer, op };
+            let mut m = OP_STATS.lock().unwrap_or_else(|e| e.into_inner());
+            let e = m.entry(key).or_default();
+            e.count += 1;
+            e.nanos += nanos;
+        }
+        let d = desc().unwrap_or_else(|| LaunchDesc { sig: "?".into(), flags: String::new(), bytes: 0 });
+        let key = LaunchKey { event, phase, layer, op, sig: d.sig, flags: d.flags };
+        let mut m = LAUNCH_STATS.lock().unwrap_or_else(|e| e.into_inner());
         let e = m.entry(key).or_default();
         e.count += 1;
         e.nanos += nanos;
+        e.bytes += d.bytes;
     }
     out
+}
+
+/// What one launch worked on, for [`launch_stats`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchDesc {
+    /// Operand shapes and strides, output shape and launch configuration,
+    /// e.g. `out[256,4,128,128] a[..]{strides} b[..]{strides} grid=65536x256`.
+    pub sig: String,
+    /// Layout of each input: `contig`, `bcast` (a stride-0 dimension) or
+    /// `strided` (any other non-contiguous view), e.g. `a=contig,b=bcast`.
+    pub flags: String,
+    /// Bytes the launch must read plus write at least: each input element
+    /// it reads once, each output element once.
+    pub bytes: u64,
+}
+
+/// Key of [`launch_stats`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LaunchKey {
+    pub event: GpuEvent,
+    pub phase: &'static str,
+    pub layer: &'static str,
+    pub op: &'static str,
+    pub sig: String,
+    pub flags: String,
+}
+
+/// Calls, nanoseconds (profiling mode only) and bytes under one [`LaunchKey`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaunchStat {
+    pub count: u64,
+    pub nanos: u64,
+    pub bytes: u64,
+}
+
+static LAUNCH_STATS: Mutex<BTreeMap<LaunchKey, LaunchStat>> = Mutex::new(BTreeMap::new());
+
+/// Snapshot of the per-launch totals since the last [`reset_op_stats`].
+pub fn launch_stats() -> BTreeMap<LaunchKey, LaunchStat> {
+    LAUNCH_STATS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Count `event`, run `call`, and in profiling mode time it; returns the
@@ -406,6 +470,7 @@ pub fn op_stats() -> BTreeMap<OpKey, OpCount> {
 pub fn reset_op_stats() {
     OP_STATS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     OP_SHAPES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    LAUNCH_STATS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Shapes seen by an attributed op: `(op, description)` -> `(calls, bytes)`.
@@ -580,6 +645,9 @@ mod attribution_tests {
                 assert_eq!(current_layer(), "test_layer");
                 record_op(GpuEvent::Launch, "attr_test_op", 0, || ());
                 record_op(GpuEvent::Launch, "attr_test_op", 0, || ());
+                let d = || Some(LaunchDesc { sig: "[4]".into(), flags: "a=bcast".into(), bytes: 48 });
+                record_op_desc(GpuEvent::Launch, "attr_test_desc", 0, d, || ());
+                record_op_desc(GpuEvent::Launch, "attr_test_desc", 0, d, || ());
             }
             assert_eq!(current_layer(), "outer");
         }
@@ -587,9 +655,26 @@ mod attribution_tests {
         assert_eq!(current_layer(), "");
         let s = op_stats();
         assert_eq!(s.get(&key("attr_test_op")).map(|c| c.count), Some(2));
+        assert_eq!(s.get(&key("attr_test_desc")).map(|c| c.count), Some(2));
+        let l = launch_stats();
+        let lk = |op: &'static str, sig: &str, flags: &str| LaunchKey {
+            event: GpuEvent::Launch,
+            phase: "test_phase",
+            layer: "test_layer",
+            op,
+            sig: sig.into(),
+            flags: flags.into(),
+        };
+        let st = l.get(&lk("attr_test_desc", "[4]", "a=bcast")).copied().unwrap_or_default();
+        assert_eq!((st.count, st.bytes), (2, 96));
+        // A call without a description is still a launch group: the sum
+        // check against the launch counter must hold.
+        assert_eq!(l.get(&lk("attr_test_op", "?", "")).map(|c| c.count), Some(2));
         set_op_attribution(false);
         record_op(GpuEvent::Launch, "attr_test_off", 0, || ());
+        record_op_desc(GpuEvent::Launch, "attr_test_off", 0, || -> Option<LaunchDesc> { panic!("desc built with attribution off") }, || ());
         assert!(!op_stats().keys().any(|k| k.op == "attr_test_off"));
+        assert!(!launch_stats().keys().any(|k| k.op == "attr_test_off"));
     }
 
     #[test]
