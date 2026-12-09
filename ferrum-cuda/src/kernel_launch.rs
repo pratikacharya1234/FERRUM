@@ -48,6 +48,12 @@ const SOFTMAX_ROWS_WARP_KERNEL: &str = "softmax_rows_warp_kernel";
 const SOFTMAX_ROWS_BLOCK_KERNEL: &str = "softmax_rows_block_kernel";
 const SOFTMAX_BACKWARD_ROWS_WARP_KERNEL: &str = "softmax_backward_rows_warp_kernel";
 const SOFTMAX_BACKWARD_ROWS_BLOCK_KERNEL: &str = "softmax_backward_rows_block_kernel";
+/// Fused RMSNorm (one NVRTC source, `SRC_RMS_NORM`).
+const RMS_NORM_WARP_KERNEL: &str = "rms_norm_warp_kernel";
+const RMS_NORM_BLOCK_KERNEL: &str = "rms_norm_block_kernel";
+const RMS_NORM_BACKWARD_WARP_KERNEL: &str = "rms_norm_backward_warp_kernel";
+const RMS_NORM_BACKWARD_BLOCK_KERNEL: &str = "rms_norm_backward_block_kernel";
+const RMS_NORM_DW_KERNEL: &str = "rms_norm_dw_kernel";
 const ACTIVATION_KERNEL: &str = "activation_kernel";
 const RELU_BACKWARD_KERNEL: &str = "relu_backward_kernel";
 const EMBEDDING_KERNEL: &str = "embedding_kernel";
@@ -657,6 +663,221 @@ extern "C" __global__ void softmax_backward_rows_block_kernel(
 }
 "#;
 
+/// Fused RMSNorm over the last axis of a contiguous `[rows, len]` input,
+/// with a `[len]` weight `w`. Computes the function of the composed
+/// `RMSNorm::forward` (ferrum-nn/src/norm.rs), per row:
+///
+///   ss = sum_j x[j]^2             (f32; summation order differs from the
+///                                  composed sum_dim, which adds in order)
+///   r  = 1 / sqrtf(ss * inv_len + eps)   (inv_len = (float)(1/len))
+///   y[j] = (x[j] * r) * w[j]
+///
+/// and saves `rstd[row] = r` for the backward. The composed path computes
+/// r as powf(v, -0.5f); IEEE sqrtf and division here, so r can differ in
+/// the last bit. A row whose sum of squares overflows f32 gets r = 0 and
+/// y = 0 (as in the composed path).
+///
+/// `*_warp_kernel`: one 32-thread warp per row, 8 rows per 256-thread
+/// block, for rows of up to `RMS_NORM_WARP_MAX_LEN`; `vec4` reads x and w
+/// and writes y as float4 (the caller sets it only when len % 4 == 0 and
+/// x, w, y are 16-byte aligned). `*_block_kernel`: one 256-thread block per
+/// row for longer rows.
+///
+/// Backward, from the upstream gradient g:
+///
+///   dot   = sum_j (g[j] * w[j]) * x[j]
+///   c     = r * (r * (r * (dot * inv_len)))   (r^3 dot / len, in this
+///                                              order so r^3 cannot underflow
+///                                              for large x)
+///   dx[j] = r * (g[j] * w[j]) - x[j] * c
+///   dw[j] = sum over rows of g[j] * (x[j] * r)
+///
+/// dw in a fixed order, without atomics, so it is the same bits run to
+/// run: the backward kernel gives each block of `rows_per_part` consecutive
+/// rows one partial row `part[block, 0..len]`; inside a block, warp k of 8
+/// handles rows k, k+8, ... and keeps its own sums in shared memory, then
+/// the 8 are added in warp order (warp kernel), or the block walks its rows
+/// in order (block kernel, sums kept in `part`, each column owned by one
+/// thread). `rms_norm_dw_kernel` then adds the partial rows in block order,
+/// one thread per column. A null `dx` skips dx (and dot); a null `part`
+/// skips dw.
+const SRC_RMS_NORM: &str = r#"
+#define FULL_MASK 0xffffffffu
+
+__device__ __forceinline__ float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(FULL_MASK, v, o);
+    return v;
+}
+// Block-wide sum for blockDim.x a multiple of 32, at most 1024; every
+// thread gets the result. `red` holds 32 floats.
+__device__ float block_sum(float v, float* red) {
+    unsigned int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = warp_sum(v);
+    __syncthreads();  // a previous reduction may still be reading red[0]
+    if (lane == 0) red[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        v = warp_sum(lane < nw ? red[lane] : 0.0f);
+        if (lane == 0) red[0] = v;
+    }
+    __syncthreads();
+    return red[0];
+}
+__device__ __forceinline__ float rms_rstd(float ss, float inv_len, float eps) {
+    // Rounded steps, as the composed ops: ms = ss * inv_len, v = ms + eps.
+    return 1.0f / sqrtf(__fadd_rn(__fmul_rn(ss, inv_len), eps));
+}
+
+extern "C" __global__ void rms_norm_warp_kernel(
+    const float* __restrict__ x, const float* __restrict__ w,
+    float* __restrict__ y, float* __restrict__ rstd,
+    unsigned int rows, unsigned int len, float inv_len, float eps, unsigned int vec4
+) {
+    size_t row = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    unsigned int lane = threadIdx.x & 31;
+    if (row >= rows) return;  // whole warp: row is the same for all 32 lanes
+    const float* xr = x + row * len;
+    float* yr = y + row * len;
+    float ss = 0.0f;
+    if (vec4) {
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (unsigned int j = lane; j < (len >> 2); j += 32) {
+            float4 a = x4[j];
+            ss += a.x * a.x; ss += a.y * a.y; ss += a.z * a.z; ss += a.w * a.w;
+        }
+    } else {
+        for (unsigned int j = lane; j < len; j += 32) { float a = xr[j]; ss += a * a; }
+    }
+    ss = warp_sum(ss);
+    float r = rms_rstd(ss, inv_len, eps);
+    if (lane == 0) rstd[row] = r;
+    if (vec4) {
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        for (unsigned int j = lane; j < (len >> 2); j += 32) {
+            float4 a = x4[j], b = w4[j];
+            y4[j] = make_float4((a.x * r) * b.x, (a.y * r) * b.y, (a.z * r) * b.z, (a.w * r) * b.w);
+        }
+    } else {
+        for (unsigned int j = lane; j < len; j += 32) yr[j] = (xr[j] * r) * w[j];
+    }
+}
+
+extern "C" __global__ void rms_norm_block_kernel(
+    const float* __restrict__ x, const float* __restrict__ w,
+    float* __restrict__ y, float* __restrict__ rstd,
+    unsigned int rows, unsigned int len, float inv_len, float eps, unsigned int vec4
+) {
+    __shared__ float red[32];
+    size_t row = blockIdx.x;
+    if (row >= rows) return;  // whole block
+    const float* xr = x + row * len;
+    float* yr = y + row * len;
+    float ss = 0.0f;
+    if (vec4) {
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (unsigned int j = threadIdx.x; j < (len >> 2); j += blockDim.x) {
+            float4 a = x4[j];
+            ss += a.x * a.x; ss += a.y * a.y; ss += a.z * a.z; ss += a.w * a.w;
+        }
+    } else {
+        for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) { float a = xr[j]; ss += a * a; }
+    }
+    ss = block_sum(ss, red);
+    float r = rms_rstd(ss, inv_len, eps);
+    if (threadIdx.x == 0) rstd[row] = r;
+    if (vec4) {
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        for (unsigned int j = threadIdx.x; j < (len >> 2); j += blockDim.x) {
+            float4 a = x4[j], b = w4[j];
+            y4[j] = make_float4((a.x * r) * b.x, (a.y * r) * b.y, (a.z * r) * b.z, (a.w * r) * b.w);
+        }
+    } else {
+        for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) yr[j] = (xr[j] * r) * w[j];
+    }
+}
+
+// Rows [blockIdx.x * rows_per_part, + rows_per_part) of block blockIdx.x;
+// warp k handles rows k, k + 8, ... of them. Dynamic shared memory: 8 * len
+// floats when part is not null.
+extern "C" __global__ void rms_norm_backward_warp_kernel(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ g,
+    const float* __restrict__ rstd, float* __restrict__ dx, float* __restrict__ part,
+    unsigned int rows, unsigned int len, float inv_len, unsigned int rows_per_part
+) {
+    extern __shared__ float acc[];
+    unsigned int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    float* mine = acc + (size_t)wid * len;
+    if (part) for (unsigned int j = lane; j < len; j += 32) mine[j] = 0.0f;
+    size_t start = (size_t)blockIdx.x * rows_per_part;
+    size_t end = start + rows_per_part < rows ? start + rows_per_part : rows;
+    for (size_t row = start + wid; row < end; row += nw) {
+        const float* xr = x + row * len;
+        const float* gr = g + row * len;
+        float r = rstd[row];
+        if (dx) {
+            float dot = 0.0f;
+            for (unsigned int j = lane; j < len; j += 32) dot += (gr[j] * w[j]) * xr[j];
+            dot = warp_sum(dot);
+            float c = r * (r * (r * (dot * inv_len)));
+            float* d = dx + row * len;
+            for (unsigned int j = lane; j < len; j += 32) d[j] = r * (gr[j] * w[j]) - xr[j] * c;
+        }
+        if (part) for (unsigned int j = lane; j < len; j += 32) mine[j] += gr[j] * (xr[j] * r);
+    }
+    if (!part) return;
+    __syncthreads();
+    float* out = part + (size_t)blockIdx.x * len;
+    for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) {
+        float s = acc[j];
+        for (unsigned int k = 1; k < nw; ++k) s += acc[(size_t)k * len + j];
+        out[j] = s;
+    }
+}
+
+// One block walks its rows in order; thread t owns columns t, t + blockDim,
+// ... of its partial row, which it keeps in `part` itself.
+extern "C" __global__ void rms_norm_backward_block_kernel(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ g,
+    const float* __restrict__ rstd, float* __restrict__ dx, float* __restrict__ part,
+    unsigned int rows, unsigned int len, float inv_len, unsigned int rows_per_part
+) {
+    __shared__ float red[32];
+    float* out = part ? part + (size_t)blockIdx.x * len : 0;
+    if (out) for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) out[j] = 0.0f;
+    size_t start = (size_t)blockIdx.x * rows_per_part;
+    size_t end = start + rows_per_part < rows ? start + rows_per_part : rows;
+    for (size_t row = start; row < end; ++row) {
+        const float* xr = x + row * len;
+        const float* gr = g + row * len;
+        float r = rstd[row];
+        if (dx) {
+            float dot = 0.0f;
+            for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) dot += (gr[j] * w[j]) * xr[j];
+            dot = block_sum(dot, red);
+            float c = r * (r * (r * (dot * inv_len)));
+            float* d = dx + row * len;
+            for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) d[j] = r * (gr[j] * w[j]) - xr[j] * c;
+        }
+        if (out) for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) out[j] += gr[j] * (xr[j] * r);
+    }
+}
+
+// dw[j] = part[0, j] + part[1, j] + ... + part[nparts - 1, j], in that order.
+extern "C" __global__ void rms_norm_dw_kernel(
+    const float* __restrict__ part, float* __restrict__ dw, unsigned int nparts, unsigned int len
+) {
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= len) return;
+    float s = 0.0f;
+    for (unsigned int b = 0; b < nparts; ++b) s += part[(size_t)b * len + j];
+    dw[j] = s;
+}
+"#;
+
 /// GELU (exact, erf form; op 0) or SiLU (op 1) over `n` elements, and the
 /// local derivative into `deriv` unless it is null. Same formulas as the
 /// CPU path in `ferrum_nn::activation`.
@@ -778,6 +999,11 @@ fn kernel_source(name: &str) -> &'static str {
         | SOFTMAX_ROWS_BLOCK_KERNEL
         | SOFTMAX_BACKWARD_ROWS_WARP_KERNEL
         | SOFTMAX_BACKWARD_ROWS_BLOCK_KERNEL => SRC_SOFTMAX_ROWS,
+        RMS_NORM_WARP_KERNEL
+        | RMS_NORM_BLOCK_KERNEL
+        | RMS_NORM_BACKWARD_WARP_KERNEL
+        | RMS_NORM_BACKWARD_BLOCK_KERNEL
+        | RMS_NORM_DW_KERNEL => SRC_RMS_NORM,
         ACTIVATION_KERNEL => SRC_ACTIVATION,
         RELU_BACKWARD_KERNEL => SRC_RELU_BACKWARD,
         EMBEDDING_KERNEL => SRC_EMBEDDING,
@@ -1760,6 +1986,9 @@ macro_rules! kernel_args {
 
 /// Longest row handled one warp per row; longer rows get a block each.
 pub const SOFTMAX_WARP_MAX_LEN: usize = 1024;
+/// Longest RMSNorm row handled one warp per row; longer rows get a block.
+/// Same value as `ferrum_core::gpu::RMS_NORM_WARP_MAX_LEN`.
+const RMS_NORM_WARP_MAX_LEN: usize = ferrum_core::gpu::RMS_NORM_WARP_MAX_LEN;
 /// Threads per block of the row-parallel softmax kernels.
 const SOFTMAX_ROWS_BLOCK: u32 = 256;
 
@@ -1825,6 +2054,115 @@ pub fn launch_softmax_backward(y_ptr: u64, g_ptr: u64, dx_ptr: u64, rows: usize,
     let mut args = kernel_args!(y, g, d, r, l);
     let desc = || LaunchDesc { sig: format!("y,g,dx[{rows},{len}]"), flags: "contig".into(), bytes: 12 * rows as u64 * len as u64 };
     cuda_launch_kernel_desc("softmax_backward", desc, f, (grid, 1, 1), (SOFTMAX_ROWS_BLOCK, 1, 1), 0, &mut args)
+}
+
+/// Threads per block of the RMSNorm kernels (8 warps).
+const RMS_NORM_BLOCK: u32 = 256;
+
+/// `1/len` rounded to f32, the factor the composed RMSNorm multiplies by.
+fn rms_inv_len(len: usize) -> f32 {
+    (1.0f64 / len as f64) as f32
+}
+
+/// Fused RMSNorm forward over the last axis of contiguous `[rows, len]`
+/// `x` with a `[len]` weight `w`: `y = (x * r) * w`,
+/// `r = 1 / sqrt(sum(x^2) / len + eps)`, and `rstd[row] = r`. One launch:
+/// one warp per row up to `RMS_NORM_WARP_MAX_LEN`, else one block per row;
+/// float4 loads and stores when `len % 4 == 0` and x, w, y are 16-byte
+/// aligned.
+pub fn launch_rms_norm(x_ptr: u64, w_ptr: u64, y_ptr: u64, rstd_ptr: u64, rows: usize, len: usize, eps: f32) -> CudaResult<()> {
+    let rows = to_u32(rows, "rms_norm rows")?;
+    to_u32(rows as usize * len, "rms_norm elements")?;
+    if rows == 0 || len == 0 {
+        return Ok(());
+    }
+    let vec4 = len % 4 == 0 && (x_ptr | w_ptr | y_ptr) % 16 == 0;
+    let warp = len <= RMS_NORM_WARP_MAX_LEN;
+    let (f, grid) = if warp {
+        (get_kernel(RMS_NORM_WARP_KERNEL)?, rows.div_ceil(RMS_NORM_BLOCK / 32))
+    } else {
+        (get_kernel(RMS_NORM_BLOCK_KERNEL)?, rows)
+    };
+    let (mut x, mut w, mut y, mut rs) = (x_ptr as *mut c_void, w_ptr as *mut c_void, y_ptr as *mut c_void, rstd_ptr as *mut c_void);
+    let (mut r, mut l, mut il, mut e, mut v4) = (rows, len as u32, rms_inv_len(len), eps, vec4 as u32);
+    let mut args = kernel_args!(x, w, y, rs, r, l, il, e, v4);
+    let desc = || LaunchDesc {
+        sig: format!("x[{rows},{len}] w[{len}] {}", if warp { "warp/row" } else { "block/row" }),
+        flags: if vec4 { "contig,vec4".into() } else { "contig".into() },
+        bytes: 8 * rows as u64 * len as u64 + 4 * len as u64 + 4 * rows as u64,
+    };
+    cuda_launch_kernel_desc("rms_norm", desc, f, (grid, 1, 1), (RMS_NORM_BLOCK, 1, 1), 0, &mut args)
+}
+
+/// Fused RMSNorm backward over contiguous `[rows, len]` `x` and upstream
+/// gradient `g`, with the `[len]` weight `w` and the forward's `rstd`.
+/// `dx_ptr` 0 skips dx; `dw_ptr` 0 skips dw. When dw is wanted, `part_ptr`
+/// must hold `rms_norm_dw_parts(rows, len).0 * len` floats of scratch.
+///
+/// Launches: `rms_norm_backward` (dx, and the dw partial rows), then
+/// `rms_norm_dw` (sums the partial rows in a fixed order) when dw is
+/// wanted. No atomics: the same inputs give the same bits.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_rms_norm_backward(
+    x_ptr: u64,
+    w_ptr: u64,
+    g_ptr: u64,
+    rstd_ptr: u64,
+    dx_ptr: u64,
+    part_ptr: u64,
+    dw_ptr: u64,
+    rows: usize,
+    len: usize,
+) -> CudaResult<()> {
+    let rows_u = to_u32(rows, "rms_norm rows")?;
+    to_u32(rows * len, "rms_norm elements")?;
+    let len_u = to_u32(len, "rms_norm row length")?;
+    if rows == 0 || len == 0 || (dx_ptr == 0 && dw_ptr == 0) {
+        return Ok(());
+    }
+    if dw_ptr != 0 && part_ptr == 0 {
+        return Err(CudaError::DriverError { message: "rms_norm backward: dw wanted without scratch".into() });
+    }
+    let (nparts, per_part) = ferrum_core::gpu::rms_norm_dw_parts(rows, len);
+    let part_ptr = if dw_ptr != 0 { part_ptr } else { 0 };
+    let warp = len <= RMS_NORM_WARP_MAX_LEN;
+    let (f, shared) = if warp {
+        let shared = if part_ptr != 0 { (RMS_NORM_BLOCK / 32) * len_u * 4 } else { 0 };
+        (get_kernel(RMS_NORM_BACKWARD_WARP_KERNEL)?, shared)
+    } else {
+        (get_kernel(RMS_NORM_BACKWARD_BLOCK_KERNEL)?, 0)
+    };
+    let (mut x, mut w, mut g, mut rs, mut dx, mut pt) = (
+        x_ptr as *mut c_void,
+        w_ptr as *mut c_void,
+        g_ptr as *mut c_void,
+        rstd_ptr as *mut c_void,
+        dx_ptr as *mut c_void,
+        part_ptr as *mut c_void,
+    );
+    let (mut r, mut l, mut il, mut pp) = (rows_u, len_u, rms_inv_len(len), per_part as u32);
+    let mut args = kernel_args!(x, w, g, rs, dx, pt, r, l, il, pp);
+    let desc = || LaunchDesc {
+        sig: format!(
+            "x,g[{rows},{len}] {} {nparts} parts of {per_part} rows",
+            if warp { "warp/row" } else { "block/rows" }
+        ),
+        flags: format!("contig{}{}", if dx_ptr != 0 { ",dx" } else { "" }, if part_ptr != 0 { ",dw" } else { "" }),
+        bytes: 4 * rows as u64 * len as u64 * (2 + (dx_ptr != 0) as u64) + 4 * (nparts * len) as u64 * (part_ptr != 0) as u64,
+    };
+    cuda_launch_kernel_desc("rms_norm_backward", desc, f, (nparts as u32, 1, 1), (RMS_NORM_BLOCK, 1, 1), shared, &mut args)?;
+    if dw_ptr == 0 {
+        return Ok(());
+    }
+    let f = get_kernel(RMS_NORM_DW_KERNEL)?;
+    let (mut pt, mut dw, mut np, mut l) = (part_ptr as *mut c_void, dw_ptr as *mut c_void, nparts as u32, len_u);
+    let mut args = kernel_args!(pt, dw, np, l);
+    let desc = || LaunchDesc {
+        sig: format!("part[{nparts},{len}] -> dw[{len}]"),
+        flags: "contig".into(),
+        bytes: 4 * (nparts * len + len) as u64,
+    };
+    cuda_launch_kernel_desc("rms_norm_dw", desc, f, (len_u.div_ceil(RMS_NORM_BLOCK), 1, 1), (RMS_NORM_BLOCK, 1, 1), 0, &mut args)
 }
 
 /// GELU (`op` 0) or SiLU (`op` 1); `deriv_ptr` 0 skips the derivative.

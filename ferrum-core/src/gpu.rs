@@ -220,6 +220,38 @@ pub trait GpuBackend: Send + Sync {
         Err("softmax_backward_f32 not implemented by this backend".into())
     }
 
+    /// Fused RMSNorm over the last axis of contiguous `[rows, len]` `x`
+    /// with the `[len]` weight `w`: `y = (x * r) * w`,
+    /// `r = 1 / sqrt(sum(x^2) / len + eps)` per row, and `rstd[row] = r`.
+    /// A backend without it returns an error.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_f32(&self, x: u64, w: u64, y: u64, rstd: u64, rows: usize, len: usize, eps: f32) -> Result<(), String> {
+        let _ = (x, w, y, rstd, rows, len, eps);
+        Err("rms_norm_f32 not implemented by this backend".into())
+    }
+
+    /// Fused RMSNorm backward from `x`, `w`, the upstream gradient `g` and
+    /// the forward's `rstd`. `dx` 0 skips dx, `dw` 0 skips dw; with dw,
+    /// `part` is scratch of `rms_norm_dw_parts(rows, len).0 * len` floats.
+    /// dw is summed in a fixed order (no atomics). A backend without it
+    /// returns an error.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_backward_f32(
+        &self,
+        x: u64,
+        w: u64,
+        g: u64,
+        rstd: u64,
+        dx: u64,
+        part: u64,
+        dw: u64,
+        rows: usize,
+        len: usize,
+    ) -> Result<(), String> {
+        let _ = (x, w, g, rstd, dx, part, dw, rows, len);
+        Err("rms_norm_backward_f32 not implemented by this backend".into())
+    }
+
     /// `op` over `n` contiguous elements into `out`, and its local
     /// derivative into `deriv` unless `deriv` is 0.
     fn activation_f32(&self, input: u64, out: u64, deriv: u64, n: usize, op: GpuActivation) -> Result<(), String>;
@@ -674,9 +706,45 @@ pub fn backend_registered() -> bool {
     GPU_BACKEND.get().is_some()
 }
 
+/// Longest RMSNorm row the fused CUDA kernels handle one warp per row;
+/// longer rows get a block per row.
+pub const RMS_NORM_WARP_MAX_LEN: usize = 1024;
+
+/// How the fused RMSNorm backward splits `rows` rows of `len` for the
+/// weight gradient: `(parts, rows_per_part)`. Each part (a CUDA block)
+/// sums its `rows_per_part` consecutive rows into one partial row; a second
+/// kernel adds the `parts` partial rows in order. At most 256 parts, and at
+/// least 8 rows per part for warp-per-row lengths (one row per warp of an
+/// 8-warp block). Depends only on the shape, so the summation order, and
+/// with it the bits of dw, is the same on every run.
+pub fn rms_norm_dw_parts(rows: usize, len: usize) -> (usize, usize) {
+    if rows == 0 {
+        return (0, 1);
+    }
+    let min_per_part = if len <= RMS_NORM_WARP_MAX_LEN { 8 } else { 1 };
+    let per_part = rows.div_ceil(256).max(min_per_part);
+    (rows.div_ceil(per_part), per_part)
+}
+
 #[cfg(test)]
 mod attribution_tests {
     use super::*;
+
+    #[test]
+    fn rms_norm_dw_parts_cover_every_row_once() {
+        for len in [1usize, 344, 1024, 1025, 4097] {
+            for rows in [1usize, 5, 7, 8, 9, 255, 256, 257, 1000, 2048, 16384, 100_000] {
+                let (parts, per) = rms_norm_dw_parts(rows, len);
+                assert!(parts >= 1 && parts <= 256, "rows {rows} len {len}: {parts} parts");
+                assert!(parts * per >= rows && (parts - 1) * per < rows, "rows {rows} len {len}: {parts} x {per}");
+                if len <= RMS_NORM_WARP_MAX_LEN {
+                    assert!(per >= 8);
+                }
+            }
+        }
+        assert_eq!(rms_norm_dw_parts(0, 8), (0, 1));
+    }
+
 
     #[test]
     fn record_op_attributes_to_phase_layer_and_op() {
@@ -740,3 +808,4 @@ mod attribution_tests {
         .unwrap();
     }
 }
+

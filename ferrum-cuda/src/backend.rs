@@ -262,6 +262,26 @@ impl GpuBackend for CudaComputeBackend {
         kernel_launch::launch_softmax_backward(y, g, dx, rows, len).map_err(|e| format!("softmax_backward: {e}"))
     }
 
+    fn rms_norm_f32(&self, x: u64, w: u64, y: u64, rstd: u64, rows: usize, len: usize, eps: f32) -> Result<(), String> {
+        kernel_launch::launch_rms_norm(x, w, y, rstd, rows, len, eps).map_err(|e| format!("rms_norm: {e}"))
+    }
+
+    fn rms_norm_backward_f32(
+        &self,
+        x: u64,
+        w: u64,
+        g: u64,
+        rstd: u64,
+        dx: u64,
+        part: u64,
+        dw: u64,
+        rows: usize,
+        len: usize,
+    ) -> Result<(), String> {
+        kernel_launch::launch_rms_norm_backward(x, w, g, rstd, dx, part, dw, rows, len)
+            .map_err(|e| format!("rms_norm_backward: {e}"))
+    }
+
     fn activation_f32(&self, input: u64, out: u64, deriv: u64, n: usize, op: GpuActivation) -> Result<(), String> {
         kernel_launch::launch_activation(input, out, deriv, op as u32, n)
             .map_err(|e| format!("activation_kernel: {e}"))
