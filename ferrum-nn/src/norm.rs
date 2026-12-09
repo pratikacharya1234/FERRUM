@@ -10,8 +10,11 @@ use crate::module::Module;
 /// y = x / sqrt(mean(x², last dim) + eps) * weight
 /// ```
 ///
-/// Built from differentiable tensor ops, so gradients reach the input and
-/// `weight`.
+/// On CUDA, an F32 contiguous input with an F32 contiguous `weight` on the
+/// same device runs the fused kernels (`Tensor::cuda_rms_norm`: one launch
+/// forward, one or two backward). Everything else (the CPU, other dtypes,
+/// non-contiguous views) composes differentiable tensor ops. Either way
+/// gradients reach the input and `weight`.
 #[derive(Debug, Clone)]
 pub struct RMSNorm {
     /// Scale, shape `[dim]`, initialized to ones.
@@ -42,6 +45,10 @@ impl Module for RMSNorm {
             return Err(FerrumError::InvalidShape {
                 message: format!("RMSNorm({}) got input of shape {:?}", self.dim, input.shape()),
             });
+        }
+        if input.cuda_rms_norm_supported(&self.weight) {
+            let (y, rstd) = input.cuda_rms_norm(&self.weight, self.eps)?;
+            return ferrum_core::autograd_ops::record_rms_norm(input, &self.weight, y, rstd);
         }
         // The composed formula. On CUDA each step below is its own f32
         // kernel. Per row x[0..D] (D = self.dim), with eps = self.eps and

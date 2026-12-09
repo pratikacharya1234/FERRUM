@@ -897,6 +897,54 @@ pub fn record_softmax(input: &Tensor, out: Tensor, dim: usize) -> Result<Tensor>
     Ok(out)
 }
 
+/// Fused RMSNorm backward on CUDA ([`Tensor::cuda_rms_norm_backward`]).
+/// Inputs: the norm input `x` (0) and the weight (1). Saved: `x`, the
+/// weight and the forward's per-row `rstd`. Only the gradients of inputs
+/// that require grad are computed: without the weight's, dw (and its
+/// second launch) is skipped; without x's, dx is not written.
+#[derive(Clone)]
+pub struct RmsNormBackward;
+
+impl BackwardFn for RmsNormBackward {
+    fn name(&self) -> &'static str { "rms_norm_backward" }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        let (dx, dw) = saved[0].cuda_rms_norm_backward(
+            &saved[1],
+            &saved[2],
+            grad_output,
+            input_needed(needs, 0),
+            input_needed(needs, 1),
+        )?;
+        Ok(vec![dx, dw])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record a fused RMSNorm whose output `out` and per-row `rstd` came from
+/// [`Tensor::cuda_rms_norm`] on `input` and `weight`. Returns `out`
+/// unchanged when neither input requires grad.
+pub fn record_rms_norm(input: &Tensor, weight: &Tensor, out: Tensor, rstd: Tensor) -> Result<Tensor> {
+    if !(is_autograd_enabled() && (input.requires_grad() || weight.requires_grad())) {
+        return Ok(out);
+    }
+    let out = out.into_op_output();
+    record_operation(
+        Box::new(RmsNormBackward),
+        &[input, weight],
+        out.autograd_id(),
+        vec![input.detach(), weight.detach(), rstd],
+    );
+    Ok(out)
+}
+
 /// Log-softmax backward along `dim`, from the saved output `y = log_softmax(x)`:
 /// `grad_x = grad_y - exp(y) * sum(grad_y, dim)`.
 ///
