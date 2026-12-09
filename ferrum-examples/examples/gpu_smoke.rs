@@ -830,6 +830,203 @@ const TRANSFORMER_CHECKS: [&str; 12] = [
     "transformer step: grad head",
 ];
 
+// ── Fused RMSNorm (perf-b8): f64 references and error bounds ─────────
+
+/// eps of the RMSNorm checks, as the kernels see it (rounded to f32).
+const RMS_EPS: f64 = 1e-5;
+
+/// f64 reference of RMSNorm over rows of `len`, its gradients for the
+/// upstream gradient `g`, and the allowed absolute error of each value.
+/// Built from the raw f32 values. With n = len, N = rows, u = 2^-24:
+///
+/// - y = x r w, r = 1 / sqrt(sum(x^2) / n + eps):
+///   |err| <= (n + 10) u |x r w|.
+/// - dx = r w g - x c, c = r^3 sum(g w x) / n:
+///   |err| <= (5 n + 36) u (|r w g| + |x| r^3 sum|g w x| / n).
+/// - dw = sum over rows of g x r: |err| <= (n + 2 N + 10) u sum|g x r|.
+///
+/// Each is twice a first-order bound for f32 evaluation in any summation
+/// order: sum(x^2) has relative error <= n u; r adds the rounding of 1/n,
+/// the multiply, the eps add, sqrt and the division, so r is within
+/// (n/2 + 3) u; y two more products; dx: the dot product (n + 2) u of
+/// sum|g w x|, r^3 three times r's error, and four roundings; dw: each term
+/// (n/2 + 5) u, the sum over rows N u of sum|g x r|.
+///
+/// Non-finite references (NaN or inf in x) are compared by class in
+/// `rms_compare`: NaN must give NaN and inf the same inf.
+struct RmsRef {
+    y: Vec<f64>,
+    dx: Vec<f64>,
+    dw: Vec<f64>,
+    by: Vec<f64>,
+    bdx: Vec<f64>,
+    bdw: Vec<f64>,
+}
+
+fn rms_ref(x: &[f32], w: &[f32], g: &[f32], len: usize) -> RmsRef {
+    let (rows, n, u) = (x.len() / len, len as f64, F32_U);
+    let eps = RMS_EPS as f32 as f64;
+    let mut out = RmsRef {
+        y: vec![0.0; x.len()],
+        dx: vec![0.0; x.len()],
+        dw: vec![0.0; len],
+        by: vec![0.0; x.len()],
+        bdx: vec![0.0; x.len()],
+        bdw: vec![0.0; len],
+    };
+    let mut dw_mag = vec![0.0f64; len];
+    for row in 0..rows {
+        let o = row * len;
+        let xv = |j: usize| x[o + j] as f64;
+        let gv = |j: usize| g[o + j] as f64;
+        let wv = |j: usize| w[j] as f64;
+        let ss: f64 = (0..len).map(|j| xv(j) * xv(j)).sum();
+        let r = 1.0 / (ss / n + eps).sqrt();
+        let dot: f64 = (0..len).map(|j| gv(j) * wv(j) * xv(j)).sum();
+        let dot_mag: f64 = (0..len).map(|j| (gv(j) * wv(j) * xv(j)).abs()).sum();
+        let r3 = r * r * r;
+        let c = r3 * dot / n;
+        for j in 0..len {
+            out.y[o + j] = xv(j) * r * wv(j);
+            out.by[o + j] = (n + 10.0) * u * (xv(j) * r * wv(j)).abs();
+            out.dx[o + j] = r * wv(j) * gv(j) - xv(j) * c;
+            out.bdx[o + j] = (5.0 * n + 36.0) * u * ((r * wv(j) * gv(j)).abs() + xv(j).abs() * r3 * dot_mag / n);
+            let t = gv(j) * xv(j) * r;
+            out.dw[j] += t;
+            dw_mag[j] += t.abs();
+        }
+    }
+    for j in 0..len {
+        out.bdw[j] = (n + 2.0 * rows as f64 + 10.0) * u * dw_mag[j];
+    }
+    out
+}
+
+/// [`tol_compare`] that also accepts non-finite references: a NaN
+/// reference needs NaN, an infinite one the same infinity; every other
+/// value must be finite and within its bound.
+fn rms_compare(got: &Tensor, reference: &[f64], bound: &[f64]) -> Result<String> {
+    let g = got.to_vec::<f32>()?;
+    if g.len() != reference.len() {
+        return Err(FerrumError::InternalError { message: format!("{} values, reference has {}", g.len(), reference.len()) });
+    }
+    let scale = reference.iter().filter(|r| r.is_finite()).fold(0f64, |m, r| m.max(r.abs()));
+    let (mut max_abs, mut max_rel, mut worst, mut bad, mut nonfinite) = (0f64, 0f64, 0f64, 0usize, 0usize);
+    for i in 0..g.len() {
+        let (a, r) = (g[i] as f64, reference[i]);
+        if !r.is_finite() {
+            if (r.is_nan() && a.is_nan()) || a == r {
+                nonfinite += 1;
+            } else {
+                bad += 1;
+            }
+            continue;
+        }
+        let err = (a - r).abs();
+        if !err.is_finite() || err > bound[i] {
+            bad += 1;
+        }
+        if err.is_finite() {
+            max_abs = max_abs.max(err);
+            if r.abs() >= 1e-3 * scale && scale > 0.0 {
+                max_rel = max_rel.max(err / r.abs());
+            }
+            if bound[i] > 0.0 {
+                worst = worst.max(err / bound[i]);
+            }
+        }
+    }
+    let nf = if nonfinite > 0 { format!(", {nonfinite} non-finite as the reference") } else { String::new() };
+    let msg = format!("{} values, max abs err {max_abs:.2e}, max rel err {max_rel:.2e}, worst err/bound {worst:.3}{nf}", g.len());
+    if bad > 0 {
+        return Err(FerrumError::InternalError { message: format!("{bad} values wrong; {msg}") });
+    }
+    Ok(msg)
+}
+
+/// How the RMSNorm input reaches the layer.
+#[derive(Clone, Copy, PartialEq)]
+enum RmsInput {
+    /// A contiguous leaf (16-byte aligned on the GPU).
+    Plain,
+    /// A contiguous view one element into a larger leaf: 4 mod 16 on the
+    /// GPU, so the fused kernel cannot use float4.
+    Misaligned,
+    /// The transpose of a leaf stored `[len, rows]`: not contiguous, so the
+    /// layer composes the norm from primitive ops.
+    Transposed,
+}
+
+/// RMSNorm (eps `RMS_EPS`) of `x` (`[rows, len]` values, row-major) with
+/// weight `w` on `dev`, forward and backward of `weighted_sum`, nothing read
+/// back to the host on the way. Returns (y, dx, dw), dx in `[rows, len]`
+/// order.
+fn rms_run(x: &[f32], w: &[f32], rows: usize, input: RmsInput, dev: Device) -> Result<(Tensor, Tensor, Tensor)> {
+    let len = w.len();
+    let wt = leaf(w, &[len], dev)?;
+    let norm = ferrum_nn::RMSNorm::from_weight(wt.clone(), RMS_EPS);
+    let (base, y) = match input {
+        RmsInput::Plain => {
+            let base = leaf(x, &[rows, len], dev)?;
+            let y = on_device("rmsnorm", 0, || forward_backward(|| norm.forward(&base)))?;
+            (base, y)
+        }
+        RmsInput::Misaligned => {
+            // The view itself is the leaf (narrow has no backward).
+            let p = padded(x);
+            let base = Tensor::from_slice(&p, [p.len()], dev)?.narrow(0, 1, x.len())?.reshape([rows, len])?.with_requires_grad(true);
+            let y = on_device("rmsnorm", 0, || forward_backward(|| norm.forward(&base)))?;
+            (base, y)
+        }
+        RmsInput::Transposed => {
+            let stored: Vec<f32> = (0..len * rows).map(|i| x[(i % rows) * len + i / rows]).collect();
+            let base = leaf(&stored, &[len, rows], dev)?;
+            let y = on_device("rmsnorm", 0, || forward_backward(|| norm.forward(&base.transpose(0, 1)?)))?;
+            (base, y)
+        }
+    };
+    let dx = grad(&base, "x")?;
+    let dx = match input {
+        RmsInput::Plain | RmsInput::Misaligned => dx,
+        RmsInput::Transposed => dx.transpose(0, 1)?.contiguous()?,
+    };
+    Ok((y, dx, grad(&wt, "weight")?))
+}
+
+/// Three checks (y, dx, dw) of one RMSNorm case against the f64 reference.
+fn rms_f64_case(h: &mut Harness, label: &str, x: &[f32], w: &[f32], rows: usize, input: RmsInput, gpu: Device) {
+    let run = match catch_unwind(AssertUnwindSafe(|| rms_run(x, w, rows, input, gpu))) {
+        Ok(Ok(t)) => Ok(t),
+        Ok(Err(e)) => Err(format!("error: {e}")),
+        Err(p) => Err(format!("panic: {}", panic_message(&*p))),
+    };
+    let r = rms_ref(x, w, &det(x.len(), 99), w.len());
+    for (k, what) in ["y", "dx", "dw"].iter().enumerate() {
+        h.check_ok(&format!("{label}: {what} vs f64"), || {
+            let t = run.as_ref().map_err(|e| FerrumError::InternalError { message: e.clone() })?;
+            match k {
+                0 => rms_compare(&t.0, &r.y, &r.by),
+                1 => rms_compare(&t.1, &r.dx, &r.bdx),
+                _ => rms_compare(&t.2, &r.dw, &r.bdw),
+            }
+        });
+    }
+}
+
+/// The composed RMSNorm of `ferrum_nn::RMSNorm::forward` (its fallback),
+/// written out so it runs on any input, contiguous or not.
+fn composed_rms_norm(x: &Tensor, w: &Tensor) -> Result<Tensor> {
+    let len = w.shape()[0];
+    let mean_sq = x.pow(2.0)?.sum_dim(-1, true)?.mul_scalar(1.0 / len as f64)?;
+    let inv_rms = mean_sq.add_scalar(RMS_EPS)?.pow(-0.5)?;
+    x.mul(&inv_rms)?.mul(w)
+}
+
+/// RMSNorm weight values for the checks: 1 + 0.2 * det, in [0.8, 1.2].
+fn rms_weight(len: usize) -> Vec<f32> {
+    det(len, 5).iter().map(|v| 1.0 + 0.2 * v).collect()
+}
+
 fn main() -> Result<()> {
     // FERRUM_SMOKE_SELFTEST=1 runs every check CPU against CPU, to test this
     // program itself on a machine without a GPU. It says nothing about the GPU.
@@ -2224,6 +2421,271 @@ fn main() -> Result<()> {
             Ok(_) => Err(FerrumError::InternalError { message: "index 4 of 4 rows accepted".into() }),
         }
     });
+
+    // ── Fused RMSNorm (perf-b8) ─────────────────────────────────────────
+    // y, dx and dw against f64 references from the raw values, with the
+    // error bounds stated at `rms_ref` (fixed before running). Warp per row
+    // up to 1024 elements, block per row above; float4 when len % 4 == 0
+    // and aligned. On the GPU nothing may be read back to the host.
+    for len in [1usize, 3, 33, 127, 128, 344, 1000, 4097] {
+        for rows in [1usize, 5, 1000] {
+            let x: Vec<f32> = det(rows * len, 700 + len as u32 + rows as u32).iter().map(|v| v * 2.0).collect();
+            rms_f64_case(&mut h, &format!("rmsnorm [{rows},{len}]"), &x, &rms_weight(len), rows, RmsInput::Plain, gpu);
+        }
+    }
+    // Contiguous but 4 mod 16: the scalar path of the forward. (The CPU
+    // self-test fails this case: CPU ops ignore the offset of a contiguous
+    // view, fixed on the fix-cpu-view-offset branch.)
+    {
+        let x: Vec<f32> = det(5 * 128, 720).iter().map(|v| v * 2.0).collect();
+        rms_f64_case(&mut h, "rmsnorm misaligned [5,128]", &x, &rms_weight(128), 5, RmsInput::Misaligned, gpu);
+    }
+    h.check_ok("rmsnorm forward: float4 only when len % 4 == 0 and aligned", || {
+        if !gpu.is_cuda() {
+            return Ok("self-test: no GPU launches to count".into());
+        }
+        let flags = |input: RmsInput, len: usize| -> Result<Vec<String>> {
+            let x: Vec<f32> = det(5 * len, 721).to_vec();
+            let ev = launches_of(|| rms_run(&x, &rms_weight(len), 5, input, gpu))?;
+            Ok(ev.into_iter().filter(|e| e.0 == "rms_norm").map(|e| e.1).collect())
+        };
+        let (aligned, misaligned, odd) = (flags(RmsInput::Plain, 128)?, flags(RmsInput::Misaligned, 128)?, flags(RmsInput::Plain, 127)?);
+        let ok = aligned == ["contig,vec4"] && misaligned == ["contig"] && odd == ["contig"];
+        let msg = format!("aligned [5,128] {aligned:?}, misaligned [5,128] {misaligned:?}, [5,127] {odd:?}");
+        if ok { Ok(msg) } else { Err(FerrumError::InternalError { message: format!("{msg}; want contig,vec4 / contig / contig") }) }
+    });
+    // A row of zeros: r = 1/sqrt(eps), y = 0, dx = r w g.
+    {
+        let mut x: Vec<f32> = det(3 * 344, 722).iter().map(|v| v * 2.0).collect();
+        x[344..688].iter_mut().for_each(|v| *v = 0.0);
+        rms_f64_case(&mut h, "rmsnorm zero row [3,344]", &x, &rms_weight(344), 3, RmsInput::Plain, gpu);
+    }
+    // Large values whose sum of squares stays finite in f32: rows scaled
+    // 1e-20, 1e-3, 1e5, 1e12, 1e17 (sum(x^2) <= 4097 * 1e34 < 3.4e38).
+    // The composed path (the CPU in the self-test) fails dx here: its
+    // pow(-0.5) backward computes v^-1.5, which underflows to 0 in f32 for
+    // the 1e17 row (v ~ 5e33), dropping the x * c term of dx. The fused
+    // kernel computes c as r * (r * (r * dot / n)), which stays normal.
+    for len in [344usize, 4097] {
+        let scales = [1e-20f32, 1e-3, 1e5, 1e12, 1e17];
+        let x: Vec<f32> = det(5 * len, 723).iter().enumerate().map(|(i, v)| v * scales[i / len]).collect();
+        rms_f64_case(&mut h, &format!("rmsnorm large finite [5,{len}]"), &x, &rms_weight(len), 5, RmsInput::Plain, gpu);
+    }
+    // Rows whose sum of squares overflows f32 (x ~ 1e19: each x^2 finite,
+    // the sum not; x ~ 1e20: x^2 itself overflows). The f64 reference does
+    // not overflow, so these are compared with the composed path on the
+    // same device instead. Expected, stated before running: r = 0, so
+    // y = 0 everywhere; dx = 0 everywhere (r w g = 0 and c = 0, the dot
+    // product sum(g w x) stays finite at these sizes), no NaN or inf; dw = 0.
+    // Both paths must give exactly these values (+0 and -0 count as equal).
+    for len in [344usize, 4097] {
+        let names = [
+            format!("rmsnorm overflow rows [2,{len}]: y = 0, as composed"),
+            format!("rmsnorm overflow rows [2,{len}]: dx = 0, no NaN or inf, as composed"),
+            format!("rmsnorm overflow rows [2,{len}]: dw = 0, as composed"),
+        ];
+        let run = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+            let x: Vec<f32> = det(2 * len, 724).iter().enumerate().map(|(i, v)| v * if i < len { 1e19 } else { 1e20 }).collect();
+            let w = rms_weight(len);
+            let one = |fused: bool| -> Result<Vec<Vec<f32>>> {
+                let xt = leaf(&x, &[2, len], gpu)?;
+                let wt = leaf(&w, &[len], gpu)?;
+                let norm = ferrum_nn::RMSNorm::from_weight(wt.clone(), RMS_EPS);
+                let y = forward_backward(|| if fused { norm.forward(&xt) } else { composed_rms_norm(&xt, &wt) })?;
+                Ok(vec![y.to_vec::<f32>()?, grad(&xt, "x")?.to_vec::<f32>()?, grad(&wt, "weight")?.to_vec::<f32>()?])
+            };
+            let (f, c) = (one(true)?, one(false)?);
+            Ok(f.into_iter().zip(c).collect())
+        }));
+        for (k, name) in names.iter().enumerate() {
+            h.check_ok(name, || {
+                let pairs = match &run {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(e)) => return Err(FerrumError::InternalError { message: format!("error: {e}") }),
+                    Err(p) => return Err(FerrumError::InternalError { message: format!("panic: {}", panic_message(&**p)) }),
+                };
+                let (fused, composed) = &pairs[k];
+                let nonzero = |v: &[f32]| v.iter().filter(|a| **a != 0.0).count();
+                let nonfinite = |v: &[f32]| v.iter().filter(|a| !a.is_finite()).count();
+                let differ = fused.iter().zip(composed).filter(|(a, b)| a != b).count();
+                let msg = format!(
+                    "{} values; fused: {} nonzero, {} NaN/inf; composed: {} nonzero, {} NaN/inf; {differ} differ",
+                    fused.len(),
+                    nonzero(fused),
+                    nonfinite(fused),
+                    nonzero(composed),
+                    nonfinite(composed)
+                );
+                if nonzero(fused) == 0 && nonfinite(fused) == 0 && differ == 0 && fused.len() == composed.len() {
+                    Ok(msg)
+                } else {
+                    Err(FerrumError::InternalError { message: msg })
+                }
+            });
+        }
+    }
+    // NaN and inf in x. One NaN in row 1: that row of y and dx is NaN, and
+    // so is all of dw. +inf in row 1 and -inf in row 3: r = 0 there, so y is
+    // NaN at the inf and 0 elsewhere in the row, dx is NaN in the row, dw NaN
+    // in that column. Other rows must match the reference within the bounds.
+    for len in [33usize, 4097] {
+        let base: Vec<f32> = det(4 * len, 725).iter().map(|v| v * 2.0).collect();
+        let mut x = base.clone();
+        x[len + 7] = f32::NAN;
+        rms_f64_case(&mut h, &format!("rmsnorm NaN in a row [4,{len}]"), &x, &rms_weight(len), 4, RmsInput::Plain, gpu);
+        let mut x = base;
+        x[len + 3] = f32::INFINITY;
+        x[3 * len + 11] = f32::NEG_INFINITY;
+        rms_f64_case(&mut h, &format!("rmsnorm inf in rows [4,{len}]"), &x, &rms_weight(len), 4, RmsInput::Plain, gpu);
+    }
+    // A non-contiguous input: the layer falls back to the composed ops
+    // (no rms_norm launch); same references and bounds.
+    {
+        let x: Vec<f32> = det(6 * 344, 726).iter().map(|v| v * 2.0).collect();
+        rms_f64_case(&mut h, "rmsnorm transposed view [6,344]", &x, &rms_weight(344), 6, RmsInput::Transposed, gpu);
+        h.check_ok("rmsnorm transposed view: composed ops, no fused launch", || {
+            if !gpu.is_cuda() {
+                return Ok("self-test: no GPU launches to count".into());
+            }
+            let ev = launches_of(|| rms_run(&x, &rms_weight(344), 6, RmsInput::Transposed, gpu))?;
+            let count = |op: &str| -> u64 { ev.iter().filter(|e| e.0.starts_with(op)).map(|e| e.2).sum() };
+            let (fused, pow, sum_dim) = (count("rms_norm"), count("pow_scalar"), count("sum_dim"));
+            let msg = format!("{fused} rms_norm* launches, {pow} pow_scalar, {sum_dim} sum_dim");
+            if fused == 0 && pow > 0 && sum_dim > 0 { Ok(msg) } else { Err(FerrumError::InternalError { message: msg }) }
+        });
+    }
+    // Gradients only for inputs that require grad (B2 flags). Against the
+    // run where both require grad: the gradient that is computed is
+    // bit-identical, the other is absent, and its launch is gone.
+    {
+        let (rows, len) = (1000usize, 344usize);
+        let x = det(rows * len, 727).iter().map(|v| v * 2.0).collect::<Vec<_>>();
+        let w = rms_weight(len);
+        type Events = Vec<(String, String, u64)>;
+        let run = |rx: bool, rw: bool| -> Result<(Option<Tensor>, Option<Tensor>, Events, bool)> {
+            let xt = Tensor::from_slice(&x, [rows, len], gpu)?.with_requires_grad(rx);
+            let wt = Tensor::from_slice(&w, [len], gpu)?.with_requires_grad(rw);
+            let norm = ferrum_nn::RMSNorm::from_weight(wt.clone(), RMS_EPS);
+            let mut out_rg = false;
+            let ev = launches_of(|| {
+                forward_backward(|| {
+                    let y = norm.forward(&xt)?;
+                    out_rg = y.requires_grad();
+                    Ok(y)
+                })
+            })?;
+            Ok((xt.grad(), wt.grad(), ev, out_rg))
+        };
+        let count = |ev: &Events, op: &str| -> u64 { ev.iter().filter(|e| e.0 == op).map(|e| e.2).sum() };
+        let err = |m: String| FerrumError::InternalError { message: m };
+        let bits = |t: &Tensor| -> Result<Vec<u32>> { Ok(t.to_vec::<f32>()?.iter().map(|v| v.to_bits()).collect()) };
+        let both = run(true, true);
+        let x_only = run(true, false);
+        let w_only = run(false, true);
+        h.check_ok("rmsnorm, weight not requiring grad: dx bit-identical, no dw, no rms_norm_dw launch", || {
+            let (Ok(b), Ok(o)) = (&both, &x_only) else { return Err(err("run failed".into())) };
+            let same = bits(b.0.as_ref().ok_or_else(|| err("no dx".into()))?)? == bits(o.0.as_ref().ok_or_else(|| err("no dx".into()))?)?;
+            let launches = if gpu.is_cuda() {
+                (count(&o.2, "rms_norm_backward"), count(&o.2, "rms_norm_dw"), count(&b.2, "rms_norm_dw"))
+            } else {
+                (1, 0, 1)
+            };
+            let msg = format!(
+                "dx same bits: {same}; dw present: {}; rms_norm_backward {} and rms_norm_dw {} launches (both requiring: {} rms_norm_dw)",
+                o.1.is_some(),
+                launches.0,
+                launches.1,
+                launches.2
+            );
+            if same && o.1.is_none() && launches == (1, 0, 1) { Ok(msg) } else { Err(err(msg)) }
+        });
+        h.check_ok("rmsnorm, x not requiring grad: dw bit-identical, no dx", || {
+            let (Ok(b), Ok(o)) = (&both, &w_only) else { return Err(err("run failed".into())) };
+            let same = bits(b.1.as_ref().ok_or_else(|| err("no dw".into()))?)? == bits(o.1.as_ref().ok_or_else(|| err("no dw".into()))?)?;
+            let launches = if gpu.is_cuda() { (count(&o.2, "rms_norm_backward"), count(&o.2, "rms_norm_dw")) } else { (1, 1) };
+            let msg = format!(
+                "dw same bits: {same}; dx present: {}; output requires grad: {}; rms_norm_backward {} and rms_norm_dw {} launches",
+                o.0.is_some(),
+                o.3,
+                launches.0,
+                launches.1
+            );
+            if same && o.0.is_none() && o.3 && launches == (1, 1) { Ok(msg) } else { Err(err(msg)) }
+        });
+        h.check_ok("rmsnorm, neither requires grad: forward only, output does not require grad", || {
+            let xt = Tensor::from_slice(&x, [rows, len], gpu)?;
+            let wt = Tensor::from_slice(&w, [len], gpu)?;
+            let norm = ferrum_nn::RMSNorm::from_weight(wt, RMS_EPS);
+            let mut rg = true;
+            let ev = launches_of(|| {
+                GradientTape::with_tape(|_t| -> Result<()> {
+                    rg = norm.forward(&xt)?.requires_grad();
+                    Ok(())
+                })
+            })?;
+            let n = if gpu.is_cuda() { ev.iter().map(|e| e.2).sum::<u64>() } else { 1 };
+            let fused = if gpu.is_cuda() { count(&ev, "rms_norm") } else { 1 };
+            let msg = format!("output requires grad: {rg}; {n} launches, {fused} rms_norm");
+            if !rg && n == 1 && fused == 1 { Ok(msg) } else { Err(err(msg)) }
+        });
+    }
+    // dw (and y, dx) the same bits on two runs, for both backward kernels.
+    for len in [344usize, 4097] {
+        h.check_ok(&format!("rmsnorm [1000,{len}]: y, dx, dw bit-identical on two runs"), || {
+            let x: Vec<f32> = det(1000 * len, 728).iter().map(|v| v * 2.0).collect();
+            let w = rms_weight(len);
+            let bits = |t: &Tensor| -> Result<Vec<u32>> { Ok(t.to_vec::<f32>()?.iter().map(|v| v.to_bits()).collect()) };
+            let a = rms_run(&x, &w, 1000, RmsInput::Plain, gpu)?;
+            let b = rms_run(&x, &w, 1000, RmsInput::Plain, gpu)?;
+            let same = [bits(&a.0)? == bits(&b.0)?, bits(&a.1)? == bits(&b.1)?, bits(&a.2)? == bits(&b.2)?];
+            let msg = format!("same bits y/dx/dw: {same:?}");
+            if same == [true; 3] { Ok(msg) } else { Err(FerrumError::InternalError { message: msg }) }
+        });
+    }
+    // Launch names: as in the model, the norm runs in layer scope "rmsnorm";
+    // its backward node keeps that scope. Exactly 1 forward launch
+    // (rms_norm) and 2 backward (rms_norm_backward, rms_norm_dw) under it,
+    // so no pow, mean, sum_dim or mul launches from the norm.
+    for len in [344usize, 4097] {
+        h.check_ok(&format!("rmsnorm [64,{len}] in the model's scope: 1 forward and 2 backward launches, nothing else"), || {
+            use ferrum::core::gpu as g;
+            if !gpu.is_cuda() {
+                return Ok("self-test: no GPU launches to count".into());
+            }
+            let x = leaf(&det(64 * len, 729), &[64, len], gpu)?;
+            let w = leaf(&rms_weight(len), &[len], gpu)?;
+            let norm = ferrum_nn::RMSNorm::from_weight(w, RMS_EPS);
+            g::reset_op_stats();
+            g::set_op_attribution(true);
+            let r = GradientTape::with_tape(|_t| -> Result<()> {
+                let y = {
+                    let _p = g::phase_scope("forward");
+                    let _l = g::layer_scope("rmsnorm");
+                    norm.forward(&x)?
+                };
+                let loss = weighted_sum(&y)?;
+                let _p = g::phase_scope("backward");
+                loss.backward()
+            });
+            g::set_op_attribution(false);
+            r?;
+            let mut seen: Vec<(String, String, u64)> = Vec::new();
+            for (k, c) in g::launch_stats() {
+                if k.event == g::GpuEvent::Launch && k.layer == "rmsnorm" {
+                    seen.push((k.phase.to_string(), k.op.to_string(), c.count));
+                }
+            }
+            seen.sort();
+            let want: Vec<(String, String, u64)> = [("backward", "rms_norm_backward", 1), ("backward", "rms_norm_dw", 1), ("forward", "rms_norm", 1)]
+                .iter()
+                .map(|(p, o, c)| (p.to_string(), o.to_string(), *c))
+                .collect();
+            let banned = ["pow", "mean", "sum_dim", "mul"];
+            let hits: u64 = seen.iter().filter(|s| banned.iter().any(|b| s.1.starts_with(b))).map(|s| s.2).sum();
+            let msg = format!("launches under rmsnorm: {seen:?}; pow/mean/sum_dim/mul: {hits}");
+            if seen == want && hits == 0 { Ok(msg) } else { Err(FerrumError::InternalError { message: msg }) }
+        });
+    }
 
     // ── Module::to_device on the nn layers ──────────────────────────
     for (name, m, x) in to_device_cases()? {
