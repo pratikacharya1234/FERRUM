@@ -43,6 +43,20 @@ impl Module for RMSNorm {
                 message: format!("RMSNorm({}) got input of shape {:?}", self.dim, input.shape()),
             });
         }
+        // The composed formula. On CUDA each step below is its own f32
+        // kernel. Per row x[0..D] (D = self.dim), with eps = self.eps and
+        // the [D] weight w:
+        //   sq[j] = x[j] * x[j]            pow_scalar (exponent 2 is x*x)
+        //   s     = sq[0] + ... + sq[D-1]  sum_dim: one thread per row, adds
+        //                                  in order j = 0, 1, ..., D-1
+        //   ms    = s * (float)(1/D)       mul_scalar (1/D rounded to f32)
+        //   v     = ms + (float)eps        add_scalar (eps rounded to f32)
+        //   r     = powf(v, -0.5f)         pow_scalar
+        //   y[j]  = (x[j] * r) * w[j]      mul (r broadcast over the row),
+        //                                  then mul (w broadcast over rows)
+        // The language model uses eps = 1e-5 (NORM_EPS in
+        // ferrum-examples/src/lm.rs). A fused version must compute the same
+        // function.
         let mean_sq = input.pow(2.0)?.sum_dim(-1, true)?.mul_scalar(1.0 / self.dim as f64)?;
         let inv_rms = mean_sq.add_scalar(self.eps)?.pow(-0.5)?;
         input.mul(&inv_rms)?.mul(&self.weight)
