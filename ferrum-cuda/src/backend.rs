@@ -289,6 +289,14 @@ impl GpuBackend for CudaComputeBackend {
         kernel_launch::launch_multi_adamw(tab, chunks, nchunks, clip, s, elements).map_err(|e| format!("multi_adamw: {e}"))
     }
 
+    fn attn_softmax_f32(&self, x: u64, mask: u64, y: u64, rows: usize, len: usize, mask_rows: usize, scale: f32) -> Result<(), String> {
+        kernel_launch::launch_attn_softmax(x, mask, y, rows, len, mask_rows, scale).map_err(|e| format!("attn_softmax: {e}"))
+    }
+
+    fn attn_softmax_backward_f32(&self, y: u64, g: u64, dx: u64, rows: usize, len: usize, scale: f32) -> Result<(), String> {
+        kernel_launch::launch_attn_softmax_backward(y, g, dx, rows, len, scale).map_err(|e| format!("attn_softmax_backward: {e}"))
+    }
+
     fn rope_f32(&self, x: u64, cos: u64, sin: u64, y: u64, dims: [usize; 4], strides: [i64; 4], backward: bool) -> Result<(), String> {
         kernel_launch::launch_rope(x, cos, sin, y, dims, strides, backward).map_err(|e| format!("rope: {e}"))
     }

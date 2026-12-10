@@ -220,6 +220,27 @@ pub trait GpuBackend: Send + Sync {
         Err("softmax_backward_f32 not implemented by this backend".into())
     }
 
+    /// Fused attention softmax over the last axis of contiguous `[rows,
+    /// len]` `x`, one launch: `y = softmax(x * scale + mask)` per row, the
+    /// product and the sum each rounded to f32 (no FMA), then the reductions
+    /// of [`Self::softmax_f32`] on the last axis. `mask` 0 means no mask;
+    /// otherwise a contiguous `[mask_rows, len]` table, row `r` of `x` using
+    /// mask row `r % mask_rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_softmax_f32(&self, x: u64, mask: u64, y: u64, rows: usize, len: usize, mask_rows: usize, scale: f32) -> Result<(), String> {
+        let _ = (x, mask, y, rows, len, mask_rows, scale);
+        Err("attn_softmax_f32 not implemented by this backend".into())
+    }
+
+    /// Backward of [`Self::attn_softmax_f32`], one launch:
+    /// `dx = ((g - sum(g * y)) * y) * scale` per row of contiguous `[rows,
+    /// len]` tensors (the lines of [`Self::softmax_backward_f32`], then the
+    /// multiply by `scale`, rounded on its own).
+    fn attn_softmax_backward_f32(&self, y: u64, g: u64, dx: u64, rows: usize, len: usize, scale: f32) -> Result<(), String> {
+        let _ = (y, g, dx, rows, len, scale);
+        Err("attn_softmax_backward_f32 not implemented by this backend".into())
+    }
+
     /// Fused rotary embedding, one launch: `x` of shape `dims` = `[n0, n1,
     /// T, D]` (D even) read through `strides` (in elements), `cos` and `sin`
     /// contiguous `[T, D]`, `y` a contiguous output. Forward `y = x*cos +

@@ -48,6 +48,12 @@ const SOFTMAX_ROWS_WARP_KERNEL: &str = "softmax_rows_warp_kernel";
 const SOFTMAX_ROWS_BLOCK_KERNEL: &str = "softmax_rows_block_kernel";
 const SOFTMAX_BACKWARD_ROWS_WARP_KERNEL: &str = "softmax_backward_rows_warp_kernel";
 const SOFTMAX_BACKWARD_ROWS_BLOCK_KERNEL: &str = "softmax_backward_rows_block_kernel";
+/// Fused attention softmax `softmax(x * scale + mask)` and its backward
+/// (in `SRC_SOFTMAX_ROWS`).
+const ATTN_SOFTMAX_WARP_KERNEL: &str = "attn_softmax_warp_kernel";
+const ATTN_SOFTMAX_BLOCK_KERNEL: &str = "attn_softmax_block_kernel";
+const ATTN_SOFTMAX_BACKWARD_WARP_KERNEL: &str = "attn_softmax_backward_warp_kernel";
+const ATTN_SOFTMAX_BACKWARD_BLOCK_KERNEL: &str = "attn_softmax_backward_block_kernel";
 /// Fused RMSNorm (one NVRTC source, `SRC_RMS_NORM`).
 const RMS_NORM_WARP_KERNEL: &str = "rms_norm_warp_kernel";
 const RMS_NORM_BLOCK_KERNEL: &str = "rms_norm_block_kernel";
@@ -667,6 +673,99 @@ extern "C" __global__ void softmax_backward_rows_block_kernel(
     dot = block_sum(dot, red);
     for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) d[j] = (gr[j] - dot) * yr[j];
 }
+
+// Fused attention softmax, forward: y = softmax(x * scale + mask) per row,
+// the kernels above with the input of element j computed as
+// attn_in(j) = __fadd_rn(__fmul_rn(x[j], scale), mk[j]) (no mask: only the
+// product), each rounded to f32 on its own (no FMA): the values the
+// composed mul_scalar and add_row kernels store. The reductions and the
+// output formula are the lines of softmax_rows_*_kernel, so the result is
+// the composed one bit for bit. mask, when not null, is a contiguous
+// [mask_rows, len] table; row r of x uses mask row r % mask_rows.
+__device__ __forceinline__ float attn_in(const float* x, const float* mk, unsigned int j, float scale) {
+    float v = __fmul_rn(x[j], scale);
+    return mk ? __fadd_rn(v, mk[j]) : v;
+}
+
+extern "C" __global__ void attn_softmax_warp_kernel(
+    const float* __restrict__ in, const float* __restrict__ mask, float* __restrict__ out,
+    unsigned int rows, unsigned int len, unsigned int mask_rows, float scale
+) {
+    size_t row = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    unsigned int lane = threadIdx.x & 31;
+    if (row >= rows) return;  // whole warp: row is the same for all 32 lanes
+    const float* x = in + row * len;
+    const float* mk = mask ? mask + (size_t)(row % mask_rows) * len : 0;
+    float* y = out + row * len;
+    float m = NEG_INF;
+    for (unsigned int j = lane; j < len; j += 32) m = fmaxf(m, attn_in(x, mk, j, scale));
+    m = warp_max(m);
+    float s = 0.0f;
+    for (unsigned int j = lane; j < len; j += 32) s += expf(attn_in(x, mk, j, scale) - m);
+    s = warp_sum(s);
+    for (unsigned int j = lane; j < len; j += 32) y[j] = expf(attn_in(x, mk, j, scale) - m) / s;
+}
+
+extern "C" __global__ void attn_softmax_block_kernel(
+    const float* __restrict__ in, const float* __restrict__ mask, float* __restrict__ out,
+    unsigned int rows, unsigned int len, unsigned int mask_rows, float scale
+) {
+    __shared__ float red[32];
+    size_t row = blockIdx.x;
+    if (row >= rows) return;  // whole block
+    const float* x = in + row * len;
+    const float* mk = mask ? mask + (size_t)(row % mask_rows) * len : 0;
+    float* y = out + row * len;
+    float m = NEG_INF;
+    for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) m = fmaxf(m, attn_in(x, mk, j, scale));
+    m = block_max(m, red);
+    float s = 0.0f;
+    for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) s += expf(attn_in(x, mk, j, scale) - m);
+    s = block_sum(s, red);
+    for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) y[j] = expf(attn_in(x, mk, j, scale) - m) / s;
+}
+
+// Fused attention softmax, backward: dx = ((g - dot) * y) * scale per row,
+// dot = sum(g * y). The lines of softmax_backward_rows_*_kernel (the same
+// expressions, so the same contraction of g * y into the sum), then the
+// composed mul_scalar's multiply, rounded on its own (__fmul_rn).
+extern "C" __global__ void attn_softmax_backward_warp_kernel(
+    const float* __restrict__ y, const float* __restrict__ g, float* __restrict__ dx,
+    unsigned int rows, unsigned int len, float scale
+) {
+    size_t row = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    unsigned int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const float* yr = y + row * len;
+    const float* gr = g + row * len;
+    float* d = dx + row * len;
+    float dot = 0.0f;
+    for (unsigned int j = lane; j < len; j += 32) dot += gr[j] * yr[j];
+    dot = warp_sum(dot);
+    for (unsigned int j = lane; j < len; j += 32) {
+        float v = (gr[j] - dot) * yr[j];
+        d[j] = __fmul_rn(v, scale);
+    }
+}
+
+extern "C" __global__ void attn_softmax_backward_block_kernel(
+    const float* __restrict__ y, const float* __restrict__ g, float* __restrict__ dx,
+    unsigned int rows, unsigned int len, float scale
+) {
+    __shared__ float red[32];
+    size_t row = blockIdx.x;
+    if (row >= rows) return;
+    const float* yr = y + row * len;
+    const float* gr = g + row * len;
+    float* d = dx + row * len;
+    float dot = 0.0f;
+    for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) dot += gr[j] * yr[j];
+    dot = block_sum(dot, red);
+    for (unsigned int j = threadIdx.x; j < len; j += blockDim.x) {
+        float v = (gr[j] - dot) * yr[j];
+        d[j] = __fmul_rn(v, scale);
+    }
+}
 "#;
 
 /// Fused RMSNorm over the last axis of a contiguous `[rows, len]` input,
@@ -1177,7 +1276,11 @@ fn kernel_source(name: &str) -> &'static str {
         SOFTMAX_ROWS_WARP_KERNEL
         | SOFTMAX_ROWS_BLOCK_KERNEL
         | SOFTMAX_BACKWARD_ROWS_WARP_KERNEL
-        | SOFTMAX_BACKWARD_ROWS_BLOCK_KERNEL => SRC_SOFTMAX_ROWS,
+        | SOFTMAX_BACKWARD_ROWS_BLOCK_KERNEL
+        | ATTN_SOFTMAX_WARP_KERNEL
+        | ATTN_SOFTMAX_BLOCK_KERNEL
+        | ATTN_SOFTMAX_BACKWARD_WARP_KERNEL
+        | ATTN_SOFTMAX_BACKWARD_BLOCK_KERNEL => SRC_SOFTMAX_ROWS,
         RMS_NORM_WARP_KERNEL
         | RMS_NORM_BLOCK_KERNEL
         | RMS_NORM_BACKWARD_WARP_KERNEL
@@ -2235,6 +2338,58 @@ pub fn launch_softmax_backward(y_ptr: u64, g_ptr: u64, dx_ptr: u64, rows: usize,
     let mut args = kernel_args!(y, g, d, r, l);
     let desc = || LaunchDesc { sig: format!("y,g,dx[{rows},{len}]"), flags: "contig".into(), bytes: 12 * rows as u64 * len as u64 };
     cuda_launch_kernel_desc("softmax_backward", desc, f, (grid, 1, 1), (SOFTMAX_ROWS_BLOCK, 1, 1), 0, &mut args)
+}
+
+/// Fused attention softmax over the last axis of a contiguous `[rows,
+/// len]` input: `y = softmax(x * scale + mask)` per row (see
+/// `attn_softmax_warp_kernel`). `mask_ptr` 0 means no mask; otherwise it is
+/// a contiguous `[mask_rows, len]` table and row `r` uses mask row `r %
+/// mask_rows`. Same kernel choice and grid as [`launch_softmax`] on the last
+/// axis. One launch.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_attn_softmax(x_ptr: u64, mask_ptr: u64, y_ptr: u64, rows: usize, len: usize, mask_rows: usize, scale: f32) -> CudaResult<()> {
+    let rows = to_u32(rows, "attn_softmax rows")?;
+    to_u32(rows as usize * len, "attn_softmax elements")?;
+    if rows == 0 || len == 0 {
+        return Ok(());
+    }
+    let mrows = if mask_ptr == 0 { 1 } else { to_u32(mask_rows, "attn_softmax mask rows")? };
+    if mrows == 0 {
+        return Err(CudaError::InvalidArgument { message: "attn_softmax: a mask with no rows".into() });
+    }
+    let (f, grid) = softmax_rows_config(ATTN_SOFTMAX_WARP_KERNEL, ATTN_SOFTMAX_BLOCK_KERNEL, rows, len)?;
+    let (mut x, mut m, mut y) = (x_ptr as *mut c_void, mask_ptr as *mut c_void, y_ptr as *mut c_void);
+    let (mut r, mut l, mut mr, mut sc) = (rows, len as u32, mrows, scale);
+    let mut args = kernel_args!(x, m, y, r, l, mr, sc);
+    let desc = || LaunchDesc {
+        sig: if mask_ptr == 0 {
+            format!("[{rows},{len}] last axis, no mask")
+        } else {
+            format!("[{rows},{len}] last axis, mask[{mrows},{len}]")
+        },
+        flags: "contig".into(),
+        // read x, write y (and the mask once, when there is one)
+        bytes: 8 * rows as u64 * len as u64 + if mask_ptr == 0 { 0 } else { 4 * mrows as u64 * len as u64 },
+    };
+    cuda_launch_kernel_desc("attn_softmax", desc, f, (grid, 1, 1), (SOFTMAX_ROWS_BLOCK, 1, 1), 0, &mut args)
+}
+
+/// Backward of [`launch_attn_softmax`] over contiguous `[rows, len]`
+/// tensors: `dx = ((g - sum(g * y)) * y) * scale` per row, from the forward
+/// output `y` and the output gradient `g`. One launch.
+pub fn launch_attn_softmax_backward(y_ptr: u64, g_ptr: u64, dx_ptr: u64, rows: usize, len: usize, scale: f32) -> CudaResult<()> {
+    let rows = to_u32(rows, "attn_softmax rows")?;
+    to_u32(rows as usize * len, "attn_softmax elements")?;
+    if rows == 0 || len == 0 {
+        return Ok(());
+    }
+    let (f, grid) =
+        softmax_rows_config(ATTN_SOFTMAX_BACKWARD_WARP_KERNEL, ATTN_SOFTMAX_BACKWARD_BLOCK_KERNEL, rows, len)?;
+    let (mut y, mut g, mut d) = (y_ptr as *mut c_void, g_ptr as *mut c_void, dx_ptr as *mut c_void);
+    let (mut r, mut l, mut sc) = (rows, len as u32, scale);
+    let mut args = kernel_args!(y, g, d, r, l, sc);
+    let desc = || LaunchDesc { sig: format!("y,g,dx[{rows},{len}]"), flags: "contig".into(), bytes: 12 * rows as u64 * len as u64 };
+    cuda_launch_kernel_desc("attn_softmax_backward", desc, f, (grid, 1, 1), (SOFTMAX_ROWS_BLOCK, 1, 1), 0, &mut args)
 }
 
 /// Threads per block of the RMSNorm kernels (8 warps).

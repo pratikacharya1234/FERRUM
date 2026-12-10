@@ -897,6 +897,55 @@ pub fn record_softmax(input: &Tensor, out: Tensor, dim: usize) -> Result<Tensor>
     Ok(out)
 }
 
+/// Fused attention softmax backward on CUDA
+/// ([`Tensor::cuda_attn_softmax_backward`]): `dx = softmax_backward(y, dy)
+/// * f32(scale)` in one launch. Input: `x` (0). Saved: the forward output
+/// `y`. The mask gets no gradient. Nothing runs when `x`'s gradient is not
+/// needed.
+#[derive(Clone)]
+pub struct AttnSoftmaxBackward {
+    /// The forward's scale, rounded to f32 by the kernel (as `mul_scalar`).
+    pub scale: f64,
+}
+
+impl BackwardFn for AttnSoftmaxBackward {
+    fn name(&self) -> &'static str { "attn_softmax_backward" }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        if !input_needed(needs, 0) {
+            return Ok(vec![None]);
+        }
+        Ok(vec![Some(saved[0].cuda_attn_softmax_backward(grad_output, self.scale)?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record a fused attention softmax whose output `out` came from
+/// [`Tensor::cuda_attn_softmax`] on `input` with `scale` and `mask`.
+/// Records nothing (returns `out` unchanged) when `input` does not require
+/// grad. The mask must not require grad: it gets none (an error if it
+/// does, rather than a silently missing gradient).
+pub fn record_attn_softmax(input: &Tensor, mask: Option<&Tensor>, scale: f64, out: Tensor) -> Result<Tensor> {
+    if mask.is_some_and(|m| m.requires_grad()) {
+        return Err(crate::FerrumError::InvalidShape {
+            message: "attn_softmax: the fused kernel gives the mask no gradient; it must not require grad".into(),
+        });
+    }
+    if !(is_autograd_enabled() && input.requires_grad()) {
+        return Ok(out);
+    }
+    let out = out.into_op_output();
+    record_operation(Box::new(AttnSoftmaxBackward { scale }), &[input], out.autograd_id(), vec![out.detach()]);
+    Ok(out)
+}
+
 /// Fused rotary embedding backward on CUDA ([`Tensor::cuda_rope`] with
 /// `backward`): `dx = dy*cos + rot^T(dy*sin)`. Input: `x` (0). Saved: the
 /// `cos` and `sin` tables, which get no gradient. One launch, and none when

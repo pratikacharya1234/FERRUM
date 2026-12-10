@@ -613,6 +613,72 @@ fn rope_composed_forced() -> bool {
     *ON.get_or_init(|| std::env::var("FERRUM_ROPE_COMPOSED").as_deref() == Ok("1"))
 }
 
+/// `softmax(x * scale + mask)` over the last axis of `x`: the attention
+/// weights from raw scores `x` (e.g. `[b, heads, t, t]`) with an additive
+/// `mask` (e.g. [`causal_mask_on`], `[t, t]`, broadcast over the leading
+/// dims) or none.
+///
+/// Composed (any device and dtype): `x.mul_scalar(scale)`, then `add(mask)`
+/// (broadcast), then [`crate::activation::softmax`] on the last axis; each
+/// step is its own f32 op and the backward is softmax_backward, then the
+/// multiply by `scale` (see the comment in `CausalSelfAttention::forward`).
+///
+/// On CUDA, F32 `x` with no mask or a contiguous F32 mask of shape equal to
+/// the last two dims of `x` runs instead one fused kernel forward and one
+/// backward (`Tensor::cuda_attn_softmax`): the same f32 operations in the
+/// same order (the product and the sum rounded on their own, the
+/// reductions of the softmax kernel), so the result is meant to be the
+/// composed one bit for bit, inf and NaN included (gpu_smoke checks this
+/// on the GPU). A strided `x` is made contiguous first. Other masks
+/// (other shapes, strided, other dtypes) and the CPU take the composed ops. `FERRUM_ATTN_SOFTMAX_COMPOSED=1` turns the fused
+/// kernels off for the whole process (read once);
+/// [`attn_softmax_composed`] always composes.
+///
+/// `scale` is f64 and rounded to f32 as `mul_scalar` rounds it. The mask
+/// gets no gradient and must not require grad (an error on every path, so
+/// a model does not train differently on the CPU and the GPU). When `x`
+/// does not require grad, nothing is recorded.
+pub fn attn_softmax(x: &Tensor, scale: f64, mask: Option<&Tensor>) -> Result<Tensor> {
+    check_attn_mask(mask)?;
+    if !attn_softmax_composed_forced() && x.cuda_attn_softmax_supported(mask) {
+        let y = x.cuda_attn_softmax(scale, mask)?;
+        return ferrum_core::autograd_ops::record_attn_softmax(x, mask, scale, y);
+    }
+    composed_attn_softmax(x, scale, mask)
+}
+
+/// [`attn_softmax`] always from the composed ops (`mul_scalar`, `add`,
+/// `softmax`), on any device.
+pub fn attn_softmax_composed(x: &Tensor, scale: f64, mask: Option<&Tensor>) -> Result<Tensor> {
+    check_attn_mask(mask)?;
+    composed_attn_softmax(x, scale, mask)
+}
+
+fn check_attn_mask(mask: Option<&Tensor>) -> Result<()> {
+    if mask.is_some_and(|m| m.requires_grad()) {
+        return Err(ferrum_core::FerrumError::InvalidShape {
+            message: "attn_softmax: the mask gets no gradient; it must not require grad".into(),
+        });
+    }
+    Ok(())
+}
+
+fn composed_attn_softmax(x: &Tensor, scale: f64, mask: Option<&Tensor>) -> Result<Tensor> {
+    let scaled = x.mul_scalar(scale)?;
+    let masked = match mask {
+        Some(m) => scaled.add(m)?,
+        None => scaled,
+    };
+    crate::activation::softmax(&masked, -1)
+}
+
+/// `FERRUM_ATTN_SOFTMAX_COMPOSED=1`: no fused attention softmax kernels in
+/// this process.
+fn attn_softmax_composed_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_ATTN_SOFTMAX_COMPOSED").as_deref() == Ok("1"))
+}
+
 /// `[seq, seq]` additive causal mask: 0 on and below the diagonal, `-inf`
 /// above it, so position `t` attends to positions `0..=t`. On the CPU.
 pub fn causal_mask(seq_len: usize) -> Result<Tensor> {
@@ -732,11 +798,14 @@ impl Module for CausalSelfAttention {
         // Launches per layer on CUDA (b9 launch groups, b10 --launch-top
         // 100, attention scope): forward mul_scalar, add_row, softmax;
         // backward softmax_backward, mul_scalar.
-        let scores = q
-            .matmul(&k.transpose(-1, -2)?)?
-            .mul_scalar(1.0 / (self.head_dim as f64).sqrt())?
-            .add(&causal_mask_on(t, x.device())?)?;
-        let weights = crate::activation::softmax(&scores, -1)?;
+        //
+        // attn_softmax runs these steps as one fused launch forward
+        // (attn_softmax) and one backward (attn_softmax_backward) on CUDA,
+        // the same f32 operations in the same order; the composed ops stay
+        // for the CPU and with FERRUM_ATTN_SOFTMAX_COMPOSED=1.
+        let raw = q.matmul(&k.transpose(-1, -2)?)?;
+        let mask = causal_mask_on(t, x.device())?;
+        let weights = attn_softmax(&raw, 1.0 / (self.head_dim as f64).sqrt(), Some(&mask))?;
         let heads = weights.matmul(&v)?; // [b, heads, t, head_dim]
         let merged = heads.permute(&[0, 2, 1, 3])?.reshape(vec![b, t, d])?;
         self.wo.forward(&merged)
