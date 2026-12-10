@@ -520,6 +520,46 @@ impl RotaryEmbedding {
     }
 
     /// Rotate `x` of shape `[..., seq, dim]` by position along `seq`.
+    ///
+    /// The composed computation, every step its own f32 op (on CUDA, its
+    /// own launch). With `half = dim / 2`, for position `t` and index `j`:
+    ///
+    /// ```text
+    /// cos[t][j], sin[t][j]   f32 tables [seq, dim] from cos_sin_on, built on
+    ///                        the host each call and uploaded: angle =
+    ///                        f32(t) * inv_freq(j % half), both halves equal
+    /// rotate                 [dim, dim] constant, one ±1 per column:
+    ///                        (x @ rotate)[j] = -x[j + half] for j < half,
+    ///                                           x[j - half] for j >= half
+    /// a = x * cos            elementwise, cos broadcast over leading dims
+    /// r = x @ rotate         matmul; each r[j] is a dot product over all
+    ///                        dim entries of x, so it is exactly ±x[partner]
+    ///                        for finite x (the other terms are ±0), and
+    ///                        NaN for every j of a row holding an inf or NaN
+    /// b = r * sin            elementwise
+    /// y = a + b              elementwise; y is a new contiguous tensor
+    /// ```
+    ///
+    /// Backward (rotate and the tables get no gradient): `dx = dy * cos +
+    /// (dy * sin) @ rotate^T`, where `(v @ rotate^T)[j] = v[j + half]` for
+    /// `j < half` and `-v[j - half]` for `j >= half`; the two contributions
+    /// to dx are added by the autograd accumulation.
+    ///
+    /// Call site (`CausalSelfAttention::forward`): `x` is `split_heads` of a
+    /// `[b, t, d_model]` projection, i.e. a permuted view `[b, heads, t,
+    /// head_dim]` with strides `[t * d_model, head_dim, d_model, 1]` (for
+    /// the language model, t = 128, d_model = 128, head_dim = 32: strides
+    /// `[16384, 32, 128, 1]`), not contiguous. It is called for q and for k.
+    ///
+    /// Launches per call on CUDA, from the attribution of the b9b profile at
+    /// batch 256 (5 layers, so 10 calls; launch groups inside the attention
+    /// scope): forward one `mul_nd` (`x * cos`, x strided, cos broadcast),
+    /// `heads` cuBLAS `gemm_batched` calls (`x @ rotate`: the strided x is
+    /// multiplied one head at a time, batched over `b`), one `mul_row` (`r *
+    /// sin`) and one `add_flat`; backward two elementwise products
+    /// (`dy * cos`, `dy * sin`; `mul_nd` or `mul_row` depending on the
+    /// layout of dy), one cuBLAS `gemm` (`@ rotate^T` on the contiguous
+    /// product) and one `add_flat` (the dx accumulation).
     pub fn apply(&self, x: &Tensor) -> Result<Tensor> {
         let shape = x.shape();
         if shape.len() < 2 || shape[shape.len() - 1] != self.dim {
