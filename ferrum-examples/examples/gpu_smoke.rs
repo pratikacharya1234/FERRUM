@@ -1054,6 +1054,124 @@ fn composed_rms_norm(x: &Tensor, w: &Tensor) -> Result<Tensor> {
     x.mul(&inv_rms)?.mul(w)
 }
 
+// ── Multi-tensor AdamW and clip helpers ─────────────────────────────
+
+/// Parameter sizes for the optimizer checks: below, at and across a warp
+/// and a 4096-element chunk, and a 1M-element tensor (256 chunks).
+const OPT_SIZES: [usize; 6] = [1, 3, 127, 128, 4097, 1 << 20];
+
+/// Uniform values in [-1, 1) from SplitMix64 (`seed` picks the stream).
+fn rnd(n: usize, seed: u64) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+    (0..n)
+        .map(|_| {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+/// The gradient of parameter `i` at step `s`.
+fn opt_grad(s: usize, i: usize) -> Vec<f32> {
+    rnd(OPT_SIZES[i], 7000 + 100 * s as u64 + i as u64)
+}
+
+/// Final parameters and moments of an optimizer run, the norms returned
+/// by each clip, and the number of multi_adamw launches it made.
+struct OptRun {
+    p: Vec<Vec<f32>>,
+    m: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    norms: Vec<f64>,
+    multi_launches: u64,
+}
+
+/// `steps` AdamW steps (lr 3e-3, betas 0.9/0.95, eps 1e-8, weight decay
+/// `wd`) on parameters of OPT_SIZES with gradients `grads(step, i)`, with
+/// the multi-tensor kernels allowed or not, and `clip` (max norm) through
+/// `Adam::clip_grad_norm_` before each step when given.
+fn opt_run(
+    dev: Device,
+    multi: bool,
+    wd: f64,
+    steps: usize,
+    clip: Option<f64>,
+    grads: &dyn Fn(usize, usize) -> Vec<f32>,
+) -> Result<OptRun> {
+    use ferrum::core::gpu as g;
+    use ferrum::optim::{AdamConfig, AdamW, Optimizer};
+    let params = OPT_SIZES
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| leaf(&rnd(n, 1000 + i as u64), &[n], dev))
+        .collect::<Result<Vec<_>>>()?;
+    let mut opt = AdamW::new(params.clone(), AdamConfig::new(3e-3).with_betas(0.9, 0.95).with_eps(1e-8).with_weight_decay(wd));
+    opt.set_multi_tensor(multi);
+    g::reset_op_stats();
+    g::set_op_attribution(dev.is_cuda());
+    let mut norms = Vec::new();
+    let r = (|| -> Result<()> {
+        for s in 0..steps {
+            for (i, p) in params.iter().enumerate() {
+                p.set_grad(Some(Tensor::from_slice(&grads(s, i), [OPT_SIZES[i]], dev)?));
+            }
+            if let Some(c) = clip {
+                norms.push(opt.clip_grad_norm_(c)?);
+            }
+            opt.step()?;
+        }
+        Ok(())
+    })();
+    g::set_op_attribution(false);
+    r?;
+    let multi_launches =
+        g::launch_stats().iter().filter(|(k, _)| k.event == g::GpuEvent::Launch && k.op == "multi_adamw").map(|(_, c)| c.count).sum();
+    let st = opt.state();
+    let host = |t: &Option<Tensor>| -> Result<Vec<f32>> { t.as_ref().map_or(Ok(Vec::new()), |t| t.to_vec::<f32>()) };
+    Ok(OptRun {
+        p: params.iter().map(|p| p.to_vec::<f32>()).collect::<Result<_>>()?,
+        m: st.m.iter().map(host).collect::<Result<_>>()?,
+        v: st.v.iter().map(host).collect::<Result<_>>()?,
+        norms,
+        multi_launches,
+    })
+}
+
+/// Compare two runs' parameters and moments bit for bit. With
+/// `nan_class`, two NaNs count as equal whatever their payloads (and the
+/// payload differences are reported). Returns (values, differing, message).
+fn opt_bits(a: &OptRun, b: &OptRun, nan_class: bool) -> (usize, usize, String) {
+    let (mut total, mut differ, mut nan, mut payload) = (0usize, 0usize, 0usize, 0usize);
+    for (x, y) in [(&a.p, &b.p), (&a.m, &b.m), (&a.v, &b.v)] {
+        for (xs, ys) in x.iter().zip(y.iter()) {
+            if xs.len() != ys.len() {
+                differ += xs.len().max(ys.len());
+                continue;
+            }
+            for (u, w) in xs.iter().zip(ys) {
+                total += 1;
+                if u.is_nan() && w.is_nan() {
+                    nan += 1;
+                    if u.to_bits() != w.to_bits() {
+                        payload += 1;
+                        if !nan_class {
+                            differ += 1;
+                        }
+                    }
+                } else if u.to_bits() != w.to_bits() {
+                    differ += 1;
+                }
+            }
+        }
+    }
+    let msg = format!("{total} values (p, m, v), {differ} differ in bits; NaN in both: {nan}, NaN payloads differing: {payload}");
+    (total, differ, msg)
+}
+
 /// RMSNorm weight values for the checks: 1 + 0.2 * det, in [0.8, 1.2].
 fn rms_weight(len: usize) -> Vec<f32> {
     det(len, 5).iter().map(|v| 1.0 + 0.2 * v).collect()
@@ -2731,6 +2849,202 @@ fn main() -> Result<()> {
             if seen == want && hits == 0 { Ok(msg) } else { Err(FerrumError::InternalError { message: msg }) }
         });
     }
+
+    // ── Multi-tensor AdamW and gradient clipping ────────────────────
+    // Both paths are Adam on the same device: multi = the multi-tensor
+    // kernels (multi_sumsq, multi_sumsq_final, multi_adamw), per-tensor =
+    // the composed ops (set_multi_tensor(false)). Parameters of OPT_SIZES,
+    // 10 steps, fresh random gradients every step. In the CPU self-test both
+    // are the per-tensor path (no multi-tensor kernels off CUDA), so these
+    // checks only test this program there.
+    let opt_err = |m: String| FerrumError::InternalError { message: m };
+    let multi_note = |r: &OptRun| -> Result<String> {
+        if gpu.is_cuda() && r.multi_launches != 10 {
+            return Err(FerrumError::InternalError { message: format!("multi path made {} multi_adamw launches, want 10", r.multi_launches) });
+        }
+        Ok(format!("multi_adamw launches {}", r.multi_launches))
+    };
+    // (i) No clipping. Expected, stated before running: bit-identical p, m
+    // and v. The kernel does the per-tensor ops' f32 operations in the same
+    // order with the same f32 scalars, each rounded on its own (__f*_rn,
+    // so no fused multiply-add), sqrt and division IEEE as in the
+    // per-tensor kernels; nothing is summed across elements.
+    for wd in [0.1f64, 0.0] {
+        h.check_ok(&format!("adamw multi vs per-tensor, no clip, wd {wd}, 10 steps: bit-identical"), || {
+            let a = opt_run(gpu, true, wd, 10, None, &opt_grad)?;
+            let b = opt_run(gpu, false, wd, 10, None, &opt_grad)?;
+            let (_, differ, msg) = opt_bits(&a, &b, false);
+            let note = multi_note(&a)?;
+            if differ == 0 { Ok(format!("{msg}; {note}")) } else { Err(opt_err(msg)) }
+        });
+    }
+    // (ii) The clip norm against an f64 reference (sqrt of the f64 sum of
+    // the exact squares). Bound, stated before running: the kernels square
+    // in f32 (relative error <= u = 2^-24 per term) and add in f64 (at most
+    // N 2^-53 relative over N terms), and sqrt halves a relative error and
+    // adds 2^-53, so |norm - ref| <= (u/2 + (N + 1) 2^-53) ref; checked
+    // with twice that, (u + N 2^-52) ref, plus N 2^-150 for squares that
+    // underflow. One step's gradients: each size alone, then all six.
+    let opt_sets: Vec<Vec<usize>> = (0..OPT_SIZES.len()).map(|i| vec![i]).chain(std::iter::once((0..OPT_SIZES.len()).collect())).collect();
+    for set in &opt_sets {
+        let n_el: usize = set.iter().map(|&i| OPT_SIZES[i]).sum();
+        let label = if set.len() == 1 { format!("[{}]", OPT_SIZES[set[0]]) } else { format!("all six, {n_el} elements") };
+        h.check_ok(&format!("clip norm {label} vs f64"), || {
+            use ferrum::optim::{AdamConfig, AdamW};
+            let grads: Vec<Vec<f32>> = set.iter().map(|&i| opt_grad(3, i)).collect();
+            let reference = grads.iter().flatten().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            let params = set
+                .iter()
+                .zip(&grads)
+                .map(|(&i, g)| {
+                    let p = leaf(&rnd(OPT_SIZES[i], 1000 + i as u64), &[OPT_SIZES[i]], gpu)?;
+                    p.set_grad(Some(Tensor::from_slice(g, [OPT_SIZES[i]], gpu)?));
+                    Ok(p)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut opt = AdamW::new(params.clone(), AdamConfig::new(1e-3));
+            opt.set_multi_tensor(true);
+            let norm = opt.clip_grad_norm_(1e30)?;
+            let composed = ferrum::optim::grad_norm(&params)?;
+            let n = n_el as f64;
+            let bound = (F32_U + n * 2f64.powi(-52)) * reference + n * 2f64.powi(-150);
+            let err = (norm - reference).abs();
+            let msg = format!(
+                "norm {norm:.17e}, f64 ref {reference:.17e}, err {err:.2e}, bound {bound:.2e}, err/bound {:.3}; per-tensor path's norm differs from ref by {:.2e}",
+                err / bound,
+                (composed - reference).abs()
+            );
+            if err <= bound { Ok(msg) } else { Err(opt_err(msg)) }
+        });
+    }
+    // (iii) Clipped and unclipped steps, zero, NaN and inf gradients.
+    // Unclipped (max norm 1e9, far above the norm): expected bit-identical
+    // to the per-tensor path, since neither scales anything.
+    h.check_ok("adamw multi vs per-tensor, clip not reached, 10 steps: bit-identical", || {
+        let a = opt_run(gpu, true, 0.1, 10, Some(1e9), &opt_grad)?;
+        let b = opt_run(gpu, false, 0.1, 10, Some(1e9), &opt_grad)?;
+        let (_, differ, msg) = opt_bits(&a, &b, false);
+        let note = multi_note(&a)?;
+        if differ == 0 { Ok(format!("{msg}; {note}")) } else { Err(opt_err(msg)) }
+    });
+    // Clipped (max norm 1, below every step's norm of about 600): the two
+    // paths sum the norm in different orders, so their scales can differ in
+    // the last bit and the runs are not compared bitwise. Instead, expected:
+    // the multi run is bit-identical to a per-tensor run whose gradients
+    // are multiplied on the host by f32(1 / (norm + 1e-6)), the scale from
+    // the multi run's own norm (the same f64 arithmetic the kernel does),
+    // i.e. the multi path applies exactly its stated scale. Every step must
+    // be clipped (norm > 1).
+    h.check_ok("adamw multi, clipped every step, 10 steps: equals per-tensor on host-scaled gradients", || {
+        let a = opt_run(gpu, true, 0.1, 10, Some(1.0), &opt_grad)?;
+        let scales: Vec<f32> = a.norms.iter().map(|n| (1.0 / (n + 1e-6)) as f32).collect();
+        let scaled = |s: usize, i: usize| -> Vec<f32> { opt_grad(s, i).iter().map(|g| g * scales[s]).collect() };
+        let b = opt_run(gpu, false, 0.1, 10, None, &scaled)?;
+        let (_, differ, msg) = opt_bits(&a, &b, false);
+        let note = multi_note(&a)?;
+        let unclipped = a.norms.iter().filter(|n| **n <= 1.0).count();
+        let msg = format!("{msg}; norms {:.3}..{:.3}, {unclipped} steps not clipped; {note}", a.norms.iter().cloned().fold(f64::MAX, f64::min), a.norms.iter().cloned().fold(0.0, f64::max));
+        if differ == 0 && unclipped == 0 { Ok(msg) } else { Err(opt_err(msg)) }
+    });
+    // Zero gradients, clip 1. Expected: norm exactly 0, nothing clipped
+    // (coef = 1 / 1e-6), m = v = 0 so the update is 0 / (0 + eps) = 0 and
+    // only the weight decay moves p; bit-identical to the per-tensor path.
+    h.check_ok("adamw multi vs per-tensor, zero gradients, clip 1: norm 0, bit-identical", || {
+        let zero = |_s: usize, i: usize| vec![0.0f32; OPT_SIZES[i]];
+        let a = opt_run(gpu, true, 0.1, 10, Some(1.0), &zero)?;
+        let b = opt_run(gpu, false, 0.1, 10, Some(1.0), &zero)?;
+        let (_, differ, msg) = opt_bits(&a, &b, false);
+        let note = multi_note(&a)?;
+        let nonzero = a.norms.iter().chain(&b.norms).filter(|n| **n != 0.0).count();
+        let msg = format!("{msg}; nonzero norms {nonzero}; {note}");
+        if differ == 0 && nonzero == 0 { Ok(msg) } else { Err(opt_err(msg)) }
+    });
+    // NaN or inf in one gradient element of the 4097 tensor at step 4.
+    // With clip 1, expected: clip_grad_norm_ returns an error on both paths
+    // (non-finite norm), raised before the step. Without clipping,
+    // expected: the step runs; that element's p, m or v become NaN or inf
+    // exactly where the per-tensor path's do (NaN = NaN, payloads not
+    // compared; inf: m = inf, v = inf, u = inf / inf = NaN, p NaN), every
+    // other value bit-identical.
+    for (what, bad) in [("a NaN", f32::NAN), ("an inf", f32::INFINITY)] {
+        let poisoned = move |s: usize, i: usize| -> Vec<f32> {
+            let mut g = opt_grad(s, i);
+            if s == 4 && i == 4 {
+                g[4096] = bad;
+            }
+            g
+        };
+        h.check_ok(&format!("clip with {what} gradient: an error on both paths"), || {
+            let a = opt_run(gpu, true, 0.1, 10, Some(1.0), &poisoned);
+            let b = opt_run(gpu, false, 0.1, 10, Some(1.0), &poisoned);
+            let (ea, eb) = (a.as_ref().err().map(|e| e.to_string()), b.as_ref().err().map(|e| e.to_string()));
+            let msg = format!("multi: {}; per-tensor: {}", ea.as_deref().unwrap_or("no error"), eb.as_deref().unwrap_or("no error"));
+            let ok = ea.as_deref().is_some_and(|e| e.contains("gradient norm is")) && eb.as_deref().is_some_and(|e| e.contains("gradient norm is"));
+            if ok { Ok(msg) } else { Err(opt_err(msg)) }
+        });
+        h.check_ok(&format!("adamw multi vs per-tensor, {what} gradient, no clip: same NaN/inf, rest bit-identical"), || {
+            let a = opt_run(gpu, true, 0.1, 10, None, &poisoned)?;
+            let b = opt_run(gpu, false, 0.1, 10, None, &poisoned)?;
+            let (_, differ, msg) = opt_bits(&a, &b, true);
+            let note = multi_note(&a)?;
+            let nonfinite = a.p[4].iter().filter(|x| !x.is_finite()).count();
+            let msg = format!("{msg}; non-finite p in the 4097 tensor: {nonfinite}; {note}");
+            if differ == 0 && nonfinite == 1 { Ok(msg) } else { Err(opt_err(msg)) }
+        });
+    }
+    // (iv) Two multi runs, clipped every step: expected bit-identical
+    // parameters, moments and norms (fixed summation order, no atomics).
+    h.check_ok("adamw multi, clipped, 10 steps: two runs bit-identical", || {
+        let a = opt_run(gpu, true, 0.1, 10, Some(1.0), &opt_grad)?;
+        let b = opt_run(gpu, true, 0.1, 10, Some(1.0), &opt_grad)?;
+        let (_, differ, msg) = opt_bits(&a, &b, false);
+        let norms_differ = a.norms.iter().zip(&b.norms).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        let note = multi_note(&a)?;
+        let msg = format!("{msg}; norms differing in bits: {norms_differ}; {note}");
+        if differ == 0 && norms_differ == 0 { Ok(msg) } else { Err(opt_err(msg)) }
+    });
+    // (v) One clipped step of the six tensors under phase "optimizer":
+    // expected exactly multi_sumsq, multi_sumsq_final, multi_adamw, one
+    // each, and no other launch (at most 3 optimizer launches per step).
+    h.check_ok("adamw multi, one clipped step: at most 3 optimizer launches", || {
+        use ferrum::core::gpu as g;
+        use ferrum::optim::{AdamConfig, AdamW, Optimizer};
+        if !gpu.is_cuda() {
+            return Ok("self-test: no GPU launches to count".into());
+        }
+        let params = OPT_SIZES.iter().enumerate().map(|(i, &n)| leaf(&rnd(n, 1000 + i as u64), &[n], gpu)).collect::<Result<Vec<_>>>()?;
+        for (i, p) in params.iter().enumerate() {
+            p.set_grad(Some(Tensor::from_slice(&opt_grad(0, i), [OPT_SIZES[i]], gpu)?));
+        }
+        let mut opt = AdamW::new(params, AdamConfig::new(3e-3).with_weight_decay(0.1));
+        opt.set_multi_tensor(true);
+        g::reset_op_stats();
+        g::set_op_attribution(true);
+        let r = (|| -> Result<f64> {
+            let _p = g::phase_scope("optimizer");
+            let norm = {
+                let _l = g::layer_scope("clip_grad");
+                opt.clip_grad_norm_(1.0)?
+            };
+            let _l = g::layer_scope("adamw");
+            opt.step()?;
+            Ok(norm)
+        })();
+        g::set_op_attribution(false);
+        r?;
+        let mut seen: Vec<(String, String, u64)> = g::launch_stats()
+            .iter()
+            .filter(|(k, _)| k.event == g::GpuEvent::Launch)
+            .map(|(k, c)| (k.layer.to_string(), k.op.to_string(), c.count))
+            .collect();
+        seen.sort();
+        let want: Vec<(String, String, u64)> = [("adamw", "multi_adamw", 1), ("clip_grad", "multi_sumsq", 1), ("clip_grad", "multi_sumsq_final", 1)]
+            .iter()
+            .map(|(l, o, c)| (l.to_string(), o.to_string(), *c))
+            .collect();
+        let msg = format!("launches: {seen:?}");
+        if seen == want { Ok(msg) } else { Err(opt_err(msg)) }
+    });
 
     // ── Module::to_device on the nn layers ──────────────────────────
     for (name, m, x) in to_device_cases()? {
