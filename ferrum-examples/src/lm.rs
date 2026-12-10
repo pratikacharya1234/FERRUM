@@ -27,7 +27,7 @@ use ferrum::core::{AutogradTensor, Device, FerrumError, Result, Tensor};
 use ferrum::data::text::{CharTokenizer, SplitMix64, Tokenizer, WindowSampler};
 use ferrum::nn::module::{move_tensor, parameters_device};
 use ferrum::nn::{activation, embedding::Embedding, loss, CausalSelfAttention, Linear, Module, RMSNorm, SwiGLU};
-use ferrum::optim::{clip_grad_norm_, AdamConfig, AdamState, AdamW, Optimizer, WarmupCosineLR};
+use ferrum::optim::{AdamConfig, AdamState, AdamW, Optimizer, WarmupCosineLR};
 use ferrum::serialize::{load_checkpoint, save_checkpoint, Checkpoint};
 
 const NORM_EPS: f64 = 1e-5;
@@ -388,7 +388,7 @@ impl Trainer {
         let _p = gpu::phase_scope("optimizer");
         let grad_norm = {
             let _l = gpu::layer_scope("clip_grad");
-            clip_grad_norm_(self.opt.params(), self.cfg.grad_clip)?
+            self.opt.clip_grad_norm_(self.cfg.grad_clip)?
         };
         let _l = gpu::layer_scope("adamw");
         self.opt.set_learning_rate(lr);
