@@ -560,19 +560,55 @@ impl RotaryEmbedding {
     /// (`dy * cos`, `dy * sin`; `mul_nd` or `mul_row` depending on the
     /// layout of dy), one cuBLAS `gemm` (`@ rotate^T` on the contiguous
     /// product) and one `add_flat` (the dx accumulation).
+    ///
+    /// On CUDA, an F32 `x` of rank 2 to 4 (any strides) runs instead the
+    /// fused kernels (`Tensor::cuda_rope`): one launch forward, one
+    /// backward, the same f32 operations in the same order, reading `x`
+    /// through its strides. That is bitwise the composed result for finite
+    /// inputs, up to the sign of a zero. For an inf or NaN in `x` it differs:
+    /// the composed matmul spreads NaN (inf * 0) over the whole row, the
+    /// fused kernel only touches the elements whose formula reads it.
+    /// `FERRUM_ROPE_COMPOSED=1` turns the fused kernels off for the whole
+    /// process (read once); [`Self::apply_composed`] always composes.
     pub fn apply(&self, x: &Tensor) -> Result<Tensor> {
-        let shape = x.shape();
+        let shape = self.check_input(x)?;
+        let (cos, sin) = self.cos_sin_on(shape[shape.len() - 2], x.device())?;
+        if !rope_composed_forced() && x.cuda_rope_supported(&cos, &sin) {
+            let y = x.cuda_rope(&cos, &sin, false)?;
+            return ferrum_core::autograd_ops::record_rope(x, &cos, &sin, y);
+        }
+        self.composed(x, &cos, &sin)
+    }
+
+    /// [`Self::apply`] always from the composed ops, on any device.
+    pub fn apply_composed(&self, x: &Tensor) -> Result<Tensor> {
+        let shape = self.check_input(x)?;
+        let (cos, sin) = self.cos_sin_on(shape[shape.len() - 2], x.device())?;
+        self.composed(x, &cos, &sin)
+    }
+
+    fn check_input(&self, x: &Tensor) -> Result<Vec<usize>> {
+        let shape = x.shape().to_vec();
         if shape.len() < 2 || shape[shape.len() - 1] != self.dim {
             return Err(ferrum_core::FerrumError::InvalidShape {
                 message: format!("RotaryEmbedding({}) got input of shape {shape:?}", self.dim),
             });
         }
-        // cos, sin and the rotation are constants: build them on x's device
-        // (on the CPU they were a device mismatch for a GPU `x`).
-        let (cos, sin) = self.cos_sin_on(shape[shape.len() - 2], x.device())?;
-        let rotate = self.rotate.to_device(x.device())?;
-        x.mul(&cos)?.add(&x.matmul(&rotate)?.mul(&sin)?)
+        Ok(shape)
     }
+
+    fn composed(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+        // cos, sin and the rotation are constants, on x's device (on the CPU
+        // they were a device mismatch for a GPU `x`).
+        let rotate = self.rotate.to_device(x.device())?;
+        x.mul(cos)?.add(&x.matmul(&rotate)?.mul(sin)?)
+    }
+}
+
+/// `FERRUM_ROPE_COMPOSED=1`: no fused RoPE kernels in this process.
+fn rope_composed_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_ROPE_COMPOSED").as_deref() == Ok("1"))
 }
 
 /// `[seq, seq]` additive causal mask: 0 on and below the diagonal, `-inf`

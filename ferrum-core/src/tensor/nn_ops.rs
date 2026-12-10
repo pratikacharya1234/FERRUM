@@ -98,6 +98,70 @@ impl Tensor {
         }
     }
 
+    /// Whether [`Self::cuda_rope`] takes `self` (any strides) with these
+    /// tables: all F32 on the same CUDA device, `self` of rank 2 to 4 and
+    /// shape `[..., T, D]` with D even and nonzero, `cos` and `sin`
+    /// contiguous `[T, D]`, nothing empty. Otherwise callers compose RoPE
+    /// from primitive ops.
+    pub fn cuda_rope_supported(&self, cos: &Tensor, sin: &Tensor) -> bool {
+        let s = self.shape();
+        let r = s.len();
+        cfg!(feature = "cuda")
+            && self.device.is_cuda()
+            && (2..=4).contains(&r)
+            && [cos, sin].iter().all(|t| {
+                t.device == self.device && t.dtype == DType::F32 && t.is_contiguous() && t.shape() == &s[r - 2..]
+            })
+            && self.dtype == DType::F32
+            && s[r - 1] % 2 == 0
+            && self.numel() > 0
+    }
+
+    /// Fused rotary embedding (rotate-half layout) of a CUDA F32 tensor,
+    /// one launch, read through its strides. Forward (`backward` false):
+    /// `y = x*cos + rot(x)*sin`, `rot(x) = [-x2, x1]` over the halves of
+    /// the last axis. Backward (`self` is dy): `dx = dy*cos +
+    /// rot^T(dy*sin)`, `rot^T(v) = [v2, -v1]`. Each product and the sum
+    /// rounded to f32 on its own (no FMA), in the order of the composed
+    /// ops. Returns a new contiguous tensor of `self`'s shape. Requires
+    /// [`Self::cuda_rope_supported`].
+    pub fn cuda_rope(&self, cos: &Tensor, sin: &Tensor, backward: bool) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        {
+            let op = if backward { "rope_backward" } else { "rope" };
+            let backend = self.cuda_f32_backend(op)?;
+            if !self.cuda_rope_supported(cos, sin) {
+                return Err(FerrumError::InvalidShape {
+                    message: format!(
+                        "{op}: x {:?} {:?}, cos {:?}, sin {:?} not supported by the fused kernel",
+                        self.shape(),
+                        self.dtype,
+                        cos.shape(),
+                        sin.shape()
+                    ),
+                });
+            }
+            let (s, st) = (self.shape(), self.strides());
+            let pad = 4 - s.len();
+            let mut dims = [1usize; 4];
+            let mut strides = [0i64; 4];
+            for k in 0..s.len() {
+                dims[pad + k] = s[k];
+                strides[pad + k] = st[k] as i64;
+            }
+            let y = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            backend
+                .rope_f32(self.cuda_elem_ptr(), cos.cuda_elem_ptr(), sin.cuda_elem_ptr(), y.cuda_elem_ptr(), dims, strides, backward)
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA {op} failed: {e}") })?;
+            Ok(y)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (cos, sin, backward);
+            Self::no_cuda("rope")
+        }
+    }
+
     /// Whether [`Self::cuda_rms_norm`] takes `self` (the input) and
     /// `weight`: both F32, contiguous, on the same CUDA device, `weight` of
     /// shape `[len]` with `len` the last dimension of `self`, and neither

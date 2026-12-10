@@ -220,6 +220,17 @@ pub trait GpuBackend: Send + Sync {
         Err("softmax_backward_f32 not implemented by this backend".into())
     }
 
+    /// Fused rotary embedding, one launch: `x` of shape `dims` = `[n0, n1,
+    /// T, D]` (D even) read through `strides` (in elements), `cos` and `sin`
+    /// contiguous `[T, D]`, `y` a contiguous output. Forward `y = x*cos +
+    /// rot(x)*sin`; with `backward`, `x` is dy and `y` gets `dy*cos +
+    /// rot^T(dy*sin)`. Every product and sum rounded to f32 on its own.
+    #[allow(clippy::too_many_arguments)]
+    fn rope_f32(&self, x: u64, cos: u64, sin: u64, y: u64, dims: [usize; 4], strides: [i64; 4], backward: bool) -> Result<(), String> {
+        let _ = (x, cos, sin, y, dims, strides, backward);
+        Err("rope_f32 not implemented by this backend".into())
+    }
+
     /// Fused RMSNorm over the last axis of contiguous `[rows, len]` `x`
     /// with the `[len]` weight `w`: `y = (x * r) * w`,
     /// `r = 1 / sqrt(sum(x^2) / len + eps)` per row, and `rstd[row] = r`.

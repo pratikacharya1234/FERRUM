@@ -897,6 +897,49 @@ pub fn record_softmax(input: &Tensor, out: Tensor, dim: usize) -> Result<Tensor>
     Ok(out)
 }
 
+/// Fused rotary embedding backward on CUDA ([`Tensor::cuda_rope`] with
+/// `backward`): `dx = dy*cos + rot^T(dy*sin)`. Input: `x` (0). Saved: the
+/// `cos` and `sin` tables, which get no gradient. One launch, and none when
+/// `x`'s gradient is not needed.
+#[derive(Clone)]
+pub struct RopeBackward;
+
+impl BackwardFn for RopeBackward {
+    fn name(&self) -> &'static str { "rope_backward" }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        if !input_needed(needs, 0) {
+            return Ok(vec![None]);
+        }
+        Ok(vec![Some(grad_output.cuda_rope(&saved[0], &saved[1], true)?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record a fused rotary embedding whose output `out` came from
+/// [`Tensor::cuda_rope`] on `input` with the tables `cos` and `sin`.
+/// Records nothing (returns `out` unchanged) when `input` does not require
+/// grad. The tables must not require grad: they get none (an error if they
+/// do, rather than a silently missing gradient).
+pub fn record_rope(input: &Tensor, cos: &Tensor, sin: &Tensor, out: Tensor) -> Result<Tensor> {
+    if cos.requires_grad() || sin.requires_grad() {
+        return Err(crate::FerrumError::InvalidShape { message: "rope: the fused kernel gives cos and sin no gradient; they must not require grad".into() });
+    }
+    if !(is_autograd_enabled() && input.requires_grad()) {
+        return Ok(out);
+    }
+    let out = out.into_op_output();
+    record_operation(Box::new(RopeBackward), &[input], out.autograd_id(), vec![cos.detach(), sin.detach()]);
+    Ok(out)
+}
+
 /// Fused RMSNorm backward on CUDA ([`Tensor::cuda_rms_norm_backward`]).
 /// Inputs: the norm input `x` (0) and the weight (1). Saved: `x`, the
 /// weight and the forward's per-row `rstd`. Only the gradients of inputs

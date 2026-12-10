@@ -289,6 +289,10 @@ impl GpuBackend for CudaComputeBackend {
         kernel_launch::launch_multi_adamw(tab, chunks, nchunks, clip, s, elements).map_err(|e| format!("multi_adamw: {e}"))
     }
 
+    fn rope_f32(&self, x: u64, cos: u64, sin: u64, y: u64, dims: [usize; 4], strides: [i64; 4], backward: bool) -> Result<(), String> {
+        kernel_launch::launch_rope(x, cos, sin, y, dims, strides, backward).map_err(|e| format!("rope: {e}"))
+    }
+
     fn rms_norm_f32(&self, x: u64, w: u64, y: u64, rstd: u64, rows: usize, len: usize, eps: f32) -> Result<(), String> {
         kernel_launch::launch_rms_norm(x, w, y, rstd, rows, len, eps).map_err(|e| format!("rms_norm: {e}"))
     }
