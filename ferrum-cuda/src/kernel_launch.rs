@@ -63,6 +63,8 @@ const RELU_BACKWARD_KERNEL: &str = "relu_backward_kernel";
 const EMBEDDING_KERNEL: &str = "embedding_kernel";
 const EMBEDDING_BACKWARD_KERNEL: &str = "embedding_backward_kernel";
 const FILL_KERNEL: &str = "fill_kernel";
+/// Fused rotary embedding, forward and backward (`SRC_ROPE`).
+const ROPE_KERNEL: &str = "rope_kernel";
 
 /// Maximum tensor rank supported by the strided kernels. Matches
 /// `MAX_INLINE_DIMS` in ferrum-core.
@@ -1106,6 +1108,50 @@ extern "C" __global__ void multi_adamw_kernel(
 }
 "#;
 
+/// Rotary embedding in the rotate-half layout, one thread per output
+/// element. `x` is read through its strides (shape `[n0, n1, T, D]`, unit
+/// dims padded in front); `cs`, `sn` are the contiguous `[T, D]` tables and
+/// `y` is contiguous. With `half = D / 2`, `lo = d < half` and partner
+/// `pd = d +- half`:
+///   forward   y = x*cos + rot(x)*sin,     rot(x)[d]   = lo ? -x[pd] : x[pd]
+///   backward  y = x*cos + rotT(x*sin),    rotT(v)[d]  = lo ? v[pd] : -v[pd]
+/// (backward: `x` is dy, `y` is dx). Each product and the sum are rounded to
+/// f32 on their own (__fmul_rn, __fadd_rn: no FMA), in the order of the
+/// composed ops; the matmul by the +-1 matrix there is exact for finite
+/// inputs, and negation is exact.
+const SRC_ROPE: &str = r#"
+extern "C" __global__ void rope_kernel(
+    const float* __restrict__ x, const float* __restrict__ cs, const float* __restrict__ sn,
+    float* __restrict__ y, unsigned int n1, unsigned int T, unsigned int D,
+    long long s0, long long s1, long long sT, long long sD, unsigned int n, unsigned int backward)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned int d = i % D;
+    unsigned int q = i / D;
+    unsigned int t = q % T;
+    q /= T;
+    unsigned int i1 = q % n1;
+    unsigned int i0 = q / n1;
+    long long base = (long long)i0 * s0 + (long long)i1 * s1 + (long long)t * sT;
+    unsigned int half = D / 2;
+    bool lo = d < half;
+    unsigned int pd = lo ? d + half : d - half;
+    float xv = x[base + (long long)d * sD];
+    float xp = x[base + (long long)pd * sD];
+    unsigned int tr = t * D;
+    float a = __fmul_rn(xv, cs[tr + d]);
+    float b;
+    if (backward) {
+        float m = __fmul_rn(xp, sn[tr + pd]);
+        b = lo ? m : -m;
+    } else {
+        b = __fmul_rn(lo ? -xp : xp, sn[tr + d]);
+    }
+    y[i] = __fadd_rn(a, b);
+}
+"#;
+
 /// `out[i] = value` over `n` elements.
 const SRC_FILL: &str = r#"
 extern "C" __global__ void fill_kernel(float* __restrict__ out, float value, unsigned int n) {
@@ -1143,6 +1189,7 @@ fn kernel_source(name: &str) -> &'static str {
         EMBEDDING_KERNEL => SRC_EMBEDDING,
         EMBEDDING_BACKWARD_KERNEL => SRC_EMBEDDING_BACKWARD,
         FILL_KERNEL => SRC_FILL,
+        ROPE_KERNEL => SRC_ROPE,
         _ => unreachable!("unknown kernel: {name}"),
     }
 }
@@ -2394,6 +2441,36 @@ pub fn launch_fill(out_ptr: u64, value: f32, n: usize) -> CudaResult<()> {
     let (mut v, mut count) = (value, n);
     let mut args = kernel_args!(o, v, count);
     cuda_launch_kernel_desc("fill", || flat_desc(n as usize, 0, 1), f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
+}
+
+/// Fused rotary embedding (see `SRC_ROPE`): `x` of shape `dims` = `[n0, n1,
+/// T, D]` read through `strides` (elements), `cos`, `sin` contiguous `[T,
+/// D]`, `y` contiguous. `backward` computes dx from dy (in `x`). One launch.
+pub fn launch_rope(x: u64, cos: u64, sin: u64, y: u64, dims: [usize; 4], strides: [i64; 4], backward: bool) -> CudaResult<()> {
+    let total = dims.iter().product::<usize>();
+    let n = to_u32(total, "rope elements")?;
+    if n == 0 {
+        return Ok(());
+    }
+    let (mut n1, mut t, mut d) = (to_u32(dims[1], "rope dim 1")?, to_u32(dims[2], "rope seq")?, to_u32(dims[3], "rope dim")?);
+    let f = get_kernel(ROPE_KERNEL)?;
+    let (mut xp, mut cp, mut sp, mut yp) = (x as *mut c_void, cos as *mut c_void, sin as *mut c_void, y as *mut c_void);
+    let (mut s0, mut s1, mut st, mut sd) = (strides[0], strides[1], strides[2], strides[3]);
+    let (mut count, mut bw) = (n, backward as u32);
+    let mut args = kernel_args!(xp, cp, sp, yp, n1, t, d, s0, s1, st, sd, count, bw);
+    let desc = || LaunchDesc {
+        sig: format!("out{dims:?} x{dims:?}{{{},{},{},{}}} tables[{},{}]", strides[0], strides[1], strides[2], strides[3], dims[2], dims[3]),
+        flags: if strides == [dims[1] as i64 * dims[2] as i64 * dims[3] as i64, dims[2] as i64 * dims[3] as i64, dims[3] as i64, 1] {
+            "contig".into()
+        } else {
+            "strided".into()
+        },
+        // read x (each element once; the partner read hits the same rows),
+        // cos and sin; write y
+        bytes: 8 * total as u64 + 8 * (dims[2] * dims[3]) as u64,
+    };
+    let name = if backward { "rope_backward" } else { "rope" };
+    cuda_launch_kernel_desc(name, desc, f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
 }
 
 /// Check whether GPU kernel launch is available.
