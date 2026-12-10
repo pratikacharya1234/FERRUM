@@ -15,6 +15,10 @@ use crate::module::Module;
 /// forward, one or two backward). Everything else (the CPU, other dtypes,
 /// non-contiguous views) composes differentiable tensor ops. Either way
 /// gradients reach the input and `weight`.
+///
+/// `FERRUM_RMSNORM_COMPOSED=1` turns the fused kernels off for the whole
+/// process: every RMSNorm composes the ops below, as before the fused
+/// kernels existed. It is read once, at the first forward.
 #[derive(Debug, Clone)]
 pub struct RMSNorm {
     /// Scale, shape `[dim]`, initialized to ones.
@@ -35,6 +39,12 @@ impl RMSNorm {
     }
 }
 
+/// `FERRUM_RMSNORM_COMPOSED=1`: no fused RMSNorm kernels in this process.
+fn composed_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_RMSNORM_COMPOSED").as_deref() == Ok("1"))
+}
+
 impl Module for RMSNorm {
     fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
         vec![&mut self.weight]
@@ -46,7 +56,7 @@ impl Module for RMSNorm {
                 message: format!("RMSNorm({}) got input of shape {:?}", self.dim, input.shape()),
             });
         }
-        if input.cuda_rms_norm_supported(&self.weight) {
+        if !composed_forced() && input.cuda_rms_norm_supported(&self.weight) {
             let (y, rstd) = input.cuda_rms_norm(&self.weight, self.eps)?;
             return ferrum_core::autograd_ops::record_rms_norm(input, &self.weight, y, rstd);
         }

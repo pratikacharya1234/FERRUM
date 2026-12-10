@@ -52,8 +52,8 @@ exec > >(tee -a "$LOG") 2>&1
 
 MIN_RUST="1.83.0"
 export FERRUM_REQUIRE_GPU=1
-# Defaults only: full-FP32 matmul and a real GPU run of gpu_smoke.
-unset FERRUM_ALLOW_TF32 FERRUM_SMOKE_SELFTEST
+# Defaults only: full-FP32 matmul, fused RMSNorm and a real GPU run of gpu_smoke.
+unset FERRUM_ALLOW_TF32 FERRUM_SMOKE_SELFTEST FERRUM_RMSNORM_COMPOSED
 # gpu_smoke checks in this commit; fewer passing means some did not run.
 SMOKE_CHECKS=487
 export CARGO_TERM_COLOR=never
