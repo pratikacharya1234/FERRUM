@@ -41,6 +41,28 @@ pub fn grad_norm(params: &[Tensor]) -> Result<f64> {
     Ok(sum.sqrt())
 }
 
+/// How the norm and the clip are computed now (per tensor, composed ops):
+///
+/// ```text
+///   per CUDA gradient g:  s_i = sum(g * g)      mul (f32), sum (f32 reduce
+///                                                kernel) -> device scalar
+///   device total:         T = s_0 + s_1 + ...   add (f32), in parameter order
+///   host:                 sum = f64(T)          item(): one device-to-host
+///                                                read, a sync, every call
+///   (CPU gradients are squared and summed in f64 on the host instead)
+///   total = sqrt(sum)                           f64, on the host
+///   total not finite      -> Err, no gradient changed
+///   coef  = max_norm / (total + 1e-6)           f64, on the host
+///   coef < 1              -> every g = g * f32(coef)   mul_scalar, new tensor
+///   coef >= 1             -> gradients untouched (no launch)
+///   return total
+/// ```
+///
+/// So the host reads the norm back once per call: it is the return value
+/// (the training loop logs it) and the non-finite check needs it before any
+/// gradient changes. In the language model that is 48 mul + 48 sum + 47
+/// add launches, plus 48 mul_scalar when the step is clipped.
+///
 /// Scale every gradient by `min(1, max_norm / (total_norm + 1e-6))`, where
 /// `total_norm` is the global L2 norm over all of them, and return
 /// `total_norm` (before clipping). Same rule and epsilon as PyTorch's

@@ -176,6 +176,38 @@ impl Adam {
 }
 
 impl Optimizer for Adam {
+    /// The per-tensor (composed) update. Each line below is one f32 kernel
+    /// on CUDA (one launch per line per parameter, 16 with weight decay),
+    /// or one f32 pass on the CPU. Scalars are computed in f64 on the host
+    /// and rounded to f32 when passed to the kernel: f32(x) below.
+    /// t = step count after the increment; bc1 = 1 - beta1^t and
+    /// bc2 = 1 - beta2^t in f64 (powi). Per element, in this order:
+    ///
+    /// ```text
+    ///   (weight decay, only if weight_decay != 0)
+    ///   d  = p * f32(lr * weight_decay)        mul_scalar
+    ///   p  = p - d                             sub_inplace (sub)
+    ///   (first moment)
+    ///   m  = m * f32(beta1) + g * f32(1 - beta1)  mul_scalar, mul_scalar, add
+    ///        first update of this parameter: m = g * f32(1 - beta1)
+    ///   (second moment)
+    ///   q  = g * g                             pow(2.0): the x * x special case
+    ///   v  = v * f32(beta2) + q * f32(1 - beta2)  mul_scalar, mul_scalar, add
+    ///        first update: v = q * f32(1 - beta2)
+    ///   (bias correction, as multiplies)
+    ///   mh = m * f32(1 / bc1)                  mul_scalar
+    ///   vh = v * f32(1 / bc2)                  mul_scalar
+    ///   (update; p is the decayed p from above)
+    ///   u  = mh / (sqrt(vh) + f32(eps))        pow(0.5) = sqrtf, add_scalar, div
+    ///   p  = p - u * f32(lr)                   mul_scalar, sub_inplace
+    /// ```
+    ///
+    /// Every operation is rounded to f32 on its own (separate kernels: no
+    /// fused multiply-add); sqrt and division are IEEE round-to-nearest
+    /// (NVRTC defaults, no fast math). m and v are new tensors each step,
+    /// never written in place, so a `state()` taken earlier does not change.
+    /// The gradient g is whatever `param.grad()` holds: already scaled if
+    /// `clip_grad_norm_` clipped it (see clip.rs).
     fn step(&mut self) -> Result<()> {
         // A trainable parameter with no gradient means backward never reached it.
         // Fail instead of skipping it silently. Frozen parameters are opted out by
