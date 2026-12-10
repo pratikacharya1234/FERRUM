@@ -905,7 +905,9 @@ fn rms_ref(x: &[f32], w: &[f32], g: &[f32], len: usize) -> RmsRef {
 /// [`tol_compare`] that also accepts non-finite references: a NaN
 /// reference needs NaN, an infinite one the same infinity; every other
 /// value must be finite and within its bound.
-fn rms_compare(got: &Tensor, reference: &[f64], bound: &[f64]) -> Result<String> {
+/// `formula` is the stated bound (see [`rms_ref`]) with n and N filled in;
+/// the message repeats it with the largest finite bound value.
+fn rms_compare(got: &Tensor, reference: &[f64], bound: &[f64], formula: &str) -> Result<String> {
     let g = got.to_vec::<f32>()?;
     if g.len() != reference.len() {
         return Err(FerrumError::InternalError { message: format!("{} values, reference has {}", g.len(), reference.len()) });
@@ -937,7 +939,11 @@ fn rms_compare(got: &Tensor, reference: &[f64], bound: &[f64]) -> Result<String>
         }
     }
     let nf = if nonfinite > 0 { format!(", {nonfinite} non-finite as the reference") } else { String::new() };
-    let msg = format!("{} values, max abs err {max_abs:.2e}, max rel err {max_rel:.2e}, worst err/bound {worst:.3}{nf}", g.len());
+    let max_bound = bound.iter().filter(|b| b.is_finite()).fold(0f64, |m, b| m.max(*b));
+    let msg = format!(
+        "{} values, bound {formula} (largest {max_bound:.2e}), max abs err {max_abs:.2e}, max rel err {max_rel:.2e}, worst err/bound {worst:.3}{nf}",
+        g.len()
+    );
     if bad > 0 {
         return Err(FerrumError::InternalError { message: format!("{bad} values wrong; {msg}") });
     }
@@ -1018,18 +1024,22 @@ fn rms_f64_case_dx_rows(
         Err(p) => Err(format!("panic: {}", panic_message(&*p))),
     };
     let r = rms_ref(x, w, &det(x.len(), 99), w.len());
+    let n = w.len();
+    let fy = format!("(n + 10) u |x r w| = {} u |x r w|", n + 10);
+    let fdx = format!("(5 n + 36) u (|r w g| + |x| r^3 sum|g w x| / n) = {} u (...)", 5 * n + 36);
+    let fdw = format!("(n + 2 N + 10) u sum|g x r| = {} u sum|g x r|", n + 2 * rows + 10);
     for (k, what) in ["y", "dx", "dw"].iter().enumerate() {
         h.check_ok(&format!("{label}: {what} vs f64"), || {
             let t = run.as_ref().map_err(|e| FerrumError::InternalError { message: e.clone() })?;
             match k {
-                0 => rms_compare(&t.0, &r.y, &r.by),
+                0 => rms_compare(&t.0, &r.y, &r.by, &fy),
                 1 if dx_rows < rows => {
-                    let n = dx_rows * w.len();
-                    let part = t.1.flatten()?.narrow(0, 0, n)?;
-                    Ok(format!("{}; {note}", rms_compare(&part, &r.dx[..n], &r.bdx[..n])?))
+                    let m = dx_rows * n;
+                    let part = t.1.flatten()?.narrow(0, 0, m)?;
+                    Ok(format!("{}; {note}", rms_compare(&part, &r.dx[..m], &r.bdx[..m], &fdx)?))
                 }
-                1 => rms_compare(&t.1, &r.dx, &r.bdx),
-                _ => rms_compare(&t.2, &r.dw, &r.bdw),
+                1 => rms_compare(&t.1, &r.dx, &r.bdx, &fdx),
+                _ => rms_compare(&t.2, &r.dw, &r.bdw, &fdw),
             }
         });
     }
