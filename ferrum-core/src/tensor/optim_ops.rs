@@ -6,7 +6,6 @@
 use crate::gpu::MtAdamwScalars;
 use crate::{DType, Device, FerrumError, Result, Tensor};
 
-
 impl Tensor {
     /// Whether the multi-tensor kernels take these tensors: the crate is
     /// built with `cuda`, and every tensor is F32, contiguous and on the
@@ -26,9 +25,8 @@ impl Tensor {
     /// device tensor `[scale, clipped]` (F32) for [`Self::cuda_multi_adamw`]:
     /// `coef = max_norm / (norm + 1e-6)` in f64, `scale = f32(coef)` and
     /// `clipped = 1` when `coef < 1`, else `[1, 0]` (also when the norm is
-    /// not finite). `cache` keeps the pointer table between calls; it is
-    /// uploaded again only when a gradient's pointer or size changed.
-    pub fn cuda_multi_grad_norm(grads: &[&Tensor], max_norm: Option<f64>, cache: &mut Option<MtTable>) -> Result<(f64, Option<Tensor>)> {
+    /// not finite).
+    pub fn cuda_multi_grad_norm(grads: &[&Tensor], max_norm: Option<f64>) -> Result<(f64, Option<Tensor>)> {
         #[cfg(feature = "cuda")]
         {
             if !Self::cuda_multi_tensor_supported(grads) {
@@ -42,20 +40,21 @@ impl Tensor {
                 .iter()
                 .map(|g| crate::gpu::MtEntry { g: g.cuda_elem_ptr(), n: g.numel() as u64, ..Default::default() })
                 .collect();
-            let t = MtTable::get(cache, entries, device)?;
-            let partial = Self::cuda_output([t.nchunks.max(1)], DType::F64, device);
+            let elements: u64 = entries.iter().map(|e| e.n).sum();
+            let (table, chunks_ptr_off, nchunks) = Self::cuda_mt_table(&entries, device)?;
+            let partial = Self::cuda_output([nchunks.max(1)], DType::F64, device);
             let out = Self::cuda_output([2], DType::F64, device);
             let clip = max_norm.map(|_| Self::cuda_output([2], DType::F32, device));
             backend
                 .multi_sumsq_f32(
-                    t.table.cuda_elem_ptr(),
-                    t.table.cuda_elem_ptr() + t.chunks_off,
-                    t.nchunks,
+                    table.cuda_elem_ptr(),
+                    table.cuda_elem_ptr() + chunks_ptr_off,
+                    nchunks,
                     partial.cuda_elem_ptr(),
                     out.cuda_elem_ptr(),
                     clip.as_ref().map_or(0, |c| c.cuda_elem_ptr()),
                     max_norm.unwrap_or(0.0),
-                    t.elements,
+                    elements,
                 )
                 .map_err(|e| FerrumError::InternalError { message: format!("CUDA multi_sumsq failed: {e}") })?;
             let host = out.to_vec::<f64>()?;
@@ -63,48 +62,44 @@ impl Tensor {
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (grads, max_norm, cache);
+            let _ = (grads, max_norm);
             Self::no_cuda("multi_sumsq")
         }
     }
 
-    /// One AdamW update of every `params[i]` from `grads[i]` and its
-    /// moments `m[i]`, `v[i]`, one launch, everything in place. With
-    /// `has_state[i]` false the moments are not read (the first-update
-    /// formulas) and only written. The per-element arithmetic and its order
-    /// are those of `ferrum_optim::Adam::step`, each operation rounded to
-    /// f32 on its own. With `clip` (from [`Self::cuda_multi_grad_norm`]) the
-    /// gradient is first multiplied by its scale when its flag is set. All
-    /// tensors supported, moments of their parameter's shape. The caller
-    /// makes sure no one else shares the moments' storage. `cache` keeps
-    /// the pointer table between calls; it is uploaded again only when a
-    /// pointer, size or `has_state` changed.
-    #[allow(clippy::too_many_arguments)]
+    /// One AdamW update of every `params[i]` from `grads[i]` and the
+    /// moments `m[i]`, `v[i]` (`None`: the parameter's first update), one
+    /// launch. The per-element arithmetic and its order are those of
+    /// `ferrum_optim::Adam::step`, each operation rounded to f32 on its own.
+    /// With `clip` (from [`Self::cuda_multi_grad_norm`]) the gradient is
+    /// first multiplied by its scale when its flag is set. The parameters
+    /// are updated in place; the new moments are new tensors, returned in
+    /// order (the old ones are only read). All tensors supported, moments
+    /// of their parameter's shape.
     pub fn cuda_multi_adamw(
         params: &[&Tensor],
         grads: &[&Tensor],
-        m: &[&Tensor],
-        v: &[&Tensor],
-        has_state: &[bool],
+        m: &[Option<&Tensor>],
+        v: &[Option<&Tensor>],
         scalars: MtAdamwScalars,
         clip: Option<&Tensor>,
-        cache: &mut Option<MtTable>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(Tensor, Tensor)>> {
         #[cfg(feature = "cuda")]
         {
             let n = params.len();
             let bad = |msg: String| Err(FerrumError::InvalidShape { message: format!("multi-tensor adamw: {msg}") });
-            if grads.len() != n || m.len() != n || v.len() != n || has_state.len() != n {
-                return bad(format!("{n} params, {} grads, {} m, {} v, {} flags", grads.len(), m.len(), v.len(), has_state.len()));
+            if grads.len() != n || m.len() != n || v.len() != n {
+                return bad(format!("{n} params, {} grads, {} m, {} v", grads.len(), m.len(), v.len()));
             }
-            let all: Vec<&Tensor> = params.iter().chain(grads).chain(m).chain(v).copied().collect();
+            let mut all: Vec<&Tensor> = params.iter().chain(grads.iter()).copied().collect();
+            all.extend(m.iter().chain(v.iter()).flatten().copied());
             if !Self::cuda_multi_tensor_supported(&all) {
                 return bad("tensors must be F32, contiguous and on one CUDA device".into());
             }
             for i in 0..n {
-                let shape = params[i].shape();
-                if grads[i].shape() != shape || m[i].shape() != shape || v[i].shape() != shape {
-                    return bad(format!("tensor {i}: shapes do not match"));
+                let same = |t: &Tensor| t.shape() == params[i].shape();
+                if !same(grads[i]) || !m[i].is_none_or(same) || !v[i].is_none_or(same) || m[i].is_some() != v[i].is_some() {
+                    return bad(format!("tensor {i}: shapes or moment presence do not match"));
                 }
             }
             if let Some(c) = clip {
@@ -114,100 +109,53 @@ impl Tensor {
             }
             let device = params[0].device;
             let backend = Self::gpu_backend("multi_adamw")?;
+            let out: Vec<(Tensor, Tensor)> = params
+                .iter()
+                .map(|p| {
+                    (Self::cuda_output(p.shape.clone(), DType::F32, device), Self::cuda_output(p.shape.clone(), DType::F32, device))
+                })
+                .collect();
             let entries: Vec<crate::gpu::MtEntry> = (0..n)
                 .map(|i| crate::gpu::MtEntry {
                     p: params[i].cuda_elem_ptr(),
                     g: grads[i].cuda_elem_ptr(),
-                    m_in: m[i].cuda_elem_ptr(),
-                    v_in: v[i].cuda_elem_ptr(),
-                    m_out: m[i].cuda_elem_ptr(),
-                    v_out: v[i].cuda_elem_ptr(),
+                    m_in: m[i].map_or(0, |t| t.cuda_elem_ptr()),
+                    v_in: v[i].map_or(0, |t| t.cuda_elem_ptr()),
+                    m_out: out[i].0.cuda_elem_ptr(),
+                    v_out: out[i].1.cuda_elem_ptr(),
                     n: params[i].numel() as u64,
-                    flags: has_state[i] as u64,
+                    flags: m[i].is_some() as u64,
                 })
                 .collect();
-            let t = MtTable::get(cache, entries, device)?;
+            let elements: u64 = entries.iter().map(|e| e.n).sum();
+            let (table, chunks_ptr_off, nchunks) = Self::cuda_mt_table(&entries, device)?;
             backend
                 .multi_adamw_f32(
-                    t.table.cuda_elem_ptr(),
-                    t.table.cuda_elem_ptr() + t.chunks_off,
-                    t.nchunks,
+                    table.cuda_elem_ptr(),
+                    table.cuda_elem_ptr() + chunks_ptr_off,
+                    nchunks,
                     clip.map_or(0, |c| c.cuda_elem_ptr()),
                     scalars,
-                    t.elements,
+                    elements,
                 )
-                .map_err(|e| FerrumError::InternalError { message: format!("CUDA multi_adamw failed: {e}") })
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA multi_adamw failed: {e}") })?;
+            Ok(out)
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (params, grads, m, v, has_state, scalars, clip, cache);
+            let _ = (params, grads, m, v, scalars, clip);
             Self::no_cuda("multi_adamw")
         }
     }
 
-    /// A new contiguous CUDA F32 tensor of this shape whose contents are
-    /// not set: for buffers a kernel writes in full before reading, such
-    /// as the moments [`Self::cuda_multi_adamw`] writes on a first update.
-    pub fn cuda_uninit_like(&self) -> Result<Tensor> {
-        #[cfg(feature = "cuda")]
-        {
-            if !self.device.is_cuda() || self.dtype != DType::F32 {
-                return Err(FerrumError::InvalidShape { message: format!("uninit_like: {:?} {:?}, want CUDA F32", self.device, self.dtype) });
-            }
-            Ok(Self::cuda_output(self.shape.clone(), DType::F32, self.device))
-        }
-        #[cfg(not(feature = "cuda"))]
-        Self::no_cuda("uninit_like")
-    }
-
-    /// Give this tensor storage no other tensor shares, copying the data
-    /// first when it is shared (a device-to-device copy on CUDA). Returns
-    /// whether it copied. For writing into a tensor in place without
-    /// changing what other handles to the old storage see.
-    pub fn make_storage_unique(&mut self) -> Result<bool> {
-        self.storage.make_unique()
-    }
-}
-
-/// A multi-tensor pointer table on the device (see `gpu::MtEntry`) with the
-/// entries it was built from. Callers keep one between steps and pass it
-/// back; [`MtTable::get`] uploads a new table only when the entries differ.
-/// The table's contents are a function of the entries alone, so reusing it
-/// for equal entries is always correct.
-pub struct MtTable {
-    entries: Vec<crate::gpu::MtEntry>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    table: Tensor,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    chunks_off: u64,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    nchunks: usize,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    elements: u64,
-    builds: u64,
-}
-
-impl MtTable {
-    /// How many times this cache has uploaded a table (its first build
-    /// included).
-    pub fn builds(cache: &Option<MtTable>) -> u64 {
-        cache.as_ref().map_or(0, |t| t.builds)
-    }
-
-    /// The table for `entries`: the cached one when its entries are equal,
-    /// otherwise a new upload (one host-to-device copy) stored in `cache`.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    fn get(cache: &mut Option<MtTable>, entries: Vec<crate::gpu::MtEntry>, device: Device) -> Result<&MtTable> {
-        let same = cache.as_ref().is_some_and(|t| t.entries == entries && t.table.device == device);
-        if !same {
-            let builds = Self::builds(cache) + 1;
-            let (words, nchunks) = crate::gpu::MtEntry::table_and_chunks(&entries);
-            let words: Vec<i64> = words.into_iter().map(|w| w as i64).collect();
-            let table = Tensor::from_slice(&words, [words.len()], device)?;
-            let elements = entries.iter().map(|e| e.n).sum();
-            let chunks_off = 8 * 8 * entries.len() as u64;
-            *cache = Some(MtTable { entries, table, chunks_off, nchunks, elements, builds });
-        }
-        Ok(cache.as_ref().expect("set above"))
+    /// Upload the table and chunk list of `entries` (one host-to-device
+    /// copy). Returns the device buffer, the byte offset of the chunk list
+    /// in it and the number of chunks.
+    #[cfg(feature = "cuda")]
+    fn cuda_mt_table(entries: &[crate::gpu::MtEntry], device: Device) -> Result<(Tensor, u64, usize)> {
+        let (words, nchunks) = crate::gpu::MtEntry::table_and_chunks(entries);
+        let words: Vec<i64> = words.into_iter().map(|w| w as i64).collect();
+        let table = Tensor::from_slice(&words, [words.len()], device)?;
+        Ok((table, 8 * 8 * entries.len() as u64, nchunks))
     }
 }

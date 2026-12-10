@@ -3046,98 +3046,25 @@ fn main() -> Result<()> {
         if seen == want { Ok(msg) } else { Err(opt_err(msg)) }
     });
 
-    // (vi) The pointer tables are cached between steps. Ten steps whose
-    // gradients are the same tensors (so the same pointers): expected the
-    // norm table uploaded once and the update table twice (step 1, then
-    // step 2, where the first-update flags change) on the multi-tensor
-    // path, and p, m, v bitwise as
-    // the per-tensor path. Then a gradient is freed and a new one, with
-    // other values, allocated at step 5 while a same-size buffer is held,
-    // so it lands at another address: expected one more upload of each
-    // table at that step (and none if the address happened to be the same),
-    // and the result still bitwise as the per-tensor path given the same
-    // gradients. Clip at 1e9 (never reached), weight decay 0.1.
-    h.check_ok("adamw multi: tables cached; gradient freed and reallocated", || {
-        use ferrum::optim::{AdamConfig, AdamW, Optimizer};
-        let run = |multi: bool| -> Result<(OptRun, Vec<(u64, u64)>, bool)> {
-            let params = OPT_SIZES.iter().enumerate().map(|(i, &n)| leaf(&rnd(n, 1000 + i as u64), &[n], gpu)).collect::<Result<Vec<_>>>()?;
-            let mut grads = OPT_SIZES
-                .iter()
-                .enumerate()
-                .map(|(i, &n)| Tensor::from_slice(&opt_grad(0, i), [n], gpu))
-                .collect::<Result<Vec<_>>>()?;
-            let mut opt = AdamW::new(params.clone(), AdamConfig::new(3e-3).with_betas(0.9, 0.95).with_eps(1e-8).with_weight_decay(0.1));
-            opt.set_multi_tensor(multi);
-            let (mut builds, mut norms, mut moved, mut _pad) = (Vec::new(), Vec::new(), false, None);
-            for s in 0..10 {
-                if s == 5 {
-                    let old = grads[4].data_address();
-                    grads[4] = Tensor::from_slice(&[0f32], [1], gpu)?; // the old gradient's last handle is dropped
-                    for p in &params {
-                        p.set_grad(None);
-                    }
-                    _pad = Some(Tensor::from_slice(&vec![0f32; OPT_SIZES[4]], [OPT_SIZES[4]], gpu)?);
-                    grads[4] = Tensor::from_slice(&opt_grad(7, 4), [OPT_SIZES[4]], gpu)?;
-                    moved = grads[4].data_address() != old;
-                }
-                for (p, g) in params.iter().zip(&grads) {
-                    p.set_grad(Some(g.clone()));
-                }
-                norms.push(opt.clip_grad_norm_(1e9)?);
-                opt.step()?;
-                builds.push(opt.multi_table_builds());
-            }
-            let st = opt.state();
-            let host = |t: &Option<Tensor>| -> Result<Vec<f32>> { t.as_ref().map_or(Ok(Vec::new()), |t| t.to_vec::<f32>()) };
-            let r = OptRun {
-                p: params.iter().map(|p| p.to_vec::<f32>()).collect::<Result<_>>()?,
-                m: st.m.iter().map(host).collect::<Result<_>>()?,
-                v: st.v.iter().map(host).collect::<Result<_>>()?,
-                norms,
-                multi_launches: 0,
-            };
-            Ok((r, builds, moved))
-        };
-        let (multi, builds, moved) = run(true)?;
-        let (comp, comp_builds, _) = run(false)?;
-        let (total, differ, msg) = opt_bits(&multi, &comp, false);
-        let msg = format!("{msg}; gradient moved: {moved}; table uploads (norm, update) after steps 1-10: {builds:?}");
-        if !gpu.is_cuda() {
-            return if differ == 0 && comp_builds.iter().all(|&b| b == (0, 0)) { Ok(format!("self-test: {msg}")) } else { Err(opt_err(msg)) };
-        }
-        let want: Vec<(u64, u64)> = (0..10)
-            .map(|s| {
-                let a = (1, if s == 0 { 1 } else { 2 });
-                if s >= 5 && moved { (a.0 + 1, a.1 + 1) } else { a }
-            })
-            .collect();
-        if differ == 0 && total > 0 && builds == want && comp_builds.iter().all(|&b| b == (0, 0)) { Ok(msg) } else { Err(opt_err(format!("{msg}; want {want:?}"))) }
-    });
-
-    // (vii) Aliasing: the multi-tensor step updates the moments in place,
-    // copying first a moment whose storage is shared. A state() taken
-    // after step 5 and held to the end: expected its m and v bitwise
-    // unchanged by steps 6-10 (on both paths), the final p, m, v bitwise
-    // as the per-tensor path, and on the GPU the update table uploaded at
-    // step 1, at step 2 (the first-update flags change) and once more at
-    // step 6 (the copies moved the moments), the norm table once throughout
-    // (the gradients are the same tensors).
+    // (vi) Regression: no step writes into moments a caller still holds.
+    // A state() taken after step 5 and held to the end: expected its m and
+    // v bitwise unchanged by steps 6-10 (on both paths), and the final p,
+    // m, v bitwise as the per-tensor path.
     h.check_ok("adamw multi: a held state() is not written by later steps", || {
         use ferrum::optim::{AdamConfig, AdamW, Optimizer};
         let host = |t: &Option<Tensor>| -> Result<Vec<f32>> { t.as_ref().map_or(Ok(Vec::new()), |t| t.to_vec::<f32>()) };
-        let run = |multi: bool| -> Result<(OptRun, usize, Vec<(u64, u64)>)> {
+        let run = |multi: bool| -> Result<(OptRun, usize)> {
             let params = OPT_SIZES.iter().enumerate().map(|(i, &n)| leaf(&rnd(n, 1000 + i as u64), &[n], gpu)).collect::<Result<Vec<_>>>()?;
             let grads = OPT_SIZES.iter().enumerate().map(|(i, &n)| Tensor::from_slice(&opt_grad(0, i), [n], gpu)).collect::<Result<Vec<_>>>()?;
             let mut opt = AdamW::new(params.clone(), AdamConfig::new(3e-3).with_betas(0.9, 0.95).with_eps(1e-8).with_weight_decay(0.1));
             opt.set_multi_tensor(multi);
-            let (mut held, mut snap, mut builds) = (None, Vec::new(), Vec::new());
+            let (mut held, mut snap) = (None, Vec::new());
             for s in 0..10 {
                 for (p, g) in params.iter().zip(&grads) {
                     p.set_grad(Some(g.clone()));
                 }
                 opt.clip_grad_norm_(1e9)?;
                 opt.step()?;
-                builds.push(opt.multi_table_builds());
                 if s == 4 {
                     let st = opt.state();
                     snap = st.m.iter().chain(&st.v).map(host).collect::<Result<Vec<_>>>()?;
@@ -3155,18 +3082,15 @@ fn main() -> Result<()> {
                 norms: Vec::new(),
                 multi_launches: 0,
             };
-            Ok((r, changed, builds))
+            Ok((r, changed))
         };
-        let (multi, changed_m, builds) = run(true)?;
-        let (comp, changed_c, _) = run(false)?;
+        let (multi, changed_m) = run(true)?;
+        let (comp, changed_c) = run(false)?;
         let (total, differ, msg) = opt_bits(&multi, &comp, false);
-        let msg = format!("{msg}; held state values changed: multi {changed_m}, per-tensor {changed_c}; table uploads (norm, update) after steps 1-10: {builds:?}");
+        let msg = format!("{msg}; held state values changed: multi {changed_m}, per-tensor {changed_c}");
         let ok = differ == 0 && total > 0 && changed_m == 0 && changed_c == 0;
-        if !gpu.is_cuda() {
-            return if ok { Ok(format!("self-test: {msg}")) } else { Err(opt_err(msg)) };
-        }
-        let want: Vec<(u64, u64)> = (0..10).map(|s| (1, if s == 0 { 1 } else if s < 5 { 2 } else { 3 })).collect();
-        if ok && builds == want { Ok(msg) } else { Err(opt_err(format!("{msg}; want {want:?}"))) }
+        let msg = if gpu.is_cuda() { msg } else { format!("self-test: {msg}") };
+        if ok { Ok(msg) } else { Err(opt_err(msg)) }
     });
 
     // ── Module::to_device on the nn layers ──────────────────────────
