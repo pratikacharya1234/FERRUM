@@ -692,6 +692,46 @@ impl Module for CausalSelfAttention {
         let k = self.rope.apply(&self.split_heads(&self.wk.forward(x)?)?)?;
         let v = self.split_heads(&self.wv.forward(x)?)?;
 
+        // Attention scores, the composed computation. Each step is its own
+        // f32 op (on CUDA, its own launch), in this order:
+        //
+        //   raw     = q @ k^T              cuBLAS gemm_batched; a new
+        //                                  contiguous [b, heads, t, t]
+        //   scaled  = raw * scale          mul_scalar (scalar_kernel, op 2):
+        //                                  one f32 multiply per element
+        //   masked  = scaled + mask        add, mask [t, t] broadcast over
+        //                                  [b, heads] (add_row kernel): one
+        //                                  f32 add per element
+        //   weights = softmax(masked, -1)  last axis (softmax_rows_warp_kernel
+        //                                  for rows up to 1024, block kernel
+        //                                  above): per row m = max_j x[j],
+        //                                  s = sum_j exp(x[j] - m) (warp or
+        //                                  block reduction), y[j] =
+        //                                  exp(x[j] - m) / s
+        //
+        // scale = 1.0 / sqrt(head_dim), computed in f64 and passed to
+        // mul_scalar as f64, which rounds it to f32 (`scalar as f32`, on the
+        // CPU and on CUDA). For the language model, head_dim = 32: scale =
+        // 0.17677669529663687 (f64) -> 0.17677669 (f32 bits 0x3e3504f3).
+        //
+        // mask = causal_mask_on(t, device): F32 [t, t], contiguous, filled
+        // on the host on every forward and uploaded (an H2D copy, no
+        // launch): 0.0 on and below the diagonal (j <= i), -inf above. It is
+        // a new leaf that does not require grad.
+        //
+        // Backward, in reverse order (autograd): softmax_backward, on CUDA
+        // the last-axis kernel, g_m[j] = (dy[j] - dot) * y[j] with dot =
+        // sum_j dy[j] * y[j] per row and y the saved softmax output;
+        // add_backward hands g_m to `scaled` unchanged (same shape, no
+        // reduction, no launch) and computes nothing for the mask (it does
+        // not require grad); scale_backward multiplies by the same scalar,
+        // g_raw = g_m * f32(scale) (mul_scalar, its own launch). So
+        // d(raw) = mul_scalar(softmax_backward(y, dy), scale), each step
+        // rounded to f32, and the mask gets no gradient.
+        //
+        // Launches per layer on CUDA (b9 launch groups, b10 --launch-top
+        // 100, attention scope): forward mul_scalar, add_row, softmax;
+        // backward softmax_backward, mul_scalar.
         let scores = q
             .matmul(&k.transpose(-1, -2)?)?
             .mul_scalar(1.0 / (self.head_dim as f64).sqrt())?
