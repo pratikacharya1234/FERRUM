@@ -103,9 +103,21 @@ pub struct Adam {
     /// Whether `step` and `clip_grad_norm_` may use the multi-tensor
     /// kernels.
     multi_tensor: bool,
-    /// `[scale, clipped]` on the device from the last multi-tensor
-    /// `clip_grad_norm_`, for the next `step`.
-    pending_clip: Option<Tensor>,
+    /// The clip scale from the last `clip_grad_norm_`, for the next `step`.
+    pending_clip: Option<PendingClip>,
+    /// Multi-tensor pointer tables, kept between steps (rebuilt only when
+    /// a pointer, size or state flag changes): the norm's and the update's.
+    norm_table: Option<ferrum_core::tensor::MtTable>,
+    adam_table: Option<ferrum_core::tensor::MtTable>,
+}
+
+/// A clip scale waiting for the next `step`.
+enum PendingClip {
+    /// `[scale, clipped]` (F32) on the device, from the multi-tensor norm.
+    Device(Tensor),
+    /// `coef` (f64, < 1) from the per-tensor norm; applied as
+    /// `g.mul_scalar(coef)`, i.e. g * f32(coef).
+    Host(f64),
 }
 
 /// `FERRUM_OPTIM_COMPOSED=1`: no multi-tensor optimizer kernels in this
@@ -134,6 +146,8 @@ impl Adam {
             step_count: 0,
             multi_tensor: multi_tensor_default(),
             pending_clip: None,
+            norm_table: None,
+            adam_table: None,
         }
     }
 
@@ -186,47 +200,57 @@ impl Adam {
         Ok(Some(MultiBatch { idx, grads }))
     }
 
-    /// Clip the gradients of this optimizer's parameters to a global L2
-    /// norm of `max_norm` and return the norm before clipping, with the
-    /// rule of [`crate::clip_grad_norm_`] (`coef = max_norm / (norm +
-    /// 1e-6)`, applied when `coef < 1`; a non-finite norm is an error).
+    /// Compute the global L2 norm of this optimizer's gradients, return it,
+    /// and have the next `step` clip with it, by the rule of
+    /// [`crate::clip_grad_norm_`]: `coef = max_norm / (norm + 1e-6)` in f64,
+    /// applied when `coef < 1`; a non-finite norm is an error, and so is
+    /// `max_norm <= 0`.
     ///
-    /// On the multi-tensor path the norm is summed on the device (two
-    /// launches) and read back once, as `clip_grad_norm_` reads it: it is
-    /// the return value and is checked before anything changes. The
-    /// gradients themselves are not rewritten: the scale stays on the
-    /// device and the next `step` multiplies each gradient by it as it
-    /// reads it, so `param.grad()` still holds the unclipped values until
-    /// then. `zero_grad` drops a pending scale. Otherwise this is
-    /// `clip_grad_norm_(self.params(), max_norm)`.
+    /// Unlike the free function, this never rewrites a gradient, on either
+    /// path: `param.grad()` keeps the unclipped values, and `step` multiplies
+    /// each gradient by f32(coef) as it reads it, before any other operation
+    /// (the same single f32 multiply the free function does, at a different
+    /// time). Steps that are not clipped multiply by nothing. `zero_grad`,
+    /// `load_state` and `set_multi_tensor` drop a pending scale.
+    ///
+    /// The norm is read back to the host once per call on both paths: it is
+    /// the return value and is checked before anything changes. On the
+    /// multi-tensor path it is summed on the device (two launches, f32
+    /// squares added in f64) and the scale stays on the device for `step`;
+    /// on the per-tensor path it is `grad_norm` and the scale stays on the
+    /// host.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN max_norm is an error too
     pub fn clip_grad_norm_(&mut self, max_norm: f64) -> Result<f64> {
         self.pending_clip = None;
-        let Some(batch) = (if max_norm > 0.0 { self.multi_batch(false)? } else { None }) else {
-            return crate::clip::clip_grad_norm_(&self.params, max_norm);
-        };
-        let grads: Vec<&Tensor> = batch.grads.iter().collect();
-        let (norm, clip) = Tensor::cuda_multi_grad_norm(&grads, Some(max_norm))?;
-        if !norm.is_finite() {
-            return Err(ferrum_core::FerrumError::InvalidShape { message: format!("clip_grad_norm_: gradient norm is {norm}") });
+        if !(max_norm > 0.0) {
+            return Err(ferrum_core::FerrumError::InvalidShape { message: format!("clip_grad_norm_: max_norm must be > 0, got {max_norm}") });
         }
-        self.pending_clip = clip;
+        let norm_err = |norm: f64| ferrum_core::FerrumError::InvalidShape { message: format!("clip_grad_norm_: gradient norm is {norm}") };
+        if let Some(batch) = self.multi_batch(false)? {
+            let grads: Vec<&Tensor> = batch.grads.iter().collect();
+            let (norm, clip) = Tensor::cuda_multi_grad_norm(&grads, Some(max_norm), &mut self.norm_table)?;
+            if !norm.is_finite() {
+                return Err(norm_err(norm));
+            }
+            self.pending_clip = clip.map(PendingClip::Device);
+            return Ok(norm);
+        }
+        let norm = crate::clip::grad_norm(&self.params)?;
+        if !norm.is_finite() {
+            return Err(norm_err(norm));
+        }
+        let coef = max_norm / (norm + 1e-6);
+        if coef < 1.0 {
+            self.pending_clip = Some(PendingClip::Host(coef));
+        }
         Ok(norm)
     }
 
-    /// Apply a pending device clip scale to the gradients themselves, for
-    /// a `step` that cannot take the multi-tensor path.
-    fn apply_pending_clip(&mut self) -> Result<()> {
-        if let Some(c) = self.pending_clip.take() {
-            let c = c.to_vec::<f32>()?;
-            if c[1] != 0.0 {
-                for p in &self.params {
-                    if let Some(g) = p.grad() {
-                        p.set_grad(Some(g.mul_scalar(c[0] as f64)?));
-                    }
-                }
-            }
-        }
-        Ok(())
+    /// Times the multi-tensor pointer tables were uploaded so far: (norm,
+    /// update). Each is uploaded on first use and again only when a
+    /// pointer, size or state flag in it changed.
+    pub fn multi_table_builds(&self) -> (u64, u64) {
+        (ferrum_core::tensor::MtTable::builds(&self.norm_table), ferrum_core::tensor::MtTable::builds(&self.adam_table))
     }
 
     /// The parameters, in the order given to `new`.
@@ -243,8 +267,10 @@ impl Adam {
         self.step_count
     }
 
-    /// The optimizer state. `step` replaces the moment tensors with new ones and
-    /// never writes into them, so the returned state stays as it was when taken.
+    /// The optimizer state. The returned state stays as it was when taken:
+    /// the per-tensor `step` replaces the moment tensors with new ones, and
+    /// the multi-tensor `step` updates them in place only after copying any
+    /// moment whose storage is shared (as it is while this state is alive).
     pub fn state(&self) -> AdamState {
         AdamState { step: self.step_count, m: self.m.clone(), v: self.v.clone() }
     }
@@ -329,8 +355,9 @@ impl Optimizer for Adam {
     /// fused multiply-add); sqrt and division are IEEE round-to-nearest
     /// (NVRTC defaults, no fast math). m and v are new tensors each step,
     /// never written in place, so a `state()` taken earlier does not change.
-    /// The gradient g is whatever `param.grad()` holds: already scaled if
-    /// `clip_grad_norm_` clipped it (see clip.rs).
+    /// The gradient g is `param.grad()`, first multiplied by f32(coef) when
+    /// the last `Adam::clip_grad_norm_` clipped (that method never rewrites
+    /// the gradient; the free `clip_grad_norm_` does, before `step`).
     fn step(&mut self) -> Result<()> {
         // A trainable parameter with no gradient means backward never reached it.
         // Fail instead of skipping it silently. Frozen parameters are opted out by
@@ -375,22 +402,52 @@ impl Optimizer for Adam {
                 lr: lr as f32,
                 has_wd: weight_decay != 0.0,
             };
-            let clip = self.pending_clip.take();
+            let clip = match self.pending_clip.take() {
+                Some(PendingClip::Device(t)) => Some(t),
+                Some(PendingClip::Host(coef)) => {
+                    Some(Tensor::from_slice(&[coef as f32, 1.0f32], [2], self.params[batch.idx[0]].device())?)
+                }
+                None => None,
+            };
+            // Moments are updated in place: allocate them on a first update,
+            // and copy any whose storage someone else holds (a state() still
+            // alive, a load_state argument) so that holder sees no change.
+            let mut has_state = Vec::with_capacity(batch.idx.len());
+            for &i in &batch.idx {
+                has_state.push(self.m[i].is_some());
+                for slot in [&mut self.m[i], &mut self.v[i]] {
+                    match slot {
+                        Some(t) => {
+                            t.make_storage_unique()?;
+                        }
+                        None => *slot = Some(self.params[i].cuda_uninit_like()?),
+                    }
+                }
+            }
             let params: Vec<&Tensor> = batch.idx.iter().map(|&i| &self.params[i]).collect();
             let grads: Vec<&Tensor> = batch.grads.iter().collect();
-            let m: Vec<Option<&Tensor>> = batch.idx.iter().map(|&i| self.m[i].as_ref()).collect();
-            let v: Vec<Option<&Tensor>> = batch.idx.iter().map(|&i| self.v[i].as_ref()).collect();
-            let new = Tensor::cuda_multi_adamw(&params, &grads, &m, &v, scalars, clip.as_ref())?;
-            for (&i, (m, v)) in batch.idx.iter().zip(new) {
-                self.m[i] = Some(m);
-                self.v[i] = Some(v);
-            }
+            let m: Vec<&Tensor> = batch.idx.iter().map(|&i| self.m[i].as_ref().expect("set above")).collect();
+            let v: Vec<&Tensor> = batch.idx.iter().map(|&i| self.v[i].as_ref().expect("set above")).collect();
+            Tensor::cuda_multi_adamw(&params, &grads, &m, &v, &has_state, scalars, clip.as_ref(), &mut self.adam_table)?;
             return Ok(());
         }
-        self.apply_pending_clip()?;
+        // A pending clip scale as f64 coef (g.mul_scalar(coef) = g * f32(coef)).
+        let clip_coef = match self.pending_clip.take() {
+            Some(PendingClip::Host(coef)) => Some(coef),
+            Some(PendingClip::Device(t)) => {
+                let c = t.to_vec::<f32>()?;
+                (c[1] != 0.0).then_some(c[0] as f64)
+            }
+            None => None,
+        };
 
         for (i, param) in self.params.iter().enumerate() {
             if let Some(grad) = param.grad() {
+                // The clip scale from clip_grad_norm_, before anything else.
+                let grad = match clip_coef {
+                    Some(coef) => grad.mul_scalar(coef)?,
+                    None => grad,
+                };
                 // Decoupled weight decay (AdamW style)
                 if weight_decay != 0.0 {
                     let decay = param.mul_scalar(lr * weight_decay)?;
