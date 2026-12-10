@@ -98,6 +98,111 @@ impl Tensor {
         }
     }
 
+    /// Whether [`Self::cuda_attn_softmax`] takes `self` (any strides; a
+    /// strided input is copied to a contiguous one first) with this mask:
+    /// `self` F32 on CUDA, rank >= 1, not empty; the mask, if any, F32 on
+    /// the same device, contiguous, of shape `[q, len]` equal to the last
+    /// two dimensions of `self` (so rank >= 2), e.g. `[t, t]` for attention
+    /// scores `[b, heads, t, t]`. Otherwise callers compose the scale, the
+    /// mask and the softmax from primitive ops.
+    pub fn cuda_attn_softmax_supported(&self, mask: Option<&Tensor>) -> bool {
+        let s = self.shape();
+        let r = s.len();
+        cfg!(feature = "cuda")
+            && self.device.is_cuda()
+            && self.dtype == DType::F32
+            && r >= 1
+            && self.numel() > 0
+            && mask.is_none_or(|m| {
+                r >= 2 && m.device == self.device && m.dtype == DType::F32 && m.is_contiguous() && m.shape() == &s[r - 2..]
+            })
+    }
+
+    /// Fused `softmax(self * scale + mask)` over the last axis of a CUDA F32
+    /// tensor, one launch: each element is `self * f32(scale)` rounded to
+    /// f32, plus the mask element (row `i` of the `[q, len]` mask for row
+    /// `i` of every `[q, len]` slice) rounded to f32, then the last-axis
+    /// softmax of [`Self::cuda_softmax`] with its reductions in the same
+    /// order. That is the composed `mul_scalar`, `add`, `softmax` bit for
+    /// bit. `scale` is rounded to f32 as `mul_scalar` rounds it. A strided
+    /// `self` is copied to a contiguous tensor first (one more launch).
+    /// Returns a new contiguous tensor. Requires
+    /// [`Self::cuda_attn_softmax_supported`].
+    pub fn cuda_attn_softmax(&self, scale: f64, mask: Option<&Tensor>) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        {
+            let backend = self.cuda_f32_backend("attn_softmax")?;
+            if !self.cuda_attn_softmax_supported(mask) {
+                return Err(FerrumError::InvalidShape {
+                    message: format!(
+                        "attn_softmax: x {:?} {:?}, mask {:?} not supported by the fused kernel",
+                        self.shape(),
+                        self.dtype,
+                        mask.map(|m| (m.shape().to_vec(), m.dtype, m.is_contiguous()))
+                    ),
+                });
+            }
+            let shape = self.shape();
+            let len = shape[shape.len() - 1];
+            let rows = self.numel() / len;
+            let (mask_ptr, mask_rows) = match mask {
+                Some(m) => (m.cuda_elem_ptr(), m.shape()[0]),
+                None => (0, 1),
+            };
+            let x = self.contiguous()?;
+            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            // Profile only: read x, write y (the mask is small and cached).
+            crate::gpu::note_op_shape("attn_softmax", 2 * 4 * self.numel() as u64, || {
+                format!("{:?} {:?} rows={rows} row_len={len} mask={:?}", shape, self.dtype, mask.map(|m| m.shape().to_vec()))
+            });
+            backend
+                .attn_softmax_f32(x.cuda_elem_ptr(), mask_ptr, out.cuda_elem_ptr(), rows, len, mask_rows, scale as f32)
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA attn_softmax failed: {e}") })?;
+            Ok(out)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (scale, mask);
+            Self::no_cuda("attn_softmax")
+        }
+    }
+
+    /// Backward of [`Self::cuda_attn_softmax`] in one kernel, `self` the
+    /// forward output `y` and `grad` the gradient of it: `dx = ((grad -
+    /// sum(grad * y)) * y) * f32(scale)` per row of the last axis, i.e.
+    /// [`Self::cuda_softmax_backward_last_dim`] followed by `mul_scalar`,
+    /// bit for bit. `grad` is made contiguous first if it is not.
+    pub fn cuda_attn_softmax_backward(&self, grad: &Tensor, scale: f64) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        {
+            let backend = self.cuda_f32_backend("attn_softmax_backward")?;
+            grad.cuda_f32_backend("attn_softmax_backward")?;
+            if self.shape() != grad.shape() || self.shape().is_empty() || grad.device != self.device {
+                return Err(FerrumError::InvalidShape {
+                    message: format!("attn_softmax_backward: y {:?} and grad {:?}", self.shape(), grad.shape()),
+                });
+            }
+            let len = *self.shape().last().unwrap();
+            let rows = if len == 0 { 0 } else { self.numel() / len };
+            let y = self.contiguous()?;
+            let g = grad.contiguous()?;
+            let dx = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            // Profile only: read y and g, write dx.
+            crate::gpu::note_op_shape("attn_softmax_backward", 3 * 4 * self.numel() as u64, || {
+                format!("{:?} {:?} rows={rows} row_len={len}", self.shape(), self.dtype)
+            });
+            backend
+                .attn_softmax_backward_f32(y.cuda_elem_ptr(), g.cuda_elem_ptr(), dx.cuda_elem_ptr(), rows, len, scale as f32)
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA attn_softmax backward failed: {e}") })?;
+            Ok(dx)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (grad, scale);
+            Self::no_cuda("attn_softmax_backward")
+        }
+    }
+
     /// Whether [`Self::cuda_rope`] takes `self` (any strides) with these
     /// tables: all F32 on the same CUDA device, `self` of rank 2 to 4 and
     /// shape `[..., T, D]` with D even and nonzero, `cos` and `sin`
