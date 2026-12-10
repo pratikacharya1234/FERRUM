@@ -105,10 +105,6 @@ pub struct Adam {
     multi_tensor: bool,
     /// The clip scale from the last `clip_grad_norm_`, for the next `step`.
     pending_clip: Option<PendingClip>,
-    /// Multi-tensor pointer tables, kept between steps (rebuilt only when
-    /// a pointer, size or state flag changes): the norm's and the update's.
-    norm_table: Option<ferrum_core::tensor::MtTable>,
-    adam_table: Option<ferrum_core::tensor::MtTable>,
 }
 
 /// A clip scale waiting for the next `step`.
@@ -146,8 +142,6 @@ impl Adam {
             step_count: 0,
             multi_tensor: multi_tensor_default(),
             pending_clip: None,
-            norm_table: None,
-            adam_table: None,
         }
     }
 
@@ -228,7 +222,7 @@ impl Adam {
         let norm_err = |norm: f64| ferrum_core::FerrumError::InvalidShape { message: format!("clip_grad_norm_: gradient norm is {norm}") };
         if let Some(batch) = self.multi_batch(false)? {
             let grads: Vec<&Tensor> = batch.grads.iter().collect();
-            let (norm, clip) = Tensor::cuda_multi_grad_norm(&grads, Some(max_norm), &mut self.norm_table)?;
+            let (norm, clip) = Tensor::cuda_multi_grad_norm(&grads, Some(max_norm))?;
             if !norm.is_finite() {
                 return Err(norm_err(norm));
             }
@@ -246,13 +240,6 @@ impl Adam {
         Ok(norm)
     }
 
-    /// Times the multi-tensor pointer tables were uploaded so far: (norm,
-    /// update). Each is uploaded on first use and again only when a
-    /// pointer, size or state flag in it changed.
-    pub fn multi_table_builds(&self) -> (u64, u64) {
-        (ferrum_core::tensor::MtTable::builds(&self.norm_table), ferrum_core::tensor::MtTable::builds(&self.adam_table))
-    }
-
     /// The parameters, in the order given to `new`.
     pub fn params(&self) -> &[Tensor] {
         &self.params
@@ -267,10 +254,8 @@ impl Adam {
         self.step_count
     }
 
-    /// The optimizer state. The returned state stays as it was when taken:
-    /// the per-tensor `step` replaces the moment tensors with new ones, and
-    /// the multi-tensor `step` updates them in place only after copying any
-    /// moment whose storage is shared (as it is while this state is alive).
+    /// The optimizer state. `step` replaces the moment tensors with new ones and
+    /// never writes into them, so the returned state stays as it was when taken.
     pub fn state(&self) -> AdamState {
         AdamState { step: self.step_count, m: self.m.clone(), v: self.v.clone() }
     }
@@ -409,26 +394,15 @@ impl Optimizer for Adam {
                 }
                 None => None,
             };
-            // Moments are updated in place: allocate them on a first update,
-            // and copy any whose storage someone else holds (a state() still
-            // alive, a load_state argument) so that holder sees no change.
-            let mut has_state = Vec::with_capacity(batch.idx.len());
-            for &i in &batch.idx {
-                has_state.push(self.m[i].is_some());
-                for slot in [&mut self.m[i], &mut self.v[i]] {
-                    match slot {
-                        Some(t) => {
-                            t.make_storage_unique()?;
-                        }
-                        None => *slot = Some(self.params[i].cuda_uninit_like()?),
-                    }
-                }
-            }
             let params: Vec<&Tensor> = batch.idx.iter().map(|&i| &self.params[i]).collect();
             let grads: Vec<&Tensor> = batch.grads.iter().collect();
-            let m: Vec<&Tensor> = batch.idx.iter().map(|&i| self.m[i].as_ref().expect("set above")).collect();
-            let v: Vec<&Tensor> = batch.idx.iter().map(|&i| self.v[i].as_ref().expect("set above")).collect();
-            Tensor::cuda_multi_adamw(&params, &grads, &m, &v, &has_state, scalars, clip.as_ref(), &mut self.adam_table)?;
+            let m: Vec<Option<&Tensor>> = batch.idx.iter().map(|&i| self.m[i].as_ref()).collect();
+            let v: Vec<Option<&Tensor>> = batch.idx.iter().map(|&i| self.v[i].as_ref()).collect();
+            let new = Tensor::cuda_multi_adamw(&params, &grads, &m, &v, scalars, clip.as_ref())?;
+            for (&i, (m, v)) in batch.idx.iter().zip(new) {
+                self.m[i] = Some(m);
+                self.v[i] = Some(v);
+            }
             return Ok(());
         }
         // A pending clip scale as f64 coef (g.mul_scalar(coef) = g * f32(coef)).

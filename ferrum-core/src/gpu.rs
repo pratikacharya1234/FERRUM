@@ -747,7 +747,7 @@ pub const MT_THREADS: usize = 256;
 /// moments read (`m_in`, `v_in`) and written (`m_out`, `v_out`), the element
 /// count `n`, and `flags` (bit 0: m_in and v_in hold state). Pointers a
 /// kernel does not use may be 0.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct MtEntry {
     pub p: u64,
     pub g: u64,
