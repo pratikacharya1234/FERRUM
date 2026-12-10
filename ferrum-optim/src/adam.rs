@@ -83,6 +83,14 @@ pub struct AdamState {
 /// param = param - lr * m_hat / (sqrt(v_hat) + eps)
 ///
 /// Reference: Adam: A Method for Stochastic Optimization (Kingma & Ba, 2014)
+///
+/// On CUDA, when every parameter with a gradient, its gradient and its
+/// moments are F32, contiguous and on one device, `step` updates them all
+/// with one multi-tensor launch (`Tensor::cuda_multi_adamw`), the same
+/// per-element arithmetic in the same order as the per-tensor path below.
+/// Otherwise (the CPU, other dtypes, mixed devices), or with
+/// `FERRUM_OPTIM_COMPOSED=1` in the environment (read once per process) or
+/// [`Adam::set_multi_tensor`]`(false)`, it runs the per-tensor ops.
 pub struct Adam {
     params: Vec<Tensor>,
     config: AdamConfig,
@@ -92,6 +100,26 @@ pub struct Adam {
     v: Vec<Option<Tensor>>,
     /// Step counter for bias correction.
     step_count: u64,
+    /// Whether `step` and `clip_grad_norm_` may use the multi-tensor
+    /// kernels.
+    multi_tensor: bool,
+    /// `[scale, clipped]` on the device from the last multi-tensor
+    /// `clip_grad_norm_`, for the next `step`.
+    pending_clip: Option<Tensor>,
+}
+
+/// `FERRUM_OPTIM_COMPOSED=1`: no multi-tensor optimizer kernels in this
+/// process (the default for every new `Adam`).
+fn multi_tensor_default() -> bool {
+    static COMPOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*COMPOSED.get_or_init(|| std::env::var("FERRUM_OPTIM_COMPOSED").as_deref() == Ok("1"))
+}
+
+/// The parameters that get an update this step, with what the
+/// multi-tensor kernels read.
+struct MultiBatch {
+    idx: Vec<usize>,
+    grads: Vec<Tensor>,
 }
 
 impl Adam {
@@ -104,7 +132,101 @@ impl Adam {
             m: vec![None; n],
             v: vec![None; n],
             step_count: 0,
+            multi_tensor: multi_tensor_default(),
+            pending_clip: None,
         }
+    }
+
+    /// Allow (true) or forbid (false) the multi-tensor CUDA kernels. The
+    /// default is true unless `FERRUM_OPTIM_COMPOSED=1`.
+    pub fn set_multi_tensor(&mut self, on: bool) {
+        self.multi_tensor = on;
+        self.pending_clip = None;
+    }
+
+    /// Whether the multi-tensor kernels are allowed (they run only when
+    /// the tensors qualify; see the type's documentation).
+    pub fn multi_tensor(&self) -> bool {
+        self.multi_tensor
+    }
+
+    /// The parameters with a gradient and those gradients (made contiguous),
+    /// when the multi-tensor kernels can take them all, with their moments
+    /// when `with_moments`. `None`: use the per-tensor path.
+    fn multi_batch(&self, with_moments: bool) -> Result<Option<MultiBatch>> {
+        if !self.multi_tensor || !self.params.first().is_some_and(|p| p.device().is_cuda()) {
+            return Ok(None);
+        }
+        let mut idx = Vec::new();
+        let mut grads = Vec::new();
+        for (i, p) in self.params.iter().enumerate() {
+            if let Some(g) = p.grad() {
+                if g.device() != p.device() || g.shape() != p.shape() {
+                    return Ok(None);
+                }
+                idx.push(i);
+                grads.push(if g.is_contiguous() { g } else { g.contiguous()? });
+            }
+        }
+        if idx.is_empty() {
+            return Ok(None);
+        }
+        let mut all: Vec<&Tensor> = idx.iter().map(|&i| &self.params[i]).chain(grads.iter()).collect();
+        if with_moments {
+            for &i in &idx {
+                if self.m[i].is_some() != self.v[i].is_some() {
+                    return Ok(None);
+                }
+                all.extend(self.m[i].iter().chain(self.v[i].iter()));
+            }
+        }
+        if !Tensor::cuda_multi_tensor_supported(&all) {
+            return Ok(None);
+        }
+        Ok(Some(MultiBatch { idx, grads }))
+    }
+
+    /// Clip the gradients of this optimizer's parameters to a global L2
+    /// norm of `max_norm` and return the norm before clipping, with the
+    /// rule of [`crate::clip_grad_norm_`] (`coef = max_norm / (norm +
+    /// 1e-6)`, applied when `coef < 1`; a non-finite norm is an error).
+    ///
+    /// On the multi-tensor path the norm is summed on the device (two
+    /// launches) and read back once, as `clip_grad_norm_` reads it: it is
+    /// the return value and is checked before anything changes. The
+    /// gradients themselves are not rewritten: the scale stays on the
+    /// device and the next `step` multiplies each gradient by it as it
+    /// reads it, so `param.grad()` still holds the unclipped values until
+    /// then. `zero_grad` drops a pending scale. Otherwise this is
+    /// `clip_grad_norm_(self.params(), max_norm)`.
+    pub fn clip_grad_norm_(&mut self, max_norm: f64) -> Result<f64> {
+        self.pending_clip = None;
+        let Some(batch) = (if max_norm > 0.0 { self.multi_batch(false)? } else { None }) else {
+            return crate::clip::clip_grad_norm_(&self.params, max_norm);
+        };
+        let grads: Vec<&Tensor> = batch.grads.iter().collect();
+        let (norm, clip) = Tensor::cuda_multi_grad_norm(&grads, Some(max_norm))?;
+        if !norm.is_finite() {
+            return Err(ferrum_core::FerrumError::InvalidShape { message: format!("clip_grad_norm_: gradient norm is {norm}") });
+        }
+        self.pending_clip = clip;
+        Ok(norm)
+    }
+
+    /// Apply a pending device clip scale to the gradients themselves, for
+    /// a `step` that cannot take the multi-tensor path.
+    fn apply_pending_clip(&mut self) -> Result<()> {
+        if let Some(c) = self.pending_clip.take() {
+            let c = c.to_vec::<f32>()?;
+            if c[1] != 0.0 {
+                for p in &self.params {
+                    if let Some(g) = p.grad() {
+                        p.set_grad(Some(g.mul_scalar(c[0] as f64)?));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The parameters, in the order given to `new`.
@@ -169,6 +291,7 @@ impl Adam {
             }
         }
         self.step_count = state.step;
+        self.pending_clip = None;
         self.m = state.m;
         self.v = state.v;
         Ok(())
@@ -237,6 +360,35 @@ impl Optimizer for Adam {
         let bias_correction1 = 1.0 - beta1.powi(t as i32);
         let bias_correction2 = 1.0 - beta2.powi(t as i32);
 
+        if let Some(batch) = self.multi_batch(true)? {
+            // The scalars exactly as the per-tensor ops below round them:
+            // computed in f64, passed to each kernel as f32.
+            let scalars = ferrum_core::gpu::MtAdamwScalars {
+                decay: (lr * weight_decay) as f32,
+                b1: beta1 as f32,
+                omb1: (1.0 - beta1) as f32,
+                b2: beta2 as f32,
+                omb2: (1.0 - beta2) as f32,
+                ibc1: (1.0 / bias_correction1) as f32,
+                ibc2: (1.0 / bias_correction2) as f32,
+                eps: eps as f32,
+                lr: lr as f32,
+                has_wd: weight_decay != 0.0,
+            };
+            let clip = self.pending_clip.take();
+            let params: Vec<&Tensor> = batch.idx.iter().map(|&i| &self.params[i]).collect();
+            let grads: Vec<&Tensor> = batch.grads.iter().collect();
+            let m: Vec<Option<&Tensor>> = batch.idx.iter().map(|&i| self.m[i].as_ref()).collect();
+            let v: Vec<Option<&Tensor>> = batch.idx.iter().map(|&i| self.v[i].as_ref()).collect();
+            let new = Tensor::cuda_multi_adamw(&params, &grads, &m, &v, scalars, clip.as_ref())?;
+            for (&i, (m, v)) in batch.idx.iter().zip(new) {
+                self.m[i] = Some(m);
+                self.v[i] = Some(v);
+            }
+            return Ok(());
+        }
+        self.apply_pending_clip()?;
+
         for (i, param) in self.params.iter().enumerate() {
             if let Some(grad) = param.grad() {
                 // Decoupled weight decay (AdamW style)
@@ -281,6 +433,7 @@ impl Optimizer for Adam {
     }
 
     fn zero_grad(&mut self) {
+        self.pending_clip = None;
         for param in &self.params {
             param.zero_grad();
         }
