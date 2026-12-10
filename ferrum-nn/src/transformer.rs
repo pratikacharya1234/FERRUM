@@ -551,15 +551,17 @@ impl RotaryEmbedding {
     /// the language model, t = 128, d_model = 128, head_dim = 32: strides
     /// `[16384, 32, 128, 1]`), not contiguous. It is called for q and for k.
     ///
-    /// Launches per call on CUDA, from the attribution of the b9b profile at
-    /// batch 256 (5 layers, so 10 calls; launch groups inside the attention
-    /// scope): forward one `mul_nd` (`x * cos`, x strided, cos broadcast),
-    /// `heads` cuBLAS `gemm_batched` calls (`x @ rotate`: the strided x is
-    /// multiplied one head at a time, batched over `b`), one `mul_row` (`r *
-    /// sin`) and one `add_flat`; backward two elementwise products
-    /// (`dy * cos`, `dy * sin`; `mul_nd` or `mul_row` depending on the
-    /// layout of dy), one cuBLAS `gemm` (`@ rotate^T` on the contiguous
-    /// product) and one `add_flat` (the dx accumulation).
+    /// Launches per call of the composed ops on CUDA, from the b9b profile
+    /// at batch 256 (5 layers, so 10 calls; launch groups inside the
+    /// attention scope) and the gpu_smoke rope-scope check: forward one
+    /// `mul_nd` (`x * cos`, x strided, cos broadcast), several cuBLAS
+    /// `gemm_batched` calls for `x @ rotate` on the strided x (4 per call in
+    /// the language model, [256, 4, 128, 32]: one per head, batched over
+    /// the 256; 3 for a [3, 4, 5, 32] input), one `mul_row` (`r * sin`) and
+    /// one `add_flat`; backward two elementwise products (`dy * cos`, `dy *
+    /// sin`; `mul_nd` or `mul_row` depending on the layout of dy), one
+    /// cuBLAS `gemm` (`@ rotate^T` on the contiguous product) and two
+    /// `add_flat`.
     ///
     /// On CUDA, an F32 `x` of rank 2 to 4 (any strides) runs instead the
     /// fused kernels (`Tensor::cuda_rope`): one launch forward, one
