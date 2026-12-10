@@ -3182,6 +3182,135 @@ fn main() -> Result<()> {
         });
     }
 
+    // ── Fused attention softmax (perf-b11) ──────────────────────────
+    // y = softmax(x * scale + mask) over the last axis, scale = 1/sqrt(32)
+    // (the language model's), mask None or [T, T]: -inf above the
+    // diagonal, finite values in [-2, 2) on and below it. Expected, stated
+    // before running:
+    // (a) Finite inputs: ferrum_nn::attn_softmax (fused on CUDA) and
+    //     attn_softmax_composed (mul_scalar, add, softmax) give the same
+    //     bits for y and for dx (the gradient of weighted_sum(y)), every
+    //     bit including the sign of zeros: the fused kernel does the same
+    //     f32 operations in the same order (product and sum rounded on
+    //     their own, the softmax kernel's reductions, then the backward's
+    //     multiply by scale). Row lengths L = 1, 2, 5, 33, 127, 128, 129,
+    //     1000, 4097 (warp kernel up to 1024, block kernel above); no mask
+    //     on [1, L] (1 row) and [1024, L] (1024 rows); mask [L, L] on
+    //     [1, L, L] (batch dim 1, L rows) and [B, L, L] with B =
+    //     ceil(1024 / L) (at least 1024 rows; for L = 4097 that is B = 1,
+    //     run once). On the GPU the fused run makes exactly one
+    //     attn_softmax and one attn_softmax_backward launch, the composed
+    //     run none.
+    // (b) Non-finite inputs, [1, T, T] with T = 33 (warp kernel) and T =
+    //     1029 (block kernel), composed and fused compared bit for bit, NaN
+    //     encodings included (every NaN comes out of GPU arithmetic, which
+    //     returns one canonical NaN; on the CPU self-test both sides are
+    //     the same composed code). Rows: 0 fully masked (mask row all
+    //     -inf): max = -inf, x - max = NaN, so y and dx all NaN; 1: one
+    //     -inf in x at an unmasked place: that y is 0, the row finite; 2: a
+    //     NaN in x: the sum is NaN, y and dx all NaN; 3: +inf in x at an
+    //     unmasked place: max = +inf, inf - inf = NaN, y and dx all NaN; 4:
+    //     +inf in x at a masked place: inf + -inf = NaN, which the max
+    //     skips but the sum does not, so y and dx all NaN; the other rows
+    //     finite. These classes are checked as well as the bits.
+    // (c) Two fused runs on [64, 128, 128] with the mask: the same bits.
+    // (d) Non-contiguous x (a transposed view of [B, L, T]): bitwise as in
+    //     (a); the fused run makes one copy_strided (x made contiguous) and
+    //     one attn_softmax forward, one attn_softmax_backward.
+    // (e) A mask that requires grad: an error, on the fused and composed
+    //     paths. x not requiring grad: the output does not require grad
+    //     and no attn_softmax_backward runs.
+    // (f) A mask of an unsupported shape ([1, L] broadcast rows, not
+    //     [T, L]) takes the composed ops: mul_scalar, add_row, softmax, no
+    //     attn_softmax.
+    // (g) train_shakespeare's model (3 layers here), one train_step: in the
+    //     attention scope attn_softmax 3 and attn_softmax_backward 3 (one
+    //     each per layer), and mul_scalar, add_row, softmax and
+    //     softmax_backward 0 (all launches of the scope printed).
+    {
+        let scale = 1.0 / (32f64).sqrt();
+        for len in [1usize, 2, 5, 33, 127, 128, 129, 1000, 4097] {
+            h.check_ok(&format!("attn_softmax fused vs composed L={len}, no mask, [1, {len}]: y, dx bitwise"), || {
+                attn_vs_composed(&[1, len], false, scale, false, gpu)
+            });
+            h.check_ok(&format!("attn_softmax fused vs composed L={len}, no mask, [1024, {len}]: y, dx bitwise"), || {
+                attn_vs_composed(&[1024, len], false, scale, false, gpu)
+            });
+            let big = 1024usize.div_ceil(len);
+            for b in if big == 1 { vec![1] } else { vec![1, big] } {
+                h.check_ok(
+                    &format!("attn_softmax fused vs composed L={len}, mask [{len}, {len}], [{b}, {len}, {len}] ({} rows): y, dx bitwise", b * len),
+                    || attn_vs_composed(&[b, len, len], true, scale, false, gpu),
+                );
+            }
+        }
+        for t in [33usize, 1029] {
+            h.check_ok(&format!("attn_softmax fused vs composed, -inf/NaN/+inf rows and a fully masked row, [1, {t}, {t}]: bitwise, stated classes"), || {
+                attn_nonfinite(t, scale, gpu)
+            });
+        }
+        h.check_ok("attn_softmax fused [64, 128, 128] with mask: two runs bit-identical (y, dx)", || {
+            let x = rnd(64 * 128 * 128, 0xa77e);
+            let a = attn_run(&x, &[64, 128, 128], Some(&attn_mask(128)), scale, gpu, false, false)?;
+            let b = attn_run(&x, &[64, 128, 128], Some(&attn_mask(128)), scale, gpu, false, false)?;
+            let (dy, ddx) = (attn_bits(&a.y, &b.y), attn_bits(&a.dx, &b.dx));
+            let msg = format!("{} y and {} dx values, {dy} and {ddx} differ in bits", a.y.len(), a.dx.len());
+            if dy == 0 && ddx == 0 && !a.y.is_empty() { Ok(msg) } else { Err(attn_err(msg)) }
+        });
+        h.check_ok("attn_softmax fused vs composed, x a transposed (non-contiguous) view [3, 129, 129] with mask: y, dx bitwise", || {
+            attn_vs_composed(&[3, 129, 129], true, scale, true, gpu)
+        });
+        h.check_ok("attn_softmax, a mask requiring grad: an error, fused and composed", || {
+            let x = leaf(&rnd(2 * 5 * 5, 3), &[2, 5, 5], gpu)?;
+            let m = leaf(&attn_mask(5), &[5, 5], gpu)?;
+            let f = GradientTape::with_tape(|_| ferrum_nn::attn_softmax(&x, scale, Some(&m)));
+            let c = GradientTape::with_tape(|_| ferrum_nn::attn_softmax_composed(&x, scale, Some(&m)));
+            let msg = format!("fused: {:?}; composed: {:?}", f.as_ref().err().map(|e| e.to_string()), c.as_ref().err().map(|e| e.to_string()));
+            if f.is_err() && c.is_err() { Ok(msg) } else { Err(attn_err(msg)) }
+        });
+        h.check_ok("attn_softmax, x not requiring grad: output without grad, no attn_softmax_backward launch", || {
+            let x = Tensor::from_slice(&rnd(2 * 5 * 5, 4), [2, 5, 5], gpu)?;
+            let m = Tensor::from_slice(&attn_mask(5), [5, 5], gpu)?;
+            let w = leaf(&rnd(2 * 5 * 5, 5), &[2, 5, 5], gpu)?;
+            let mut out_rg = true;
+            let ev = launches_of(|| {
+                forward_backward(|| {
+                    let y = ferrum_nn::attn_softmax(&x, scale, Some(&m))?;
+                    out_rg = y.requires_grad();
+                    y.mul(&w)
+                })
+            })?;
+            let count = |op: &str| -> u64 { ev.iter().filter(|e| e.0 == op).map(|e| e.2).sum() };
+            let msg = format!(
+                "output requires grad: {out_rg}; attn_softmax {} and attn_softmax_backward {} launches; w grad present: {}",
+                count("attn_softmax"),
+                count("attn_softmax_backward"),
+                w.grad().is_some()
+            );
+            let launches_ok = !gpu.is_cuda() || (count("attn_softmax") == 1 && count("attn_softmax_backward") == 0);
+            if !out_rg && launches_ok && w.grad().is_some() { Ok(msg) } else { Err(attn_err(msg)) }
+        });
+        h.check_ok("attn_softmax, mask [1, L] (not [T, L]): composed ops (mul_scalar, add_row, softmax), no attn_softmax", || {
+            let x = Tensor::from_slice(&rnd(4 * 6 * 7, 6), [4, 6, 7], gpu)?;
+            let m = Tensor::from_slice(&rnd(7, 7), [1, 7], gpu)?;
+            let mut y = None;
+            let ev = launches_of(|| {
+                y = Some(ferrum_nn::attn_softmax(&x, scale, Some(&m))?);
+                Ok(())
+            })?;
+            let c = ferrum_nn::attn_softmax_composed(&x, scale, Some(&m))?.to_vec::<f32>()?;
+            let differ = attn_bits(&y.expect("ran").to_vec::<f32>()?, &c);
+            let count = |op: &str| -> u64 { ev.iter().filter(|e| e.0 == op).map(|e| e.2).sum() };
+            let msg = format!("launches {ev:?}; {differ} values differ from attn_softmax_composed");
+            let launches_ok = !gpu.is_cuda()
+                || (count("attn_softmax") == 0 && count("mul_scalar") == 1 && count("add_row") == 1 && count("softmax") == 1);
+            if differ == 0 && launches_ok { Ok(msg) } else { Err(attn_err(msg)) }
+        });
+        h.check_ok("attn_softmax in train_shakespeare's model (3 layers), one step: attention scope attn_softmax 3, attn_softmax_backward 3, no mul_scalar/add_row/softmax/softmax_backward", || {
+            attn_lm_scope(gpu)
+        });
+    }
+
     // ── Module::to_device on the nn layers ──────────────────────────
     for (name, m, x) in to_device_cases()? {
         h.check(&format!("to_device: {name}"), || moved_forward(m, &x, gpu));
@@ -3479,4 +3608,217 @@ fn rope_scope_launches(rope: &RotaryEmbedding, gpu: Device, composed: bool) -> R
         }
     });
     Ok(v)
+}
+
+// ── Fused attention softmax checks ──────────────────────────────────
+
+fn attn_err(m: String) -> FerrumError {
+    FerrumError::InternalError { message: m }
+}
+
+/// `[t, t]` mask: -inf above the diagonal, finite values in [-2, 2) on and
+/// below it.
+fn attn_mask(t: usize) -> Vec<f32> {
+    let v = rnd(t * t, 0x3a5c + t as u64);
+    (0..t * t).map(|i| if i % t > i / t { f32::NEG_INFINITY } else { 2.0 * v[i] }).collect()
+}
+
+/// Values differing in bits (NaN encodings count) plus any length difference.
+fn attn_bits(a: &[f32], b: &[f32]) -> usize {
+    a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count() + a.len().abs_diff(b.len())
+}
+
+struct AttnOut {
+    y: Vec<f32>,
+    dx: Vec<f32>,
+    launches: Vec<(String, String, u64)>,
+}
+
+impl AttnOut {
+    fn count(&self, op: &str) -> u64 {
+        self.launches.iter().filter(|e| e.0 == op).map(|e| e.2).sum()
+    }
+}
+
+/// One attention softmax forward and backward (`weighted_sum`) of `x`
+/// (logical `shape`, values in logical order), fused when the device allows
+/// (`composed` false) or always composed. `transposed`: the leaf is stored
+/// with the last two dims swapped and viewed through a transpose. dx in the
+/// leaf's storage order.
+fn attn_run(x: &[f32], shape: &[usize], mask: Option<&[f32]>, scale: f64, dev: Device, composed: bool, transposed: bool) -> Result<AttnOut> {
+    let r = shape.len();
+    let base = if transposed {
+        let (q, l) = (shape[r - 2], shape[r - 1]);
+        let outer = x.len() / (q * l);
+        let mut stored = vec![0f32; x.len()];
+        for o in 0..outer {
+            for i in 0..q {
+                for j in 0..l {
+                    stored[o * q * l + j * q + i] = x[o * q * l + i * l + j];
+                }
+            }
+        }
+        let mut sshape = shape.to_vec();
+        sshape.swap(r - 2, r - 1);
+        leaf(&stored, &sshape, dev)?
+    } else {
+        leaf(x, shape, dev)?
+    };
+    let m = match mask {
+        Some(m) => Some(Tensor::from_slice(m, [shape[r - 2], shape[r - 1]], dev)?),
+        None => None,
+    };
+    let mut y = None;
+    let launches = launches_of(|| {
+        y = Some(forward_backward(|| {
+            let xv = if transposed { base.transpose(-1, -2)? } else { base.clone() };
+            if composed {
+                ferrum_nn::attn_softmax_composed(&xv, scale, m.as_ref())
+            } else {
+                ferrum_nn::attn_softmax(&xv, scale, m.as_ref())
+            }
+        })?);
+        Ok(())
+    })?;
+    Ok(AttnOut {
+        y: y.expect("ran").contiguous()?.to_vec::<f32>()?,
+        dx: grad(&base, "x")?.contiguous()?.to_vec::<f32>()?,
+        launches,
+    })
+}
+
+/// Expectation (a) or (d): fused vs composed bit for bit, and the launches.
+fn attn_vs_composed(shape: &[usize], masked: bool, scale: f64, transposed: bool, gpu: Device) -> Result<String> {
+    let n: usize = shape.iter().product();
+    let x: Vec<f32> = rnd(n, 0xa110 + n as u64).iter().map(|v| 8.0 * v).collect();
+    let mask = masked.then(|| attn_mask(shape[shape.len() - 1]));
+    let f = attn_run(&x, shape, mask.as_deref(), scale, gpu, false, transposed)?;
+    let c = attn_run(&x, shape, mask.as_deref(), scale, gpu, true, transposed)?;
+    let (yd, dd) = (attn_bits(&f.y, &c.y), attn_bits(&f.dx, &c.dx));
+    let nonfinite = f.y.iter().chain(&f.dx).filter(|v| !v.is_finite()).count();
+    let msg = format!(
+        "y {} values: {yd} differ; dx {} values: {dd} differ; {nonfinite} non-finite; fused run: attn_softmax {} attn_softmax_backward {} copy_strided {}; composed run: attn_softmax {} softmax {}",
+        f.y.len(),
+        f.dx.len(),
+        f.count("attn_softmax"),
+        f.count("attn_softmax_backward"),
+        f.count("copy_strided"),
+        c.count("attn_softmax"),
+        c.count("softmax")
+    );
+    let launches_ok = !gpu.is_cuda()
+        || (f.count("attn_softmax") == 1
+            && f.count("attn_softmax_backward") == 1
+            && f.count("softmax") == 0
+            && f.count("mul_scalar") == 0
+            && c.count("attn_softmax") == 0
+            && c.count("softmax") == 1
+            && (!transposed || f.count("copy_strided") >= 1));
+    let msg = if gpu.is_cuda() { msg } else { format!("self-test: {msg}") };
+    if yd == 0 && dd == 0 && nonfinite == 0 && !f.y.is_empty() && launches_ok { Ok(msg) } else { Err(attn_err(msg)) }
+}
+
+/// Expectation (b): the special rows of `[1, t, t]`, fused vs composed.
+fn attn_nonfinite(t: usize, scale: f64, gpu: Device) -> Result<String> {
+    let mut x: Vec<f32> = rnd(t * t, 0xbad + t as u64).iter().map(|v| 8.0 * v).collect();
+    let mut mask = attn_mask(t);
+    // Row 0 fully masked.
+    for j in 0..t {
+        mask[j] = f32::NEG_INFINITY;
+    }
+    // Row r's unmasked places are j <= r; put the specials there (or above).
+    x[t] = f32::NEG_INFINITY; // row 1, j 0 (unmasked)
+    x[2 * t + 1] = f32::NAN; // row 2, j 1
+    x[3 * t + 2] = f32::INFINITY; // row 3, j 2 (unmasked)
+    x[4 * t + 4 + 1] = f32::INFINITY; // row 4, j 5 (masked)
+    let f = attn_run(&x, &[1, t, t], Some(&mask), scale, gpu, false, false)?;
+    let c = attn_run(&x, &[1, t, t], Some(&mask), scale, gpu, true, false)?;
+    let (yd, dd) = (attn_bits(&f.y, &c.y), attn_bits(&f.dx, &c.dx));
+    // Stated classes: rows 0, 2, 3, 4 all NaN in y and dx; the rest finite;
+    // y = 0 exactly at row 1, j 0.
+    let row = |v: &[f32], r: usize| v[r * t..(r + 1) * t].to_vec();
+    let mut class_bad = Vec::new();
+    for (name, v) in [("y", &f.y), ("dx", &f.dx)] {
+        for r in 0..t {
+            let want_nan = [0, 2, 3, 4].contains(&r);
+            let ok = if want_nan { row(v, r).iter().all(|e| e.is_nan()) } else { row(v, r).iter().all(|e| e.is_finite()) };
+            if !ok {
+                class_bad.push(format!("{name} row {r}"));
+            }
+        }
+    }
+    if f.y[t] != 0.0 {
+        class_bad.push(format!("y[1][0] = {} (want 0)", f.y[t]));
+    }
+    let nan_bits: std::collections::BTreeSet<u32> = f.y.iter().chain(&f.dx).chain(&c.y).chain(&c.dx).filter(|v| v.is_nan()).map(|v| v.to_bits()).collect();
+    let msg = format!(
+        "y {} values: {yd} differ in bits; dx {} values: {dd} differ in bits; NaN encodings seen {:x?}; class mismatches {class_bad:?}; fused attn_softmax {} attn_softmax_backward {}",
+        f.y.len(),
+        f.dx.len(),
+        nan_bits,
+        f.count("attn_softmax"),
+        f.count("attn_softmax_backward")
+    );
+    let launches_ok = !gpu.is_cuda() || (f.count("attn_softmax") == 1 && f.count("attn_softmax_backward") == 1);
+    if yd == 0 && dd == 0 && class_bad.is_empty() && launches_ok { Ok(msg) } else { Err(attn_err(msg)) }
+}
+
+/// Expectation (g): one train_step of the language model with 3 layers,
+/// launches attributed to the attention scope.
+fn attn_lm_scope(gpu: Device) -> Result<String> {
+    use ferrum::core::gpu as g;
+    use ferrum::data::text::{split_by_position, CharTokenizer, Tokenizer};
+    use ferrum_examples::lm::{LmConfig, Trainer};
+    if !gpu.is_cuda() {
+        return Ok("self-test: no GPU launches to count".into());
+    }
+    let text = smoke_text();
+    let tok = CharTokenizer::from_text(&text);
+    let ids = tok.encode(&text)?;
+    let (train, _) = split_by_position(&ids, 0.9);
+    let layers = 3;
+    let cfg = LmConfig {
+        vocab: tok.vocab_size(),
+        d_model: 32,
+        n_layers: layers,
+        n_heads: 2,
+        hidden: 64,
+        seq_len: 32,
+        batch: 4,
+        lr: 3e-3,
+        min_lr: 3e-4,
+        warmup_steps: 5,
+        total_steps: 20,
+        weight_decay: 0.1,
+        beta1: 0.9,
+        beta2: 0.95,
+        grad_clip: 1.0,
+        init_seed: 1,
+        data_seed: 2,
+    };
+    let mut t = Trainer::new_on(cfg, train, gpu)?;
+    g::reset_op_stats();
+    g::set_op_attribution(true);
+    let r = t.train_step();
+    g::set_op_attribution(false);
+    r?;
+    let mut v: Vec<(String, String, u64)> = g::launch_stats()
+        .iter()
+        .filter(|(k, _)| k.layer == "attention" && matches!(k.event, g::GpuEvent::Launch | g::GpuEvent::Cublas))
+        .map(|(k, c)| (format!("{:?}", k.event), k.op.to_string(), c.count))
+        .collect();
+    v.sort();
+    v.dedup_by(|a, b| {
+        if a.0 == b.0 && a.1 == b.1 {
+            b.2 += a.2;
+            true
+        } else {
+            false
+        }
+    });
+    let count = |op: &str| -> u64 { v.iter().filter(|e| e.0 == "Launch" && e.1 == op).map(|e| e.2).sum() };
+    let banned: u64 = ["mul_scalar", "add_row", "softmax", "softmax_backward"].iter().map(|op| count(op)).sum();
+    let msg = format!("attention scope: {v:?}");
+    let l = layers as u64;
+    if count("attn_softmax") == l && count("attn_softmax_backward") == l && banned == 0 { Ok(msg) } else { Err(attn_err(msg)) }
 }
