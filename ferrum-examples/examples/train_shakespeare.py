@@ -11,7 +11,8 @@ printed is the same `RESULT ...` summary as the Rust example's.
 
 Numerics are pinned, not left to PyTorch's defaults (`apply_settings`):
 float32 throughout, matmuls in full FP32 (`set_float32_matmul_precision
-("highest")`, `allow_tf32 = False`; TF32 off, like FERRUM's default), no
+("highest")`, `allow_tf32 = False`; TF32 off, like FERRUM's default, unless
+`--allow-tf32`, the counterpart of FERRUM_ALLOW_TF32=1), no
 autocast, eager mode (no `torch.compile`). Attention is
 `F.scaled_dot_product_attention`, which picks its own kernel among the
 enabled backends; AdamW uses PyTorch's default implementation
@@ -187,13 +188,16 @@ def sample(p, a, chars, prompt_ids, n, temperature, seed):
     return "".join(chars[i] for i in ids[len(prompt_ids) :])
 
 
-def apply_settings():
+def apply_settings(allow_tf32=False):
     """Pin the numerics the comparison with FERRUM depends on, instead of
     relying on PyTorch's defaults: float32 matmuls in full FP32 (no TF32,
     like FERRUM's default), no TF32 in cuDNN, eager mode (torch.compile is
-    never called), and AdamW with PyTorch's default implementation."""
-    torch.set_float32_matmul_precision("highest")
-    torch.backends.cuda.matmul.allow_tf32 = False
+    never called), and AdamW with PyTorch's default implementation.
+    `allow_tf32` (--allow-tf32, to match FERRUM_ALLOW_TF32=1) lets the CUDA
+    matmuls use TF32 instead: precision "high" and cuda.matmul.allow_tf32;
+    cuDNN stays off (the model runs no convolutions)."""
+    torch.set_float32_matmul_precision("high" if allow_tf32 else "highest")
+    torch.backends.cuda.matmul.allow_tf32 = allow_tf32
     torch.backends.cudnn.allow_tf32 = False
 
 
@@ -234,8 +238,10 @@ def main():
     ap.add_argument("--sample-len", type=int, default=500)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", default="cpu", help="cpu, cuda or cuda:N")
+    ap.add_argument("--allow-tf32", action="store_true",
+                    help="TF32 CUDA matmuls (FERRUM_ALLOW_TF32=1's counterpart); default full FP32")
     a = ap.parse_args()
-    apply_settings()
+    apply_settings(a.allow_tf32)
     if a.print_settings:
         print(settings_line())
         return
