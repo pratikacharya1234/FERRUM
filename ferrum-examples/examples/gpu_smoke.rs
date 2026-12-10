@@ -31,6 +31,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use ferrum::prelude::*;
 use ferrum_autograd::tape::GradientTape;
 use ferrum_nn::Module;
+use ferrum_nn::RotaryEmbedding;
 
 const TOL: f32 = 1e-3;
 
@@ -3093,6 +3094,94 @@ fn main() -> Result<()> {
         if ok { Ok(msg) } else { Err(opt_err(msg)) }
     });
 
+    // ── Fused RoPE (perf-b10) ───────────────────────────────────────
+    // Expected, stated before running:
+    // (a) Finite inputs: RotaryEmbedding::apply (fused on CUDA) and
+    //     apply_composed give the same bits for y and for dx (the gradient
+    //     of weighted_sum(y)), on every shape and layout below. The one
+    //     allowed difference is the sign of a zero: the composed matmul sums
+    //     +-0 terms, so a zero is compared equal to a zero of either sign
+    //     (such pairs are counted and printed). On the GPU the fused run
+    //     must make exactly one rope and one rope_backward launch.
+    // (b) Two fused runs: the same bits, zeros included.
+    // (c) inf/NaN in x (forward) or in dy (backward, the kernel called
+    //     directly): the fused result is compared with an f64 evaluation of
+    //     the same formula from the same f32 inputs and tables. Expected:
+    //     non-finite exactly where the f64 result is, with the same class
+    //     (NaN, +inf, -inf); finite values within 2^-23 * (|x*c| + |r*s|)
+    //     + 2^-148 of it (two rounded products and a rounded sum). The
+    //     composed path is not compared: its matmul turns inf * 0 into NaN
+    //     over the whole row, so it has more NaN (its count is printed).
+    // (d) x not requiring grad: the output does not require grad and no
+    //     rope_backward runs. (e) Under a "rope" layer scope around apply:
+    //     launches rope 1 and rope_backward 1, and no cuBLAS call, mul_nd,
+    //     mul_row or add_flat in that scope (the composed launches printed).
+    {
+        let rope = RotaryEmbedding::new(32, 10000.0)?;
+        for b in [1usize, 3, 256] {
+            for heads in [1usize, 4] {
+                for t in [1usize, 2, 5, 128] {
+                    let name = format!("rope fused vs composed [{b},{heads},{t},32] split_heads view: y, dx bitwise (zero sign ignored)");
+                    h.check_ok(&name, || rope_vs_composed(&rope, RopeLayout::SplitHeads, [b, heads, t, 32], gpu));
+                }
+            }
+        }
+        for (label, layout, dims) in [
+            ("contiguous", RopeLayout::Contiguous, [3usize, 4, 5, 32]),
+            ("last axis strided (transposed)", RopeLayout::LastStrided, [3, 4, 5, 32]),
+            ("offset view (narrow)", RopeLayout::Offset, [3, 4, 5, 32]),
+            ("rank 3", RopeLayout::Contiguous, [1, 4, 5, 32]),
+            ("rank 2", RopeLayout::Contiguous, [1, 1, 128, 32]),
+        ] {
+            let name = format!("rope fused vs composed {label} {dims:?}: y, dx bitwise (zero sign ignored)");
+            let rank = match label { "rank 3" => 3, "rank 2" => 2, _ => 4 };
+            h.check_ok(&name, || rope_vs_composed_rank(&rope, layout, dims, rank, gpu));
+        }
+        h.check_ok("rope fused [256,4,128,32]: two runs bit-identical (y, dx)", || {
+            let a = rope_run(&rope, RopeLayout::SplitHeads, [256, 4, 128, 32], 4, gpu, false)?;
+            let b = rope_run(&rope, RopeLayout::SplitHeads, [256, 4, 128, 32], 4, gpu, false)?;
+            let same = |x: &[f32], y: &[f32]| x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+            let (dy, ddx) = (same(&a.y, &b.y), same(&a.dx, &b.dx));
+            let msg = format!("{} y and {} dx values, {dy} and {ddx} differ in bits", a.y.len(), a.dx.len());
+            if dy == 0 && ddx == 0 && !a.y.is_empty() { Ok(msg) } else { Err(rope_err(msg)) }
+        });
+        h.check_ok("rope fused, inf/NaN in x: forward vs f64 (same non-finite places and classes)", || {
+            rope_nonfinite(&rope, false, gpu)
+        });
+        h.check_ok("rope fused, inf/NaN in dy: backward vs f64 (same non-finite places and classes)", || {
+            rope_nonfinite(&rope, true, gpu)
+        });
+        h.check_ok("rope, x not requiring grad: output without grad, no rope_backward launch", || {
+            let x = Tensor::from_slice(&rnd(3 * 5 * 4 * 32, 31), [3, 5, 4, 32], gpu)?.permute(&[0, 2, 1, 3])?;
+            let w = leaf(&rnd(3 * 4 * 5 * 32, 32), &[3, 4, 5, 32], gpu)?;
+            let mut out_rg = true;
+            let ev = launches_of(|| {
+                forward_backward(|| {
+                    let y = rope.apply(&x)?;
+                    out_rg = y.requires_grad();
+                    y.mul(&w)
+                })
+            })?;
+            let count = |op: &str| -> u64 { ev.iter().filter(|e| e.0 == op).map(|e| e.2).sum() };
+            let msg = format!("output requires grad: {out_rg}; rope {} and rope_backward {} launches; w grad present: {}", count("rope"), count("rope_backward"), w.grad().is_some());
+            let launches_ok = !gpu.is_cuda() || (count("rope") == 1 && count("rope_backward") == 0);
+            if !out_rg && launches_ok && w.grad().is_some() { Ok(msg) } else { Err(rope_err(msg)) }
+        });
+        h.check_ok("rope fused under a rope scope: rope + rope_backward only, no cuBLAS/mul_nd/mul_row/add_flat", || {
+            if !gpu.is_cuda() {
+                return Ok("self-test: no GPU launches to count".into());
+            }
+            let fused = rope_scope_launches(&rope, gpu, false)?;
+            let composed = rope_scope_launches(&rope, gpu, true)?;
+            let banned = |l: &[(String, String, u64)]| -> u64 {
+                l.iter().filter(|(ev, op, _)| ev == "Cublas" || ["mul_nd", "mul_row", "add_flat"].contains(&op.as_str())).map(|e| e.2).sum()
+            };
+            let msg = format!("fused: {fused:?}; composed (for reference): {composed:?}");
+            let want = vec![("Launch".to_string(), "rope".to_string(), 1), ("Launch".to_string(), "rope_backward".to_string(), 1)];
+            if fused == want && banned(&fused) == 0 { Ok(msg) } else { Err(rope_err(msg)) }
+        });
+    }
+
     // ── Module::to_device on the nn layers ──────────────────────────
     for (name, m, x) in to_device_cases()? {
         h.check(&format!("to_device: {name}"), || moved_forward(m, &x, gpu));
@@ -3172,4 +3261,222 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+// ── RoPE checks ─────────────────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+enum RopeLayout {
+    /// `[b, t, h, d]` stored, viewed `[b, h, t, d]` (CausalSelfAttention).
+    SplitHeads,
+    Contiguous,
+    /// `[b, h, d, t]` stored, viewed through a transpose of the last two.
+    LastStrided,
+    /// Contiguous strides at element offset 1 (a narrowed buffer).
+    Offset,
+}
+
+fn rope_err(m: String) -> FerrumError {
+    FerrumError::InternalError { message: m }
+}
+
+/// One RoPE forward and backward (`weighted_sum`), fused when the device
+/// allows (`composed` false) or always composed. Values are logical-order
+/// `[.., t, d]` for y, storage order of the leaf for dx.
+struct RopeOut {
+    y: Vec<f32>,
+    dx: Vec<f32>,
+    rope_launches: (u64, u64),
+}
+
+fn rope_run(rope: &RotaryEmbedding, layout: RopeLayout, dims: [usize; 4], rank: usize, dev: Device, composed: bool) -> Result<RopeOut> {
+    let [b, h, t, d] = dims;
+    let n = b * h * t * d;
+    let vals = rnd(n, 0x5eed + n as u64);
+    let shape: Vec<usize> = dims[4 - rank..].to_vec();
+    // The leaf; the view of it (permute, transpose) is taken on the tape.
+    let base = match layout {
+        RopeLayout::SplitHeads => leaf(&vals, &[b, t, h, d], dev)?,
+        RopeLayout::Contiguous => leaf(&vals, &shape, dev)?,
+        RopeLayout::LastStrided => leaf(&vals, &[b, h, d, t], dev)?,
+        RopeLayout::Offset => {
+            // The view itself is the leaf (narrow has no backward).
+            let mut p = vec![0.5f32];
+            p.extend_from_slice(&vals);
+            Tensor::from_slice(&p, [p.len()], dev)?.narrow(0, 1, n)?.reshape(shape.clone())?.with_requires_grad(true)
+        }
+    };
+    let view = |base: &Tensor| -> Result<Tensor> {
+        match layout {
+            RopeLayout::SplitHeads => base.permute(&[0, 2, 1, 3]),
+            RopeLayout::LastStrided => base.transpose(2, 3),
+            RopeLayout::Contiguous | RopeLayout::Offset => Ok(base.clone()),
+        }
+    };
+    let mut y = None;
+    let ev = launches_of(|| {
+        y = Some(forward_backward(|| {
+            let x = view(&base)?;
+            if composed { rope.apply_composed(&x) } else { rope.apply(&x) }
+        })?);
+        Ok(())
+    })?;
+    let count = |op: &str| -> u64 { ev.iter().filter(|e| e.0 == op).map(|e| e.2).sum() };
+    Ok(RopeOut {
+        y: y.expect("ran").contiguous()?.to_vec::<f32>()?,
+        dx: grad(&base, "x")?.contiguous()?.to_vec::<f32>()?,
+        rope_launches: (count("rope"), count("rope_backward")),
+    })
+}
+
+/// Bits compared with +0 == -0: (differing, zero-sign-only pairs).
+fn rope_bits(a: &[f32], b: &[f32]) -> (usize, usize) {
+    let (mut differ, mut zsign) = (0, 0);
+    for (x, y) in a.iter().zip(b) {
+        if x.to_bits() != y.to_bits() {
+            if *x == 0.0 && *y == 0.0 {
+                zsign += 1;
+            } else {
+                differ += 1;
+            }
+        }
+    }
+    (differ + a.len().abs_diff(b.len()), zsign)
+}
+
+fn rope_vs_composed(rope: &RotaryEmbedding, layout: RopeLayout, dims: [usize; 4], gpu: Device) -> Result<String> {
+    rope_vs_composed_rank(rope, layout, dims, 4, gpu)
+}
+
+fn rope_vs_composed_rank(rope: &RotaryEmbedding, layout: RopeLayout, dims: [usize; 4], rank: usize, gpu: Device) -> Result<String> {
+    let f = rope_run(rope, layout, dims, rank, gpu, false)?;
+    let c = rope_run(rope, layout, dims, rank, gpu, true)?;
+    let (yd, yz) = rope_bits(&f.y, &c.y);
+    let (dd, dz) = rope_bits(&f.dx, &c.dx);
+    let msg = format!(
+        "y {} values: {yd} differ, {yz} zero-sign only; dx {} values: {dd} differ, {dz} zero-sign only; fused run: rope {} rope_backward {} launches",
+        f.y.len(),
+        f.dx.len(),
+        f.rope_launches.0,
+        f.rope_launches.1
+    );
+    let fused_ran = !gpu.is_cuda() || f.rope_launches == (1, 1);
+    let msg = if gpu.is_cuda() { msg } else { format!("self-test: {msg}") };
+    if yd == 0 && dd == 0 && !f.y.is_empty() && fused_ran { Ok(msg) } else { Err(rope_err(msg)) }
+}
+
+/// inf and NaN in the input of the fused forward (or backward) on
+/// `[3, 4, 5, 32]` (split_heads view for the forward), against f64.
+fn rope_nonfinite(rope: &RotaryEmbedding, backward: bool, gpu: Device) -> Result<String> {
+    if !gpu.is_cuda() {
+        return Ok("self-test: the fused kernel runs only on CUDA".into());
+    }
+    let (b, h, t, d) = (3usize, 4usize, 5usize, 32usize);
+    let half = d / 2;
+    // Logical [b, h, t, d] values; the specials sit at t = 0 (sin = 0, cos
+    // = 1) and t = 3, in both halves.
+    let mut v = rnd(b * h * t * d, 77);
+    let at = |bi: usize, hi: usize, ti: usize, di: usize| ((bi * h + hi) * t + ti) * d + di;
+    v[at(0, 1, 0, 3)] = f32::INFINITY;
+    v[at(1, 2, 3, 20)] = f32::NEG_INFINITY;
+    v[at(2, 3, 3, 5)] = f32::NAN;
+    let (cos, sin) = rope.cos_sin(t)?;
+    let (cv, sv) = (cos.to_vec::<f32>()?, sin.to_vec::<f32>()?);
+    let got = if backward {
+        let dy = Tensor::from_slice(&v, [b, h, t, d], gpu)?;
+        dy.cuda_rope(&cos.to_device(gpu)?, &sin.to_device(gpu)?, true)?.to_vec::<f32>()?
+    } else {
+        // stored [b, t, h, d], viewed [b, h, t, d]
+        let mut stored = vec![0f32; v.len()];
+        for bi in 0..b {
+            for hi in 0..h {
+                for ti in 0..t {
+                    for di in 0..d {
+                        stored[((bi * t + ti) * h + hi) * d + di] = v[at(bi, hi, ti, di)];
+                    }
+                }
+            }
+        }
+        let x = Tensor::from_slice(&stored, [b, t, h, d], gpu)?.permute(&[0, 2, 1, 3])?;
+        let composed = rope.apply_composed(&x)?.to_vec::<f32>()?;
+        let cn = composed.iter().filter(|x| !x.is_finite()).count();
+        let y = rope.apply(&x)?.to_vec::<f32>()?;
+        println!("     (composed forward: {cn} non-finite of {})", composed.len());
+        y
+    };
+    let (mut bad, mut nonfinite, mut worst) = (0usize, 0usize, 0f64);
+    for bi in 0..b {
+        for hi in 0..h {
+            for ti in 0..t {
+                for di in 0..d {
+                    let lo = di < half;
+                    let pd = if lo { di + half } else { di - half };
+                    let (x, xp) = (v[at(bi, hi, ti, di)] as f64, v[at(bi, hi, ti, pd)] as f64);
+                    let c = cv[ti * d + di] as f64;
+                    let (a, r) = if backward {
+                        let m = xp * sv[ti * d + pd] as f64;
+                        (x * c, if lo { m } else { -m })
+                    } else {
+                        let rr = if lo { -xp } else { xp };
+                        (x * c, rr * sv[ti * d + di] as f64)
+                    };
+                    let refv = a + r;
+                    let g = got[at(bi, hi, ti, di)] as f64;
+                    if !refv.is_finite() {
+                        nonfinite += 1;
+                        let same = (refv.is_nan() && g.is_nan()) || refv == g;
+                        if !same {
+                            bad += 1;
+                        }
+                    } else {
+                        let bound = 2f64.powi(-23) * (a.abs() + r.abs()) + 2f64.powi(-148);
+                        let e = (g - refv).abs();
+                        if !(e <= bound) {
+                            bad += 1;
+                        }
+                        if bound > 0.0 {
+                            worst = worst.max(e / bound);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let msg = format!(
+        "{} values, {nonfinite} non-finite in the f64 result, {bad} not matching (class or bound 2^-23*(|x*c|+|r*s|)+2^-148), worst err/bound {worst:.3}",
+        got.len()
+    );
+    if bad == 0 && nonfinite > 0 { Ok(msg) } else { Err(rope_err(msg)) }
+}
+
+/// Launches and cuBLAS calls attributed to a "rope" layer scope opened
+/// around `apply` (fused) or `apply_composed`, forward and backward of
+/// weighted_sum on a split_heads view [3, 4, 5, 32]: (event, op, count).
+fn rope_scope_launches(rope: &RotaryEmbedding, gpu: Device, composed: bool) -> Result<Vec<(String, String, u64)>> {
+    use ferrum::core::gpu as g;
+    let base = leaf(&rnd(3 * 5 * 4 * 32, 41), &[3, 5, 4, 32], gpu)?;
+    g::reset_op_stats();
+    g::set_op_attribution(true);
+    let r = forward_backward(|| {
+        let x = base.permute(&[0, 2, 1, 3])?;
+        let _l = g::layer_scope("rope");
+        if composed { rope.apply_composed(&x) } else { rope.apply(&x) }
+    });
+    g::set_op_attribution(false);
+    r?;
+    let mut v: Vec<(String, String, u64)> = g::launch_stats()
+        .iter()
+        .filter(|(k, _)| k.layer == "rope" && matches!(k.event, g::GpuEvent::Launch | g::GpuEvent::Cublas))
+        .map(|(k, c)| (format!("{:?}", k.event), k.op.to_string(), c.count))
+        .collect();
+    v.sort();
+    v.dedup_by(|a, b| {
+        if a.0 == b.0 && a.1 == b.1 {
+            b.2 += a.2;
+            true
+        } else {
+            false
+        }
+    });
+    Ok(v)
 }
