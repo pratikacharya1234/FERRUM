@@ -3839,6 +3839,7 @@ impl fmt::Display for Tensor {
 // ============================================================================
 
 mod nn_ops;
+mod optim_ops;
 
 #[cfg(test)]
 mod tests {
