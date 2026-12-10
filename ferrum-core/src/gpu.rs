@@ -252,6 +252,35 @@ pub trait GpuBackend: Send + Sync {
         Err("rms_norm_backward_f32 not implemented by this backend".into())
     }
 
+    /// Multi-tensor sum of squares of the `g` of every entry of the table
+    /// at `tab` (see [`MtEntry`]) over the `nchunks` chunks at `chunks`:
+    /// per-chunk f64 partials into `partial` (`nchunks` f64), then their
+    /// sum in chunk order into `out` (2 f64: sum, sqrt(sum)) and, unless
+    /// `clip` is 0, the clip scale and flag for `max_norm` (2 f32). No
+    /// atomics. A backend without it returns an error.
+    #[allow(clippy::too_many_arguments)]
+    fn multi_sumsq_f32(
+        &self,
+        tab: u64,
+        chunks: u64,
+        nchunks: usize,
+        partial: u64,
+        out: u64,
+        clip: u64,
+        max_norm: f64,
+        elements: u64,
+    ) -> Result<(), String> {
+        let _ = (tab, chunks, nchunks, partial, out, clip, max_norm, elements);
+        Err("multi_sumsq_f32 not implemented by this backend".into())
+    }
+
+    /// One AdamW update of every entry of the table (one launch); `clip`
+    /// 0 means no clip scale. A backend without it returns an error.
+    fn multi_adamw_f32(&self, tab: u64, chunks: u64, nchunks: usize, clip: u64, s: MtAdamwScalars, elements: u64) -> Result<(), String> {
+        let _ = (tab, chunks, nchunks, clip, s, elements);
+        Err("multi_adamw_f32 not implemented by this backend".into())
+    }
+
     /// `op` over `n` contiguous elements into `out`, and its local
     /// derivative into `deriv` unless `deriv` is 0.
     fn activation_f32(&self, input: u64, out: u64, deriv: u64, n: usize, op: GpuActivation) -> Result<(), String>;
@@ -706,6 +735,71 @@ pub fn backend_registered() -> bool {
     GPU_BACKEND.get().is_some()
 }
 
+/// Elements per chunk of the multi-tensor optimizer kernels: each chunk
+/// (one CUDA block of [`MT_THREADS`] threads) covers this many elements of
+/// one tensor, fewer at its end.
+pub const MT_CHUNK: usize = 4096;
+/// Threads per block of the multi-tensor optimizer kernels.
+pub const MT_THREADS: usize = 256;
+
+/// One tensor of a multi-tensor optimizer table, as the kernels read it
+/// (8 u64): device pointers of the parameter `p`, its gradient `g`, the
+/// moments read (`m_in`, `v_in`) and written (`m_out`, `v_out`), the element
+/// count `n`, and `flags` (bit 0: m_in and v_in hold state). Pointers a
+/// kernel does not use may be 0.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MtEntry {
+    pub p: u64,
+    pub g: u64,
+    pub m_in: u64,
+    pub v_in: u64,
+    pub m_out: u64,
+    pub v_out: u64,
+    pub n: u64,
+    pub flags: u64,
+}
+
+impl MtEntry {
+    /// The table as the kernels read it, followed by the chunk list (2 u64
+    /// per chunk: tensor index, first element), and the number of chunks.
+    /// Chunks run in table order, then element order; the split depends
+    /// only on the element counts.
+    pub fn table_and_chunks(entries: &[MtEntry]) -> (Vec<u64>, usize) {
+        let mut words = Vec::with_capacity(entries.len() * 8);
+        let mut chunks = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            words.extend_from_slice(&[e.p, e.g, e.m_in, e.v_in, e.m_out, e.v_out, e.n, e.flags]);
+            let mut start = 0u64;
+            while start < e.n {
+                chunks.extend_from_slice(&[i as u64, start]);
+                start += MT_CHUNK as u64;
+            }
+        }
+        let nchunks = chunks.len() / 2;
+        words.extend_from_slice(&chunks);
+        (words, nchunks)
+    }
+}
+
+/// The scalars of one AdamW update, rounded to f32 exactly as the
+/// per-tensor path rounds them (`ferrum_optim::Adam::step`): `decay` =
+/// f32(lr * weight_decay), `omb1` = f32(1 - beta1), `ibc1` = f32(1 / (1 -
+/// beta1^t)), and so on. `has_wd` false skips the decay, as the per-tensor
+/// path does when weight_decay is 0.
+#[derive(Clone, Copy, Debug)]
+pub struct MtAdamwScalars {
+    pub decay: f32,
+    pub b1: f32,
+    pub omb1: f32,
+    pub b2: f32,
+    pub omb2: f32,
+    pub ibc1: f32,
+    pub ibc2: f32,
+    pub eps: f32,
+    pub lr: f32,
+    pub has_wd: bool,
+}
+
 /// Longest RMSNorm row the fused CUDA kernels handle one warp per row;
 /// longer rows get a block per row.
 pub const RMS_NORM_WARP_MAX_LEN: usize = 1024;
@@ -729,6 +823,22 @@ pub fn rms_norm_dw_parts(rows: usize, len: usize) -> (usize, usize) {
 #[cfg(test)]
 mod attribution_tests {
     use super::*;
+
+    #[test]
+    fn mt_chunks_cover_every_element_once() {
+        let ns = [1u64, 3, 127, 128, 4096, 4097, 8192, 0, 1_000_000];
+        let entries: Vec<MtEntry> = ns.iter().map(|&n| MtEntry { n, ..Default::default() }).collect();
+        let (words, nchunks) = MtEntry::table_and_chunks(&entries);
+        assert_eq!(words.len(), 8 * ns.len() + 2 * nchunks);
+        let chunks = &words[8 * ns.len()..];
+        let mut covered = vec![0u64; ns.len()];
+        for c in chunks.chunks(2) {
+            let (t, start) = (c[0] as usize, c[1]);
+            assert_eq!(start, covered[t], "chunks of tensor {t} in order, no gap");
+            covered[t] += (ns[t] - start).min(MT_CHUNK as u64);
+        }
+        assert_eq!(covered, ns.to_vec());
+    }
 
     #[test]
     fn rms_norm_dw_parts_cover_every_row_once() {

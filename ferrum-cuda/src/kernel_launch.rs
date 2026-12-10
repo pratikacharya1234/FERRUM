@@ -54,6 +54,10 @@ const RMS_NORM_BLOCK_KERNEL: &str = "rms_norm_block_kernel";
 const RMS_NORM_BACKWARD_WARP_KERNEL: &str = "rms_norm_backward_warp_kernel";
 const RMS_NORM_BACKWARD_BLOCK_KERNEL: &str = "rms_norm_backward_block_kernel";
 const RMS_NORM_DW_KERNEL: &str = "rms_norm_dw_kernel";
+/// Multi-tensor optimizer kernels (one NVRTC source, `SRC_MULTI_TENSOR`).
+const MULTI_SUMSQ_KERNEL: &str = "multi_sumsq_kernel";
+const MULTI_SUMSQ_FINAL_KERNEL: &str = "multi_sumsq_final_kernel";
+const MULTI_ADAMW_KERNEL: &str = "multi_adamw_kernel";
 const ACTIVATION_KERNEL: &str = "activation_kernel";
 const RELU_BACKWARD_KERNEL: &str = "relu_backward_kernel";
 const EMBEDDING_KERNEL: &str = "embedding_kernel";
@@ -973,6 +977,135 @@ extern "C" __global__ void embedding_backward_kernel(
 }
 "#;
 
+/// Multi-tensor optimizer kernels over a table of tensors
+/// (`ferrum_core::gpu::MtEntry`, 8 u64 each) and a chunk list (2 u64 each:
+/// tensor index, first element). Every chunk is MT_CHUNK elements of one
+/// tensor (fewer at a tensor's end) and is one block of MT_THREADS threads.
+///
+/// multi_sumsq_kernel: per chunk, thread k adds the f64 values of the f32
+///   squares g*g of elements k, k + 256, ... in that order; the 256 sums
+///   are then added in a fixed tree (shared memory, halves each round).
+///   One f64 partial per chunk. No atomics.
+/// multi_sumsq_final_kernel: one block; the same scheme over the partials
+///   in chunk order. out[0] = sum, out[1] = sqrt(sum) (f64). With
+///   max_norm > 0 and a finite norm: coef = max_norm / (norm + 1e-6) in
+///   f64, and clip[0] = (float)coef, clip[1] = 1 when coef < 1 (otherwise
+///   clip = {1, 0}): the same f64 arithmetic as clip_grad_norm_ on the host.
+/// multi_adamw_kernel: the per-element update of Adam::step (adam.rs), the
+///   same f32 operations in the same order, each rounded on its own
+///   (__f*_rn: no contraction into fused multiply-adds). The gradient is
+///   multiplied by clip[0] first when clip is given and clip[1] != 0. m and
+///   v are read from m_in, v_in (flag bit 0: state present; otherwise the
+///   first-update formulas) and written to m_out, v_out; p in place.
+const SRC_MULTI_TENSOR: &str = r#"
+#define MT_CHUNK 4096
+#define MT_THREADS 256
+struct MtEntry {
+    unsigned long long p, g, m_in, v_in, m_out, v_out, n, flags;
+};
+
+__device__ __forceinline__ unsigned long long mt_chunk_len(const MtEntry& e, unsigned long long start) {
+    unsigned long long len = e.n - start;
+    return len > MT_CHUNK ? MT_CHUNK : len;
+}
+
+__device__ __forceinline__ double mt_block_sum(double* sh, double acc) {
+    sh[threadIdx.x] = acc;
+    __syncthreads();
+    for (unsigned int s = MT_THREADS / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) sh[threadIdx.x] = sh[threadIdx.x] + sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    return sh[0];
+}
+
+extern "C" __global__ void multi_sumsq_kernel(
+    const MtEntry* __restrict__ tab,
+    const unsigned long long* __restrict__ chunks,
+    double* __restrict__ partial
+) {
+    __shared__ double sh[MT_THREADS];
+    const MtEntry e = tab[chunks[2 * blockIdx.x]];
+    const unsigned long long start = chunks[2 * blockIdx.x + 1];
+    const unsigned long long len = mt_chunk_len(e, start);
+    const float* g = (const float*)e.g + start;
+    double acc = 0.0;
+    for (unsigned long long k = threadIdx.x; k < len; k += MT_THREADS) {
+        float x = g[k];
+        acc = acc + (double)__fmul_rn(x, x);
+    }
+    double total = mt_block_sum(sh, acc);
+    if (threadIdx.x == 0) partial[blockIdx.x] = total;
+}
+
+extern "C" __global__ void multi_sumsq_final_kernel(
+    const double* __restrict__ partial,
+    unsigned int nparts,
+    double max_norm,
+    double* __restrict__ out,
+    float* __restrict__ clip
+) {
+    __shared__ double sh[MT_THREADS];
+    double acc = 0.0;
+    for (unsigned int k = threadIdx.x; k < nparts; k += MT_THREADS) acc = acc + partial[k];
+    double sum = mt_block_sum(sh, acc);
+    if (threadIdx.x == 0) {
+        double norm = sqrt(sum);
+        out[0] = sum;
+        out[1] = norm;
+        float scale = 1.0f, clipped = 0.0f;
+        if (max_norm > 0.0 && isfinite(norm)) {
+            double coef = max_norm / (norm + 1e-6);
+            if (coef < 1.0) {
+                scale = (float)coef;
+                clipped = 1.0f;
+            }
+        }
+        if (clip) {
+            clip[0] = scale;
+            clip[1] = clipped;
+        }
+    }
+}
+
+extern "C" __global__ void multi_adamw_kernel(
+    const MtEntry* __restrict__ tab,
+    const unsigned long long* __restrict__ chunks,
+    const float* __restrict__ clip,
+    float decay, float b1, float omb1, float b2, float omb2,
+    float ibc1, float ibc2, float eps, float lr,
+    unsigned int has_wd
+) {
+    const MtEntry e = tab[chunks[2 * blockIdx.x]];
+    const unsigned long long start = chunks[2 * blockIdx.x + 1];
+    const unsigned long long len = mt_chunk_len(e, start);
+    float* p = (float*)e.p + start;
+    const float* g = (const float*)e.g + start;
+    const bool st = (e.flags & 1ull) != 0;
+    const float* mi = st ? (const float*)e.m_in + start : 0;
+    const float* vi = st ? (const float*)e.v_in + start : 0;
+    float* mo = (float*)e.m_out + start;
+    float* vo = (float*)e.v_out + start;
+    const bool clipped = clip != 0 && clip[1] != 0.0f;
+    const float scale = clip != 0 ? clip[0] : 1.0f;
+    for (unsigned long long k = threadIdx.x; k < len; k += MT_THREADS) {
+        float pk = p[k];
+        float gk = g[k];
+        if (has_wd) pk = __fsub_rn(pk, __fmul_rn(pk, decay));
+        if (clipped) gk = __fmul_rn(gk, scale);
+        float m = st ? __fadd_rn(__fmul_rn(mi[k], b1), __fmul_rn(gk, omb1)) : __fmul_rn(gk, omb1);
+        float q = __fmul_rn(gk, gk);
+        float v = st ? __fadd_rn(__fmul_rn(vi[k], b2), __fmul_rn(q, omb2)) : __fmul_rn(q, omb2);
+        mo[k] = m;
+        vo[k] = v;
+        float mh = __fmul_rn(m, ibc1);
+        float vh = __fmul_rn(v, ibc2);
+        float u = __fdiv_rn(mh, __fadd_rn(__fsqrt_rn(vh), eps));
+        p[k] = __fsub_rn(pk, __fmul_rn(u, lr));
+    }
+}
+"#;
+
 /// `out[i] = value` over `n` elements.
 const SRC_FILL: &str = r#"
 extern "C" __global__ void fill_kernel(float* __restrict__ out, float value, unsigned int n) {
@@ -1004,6 +1137,7 @@ fn kernel_source(name: &str) -> &'static str {
         | RMS_NORM_BACKWARD_WARP_KERNEL
         | RMS_NORM_BACKWARD_BLOCK_KERNEL
         | RMS_NORM_DW_KERNEL => SRC_RMS_NORM,
+        MULTI_SUMSQ_KERNEL | MULTI_SUMSQ_FINAL_KERNEL | MULTI_ADAMW_KERNEL => SRC_MULTI_TENSOR,
         ACTIVATION_KERNEL => SRC_ACTIVATION,
         RELU_BACKWARD_KERNEL => SRC_RELU_BACKWARD,
         EMBEDDING_KERNEL => SRC_EMBEDDING,
@@ -2496,4 +2630,68 @@ mod tests {
         assert!((sum - expected).abs() / expected < 1e-4,
             "expected {expected}, got {sum}");
     }
+}
+
+// ── Multi-tensor optimizer ────────────────────────────────────────────
+
+/// Sum of squares of every tensor's `g` in the table `tab_ptr` (chunk
+/// list `chunks_ptr`, `nchunks` chunks): `multi_sumsq` writes one f64
+/// partial per chunk into `partial_ptr`, then `multi_sumsq_final` adds them
+/// in chunk order into `out_ptr` (f64: sum, sqrt(sum)) and, when `clip_ptr`
+/// is not 0, the clip scale and flag for `max_norm` (2 f32). Two launches,
+/// no atomics.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_multi_sumsq(
+    tab_ptr: u64,
+    chunks_ptr: u64,
+    nchunks: usize,
+    partial_ptr: u64,
+    out_ptr: u64,
+    clip_ptr: u64,
+    max_norm: f64,
+    elements: u64,
+) -> CudaResult<()> {
+    let n = to_u32(nchunks, "multi-tensor chunks")?;
+    let threads = ferrum_core::gpu::MT_THREADS as u32;
+    if n > 0 {
+        let f = get_kernel(MULTI_SUMSQ_KERNEL)?;
+        let (mut t, mut c, mut p) = (tab_ptr as *mut c_void, chunks_ptr as *mut c_void, partial_ptr as *mut c_void);
+        let mut args = kernel_args!(t, c, p);
+        let desc = || LaunchDesc { sig: format!("{elements} elements in {n} chunks"), flags: "multi".into(), bytes: 4 * elements + 8 * n as u64 };
+        cuda_launch_kernel_desc("multi_sumsq", desc, f, (n, 1, 1), (threads, 1, 1), 0, &mut args)?;
+    }
+    let f = get_kernel(MULTI_SUMSQ_FINAL_KERNEL)?;
+    let (mut p, mut np, mut mx, mut o, mut cl) = (partial_ptr as *mut c_void, n, max_norm, out_ptr as *mut c_void, clip_ptr as *mut c_void);
+    let mut args = kernel_args!(p, np, mx, o, cl);
+    let desc = || LaunchDesc { sig: format!("{n} partials"), flags: "multi".into(), bytes: 8 * n as u64 + 24 };
+    cuda_launch_kernel_desc("multi_sumsq_final", desc, f, (1, 1, 1), (threads, 1, 1), 0, &mut args)
+}
+
+/// One AdamW update of every tensor in the table (`multi_adamw`, one
+/// launch). `clip_ptr` 0: no clip scale.
+pub fn launch_multi_adamw(
+    tab_ptr: u64,
+    chunks_ptr: u64,
+    nchunks: usize,
+    clip_ptr: u64,
+    s: ferrum_core::gpu::MtAdamwScalars,
+    elements: u64,
+) -> CudaResult<()> {
+    let n = to_u32(nchunks, "multi-tensor chunks")?;
+    if n == 0 {
+        return Ok(());
+    }
+    let f = get_kernel(MULTI_ADAMW_KERNEL)?;
+    let (mut t, mut c, mut cl) = (tab_ptr as *mut c_void, chunks_ptr as *mut c_void, clip_ptr as *mut c_void);
+    let (mut decay, mut b1, mut omb1, mut b2, mut omb2) = (s.decay, s.b1, s.omb1, s.b2, s.omb2);
+    let (mut ibc1, mut ibc2, mut eps, mut lr, mut wd) = (s.ibc1, s.ibc2, s.eps, s.lr, s.has_wd as u32);
+    let mut args = kernel_args!(t, c, cl, decay, b1, omb1, b2, omb2, ibc1, ibc2, eps, lr, wd);
+    let desc = || LaunchDesc {
+        sig: format!("{elements} elements in {n} chunks"),
+        flags: if clip_ptr != 0 { "multi,clip".into() } else { "multi".into() },
+        // read p, g, m, v; write p, m, v
+        bytes: 28 * elements,
+    };
+    let threads = ferrum_core::gpu::MT_THREADS as u32;
+    cuda_launch_kernel_desc("multi_adamw", desc, f, (n, 1, 1), (threads, 1, 1), 0, &mut args)
 }

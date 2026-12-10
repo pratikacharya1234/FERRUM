@@ -262,6 +262,33 @@ impl GpuBackend for CudaComputeBackend {
         kernel_launch::launch_softmax_backward(y, g, dx, rows, len).map_err(|e| format!("softmax_backward: {e}"))
     }
 
+    fn multi_sumsq_f32(
+        &self,
+        tab: u64,
+        chunks: u64,
+        nchunks: usize,
+        partial: u64,
+        out: u64,
+        clip: u64,
+        max_norm: f64,
+        elements: u64,
+    ) -> Result<(), String> {
+        kernel_launch::launch_multi_sumsq(tab, chunks, nchunks, partial, out, clip, max_norm, elements)
+            .map_err(|e| format!("multi_sumsq: {e}"))
+    }
+
+    fn multi_adamw_f32(
+        &self,
+        tab: u64,
+        chunks: u64,
+        nchunks: usize,
+        clip: u64,
+        s: ferrum_core::gpu::MtAdamwScalars,
+        elements: u64,
+    ) -> Result<(), String> {
+        kernel_launch::launch_multi_adamw(tab, chunks, nchunks, clip, s, elements).map_err(|e| format!("multi_adamw: {e}"))
+    }
+
     fn rms_norm_f32(&self, x: u64, w: u64, y: u64, rstd: u64, rows: usize, len: usize, eps: f32) -> Result<(), String> {
         kernel_launch::launch_rms_norm(x, w, y, rstd, rows, len, eps).map_err(|e| format!("rms_norm: {e}"))
     }
