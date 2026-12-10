@@ -1027,6 +1027,13 @@ impl Tensor {
         Ok(())
     }
 
+    /// Address of this tensor's first element (offset applied): a device
+    /// pointer on CUDA, a host pointer on the CPU. For telling whether two
+    /// tensors share memory or a buffer moved; never to be dereferenced.
+    pub fn data_address(&self) -> u64 {
+        self.storage.device_ptr() + (self.offset * self.dtype.size_of()) as u64
+    }
+
     /// Device address of this tensor's first element (offset applied).
     #[cfg(feature = "cuda")]
     fn cuda_elem_ptr(&self) -> u64 {
@@ -3840,6 +3847,7 @@ impl fmt::Display for Tensor {
 
 mod nn_ops;
 mod optim_ops;
+pub use optim_ops::MtTable;
 
 #[cfg(test)]
 mod tests {
