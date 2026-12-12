@@ -251,8 +251,9 @@ impl ComputationGraph {
 
     /// Remove `root` and every node it depends on from the graph and return
     /// them by id. An error, with the graph unchanged, when one of them is
-    /// gone because an earlier backward consumed it.
-    pub(crate) fn take_ancestors(&self, root: NodeId) -> Result<BTreeMap<NodeId, Node>> {
+    /// gone because an earlier backward consumed it. With `retain` the graph
+    /// keeps its nodes and the result holds copies that share their tensors.
+    pub(crate) fn take_ancestors(&self, root: NodeId, retain: bool) -> Result<BTreeMap<NodeId, Node>> {
         let mut nodes = self.nodes.write();
         let mut seen: BTreeMap<NodeId, ()> = BTreeMap::new();
         let mut stack = vec![root];
@@ -262,10 +263,14 @@ impl ComputationGraph {
             }
             let node = nodes.get(&id).ok_or_else(|| ferrum_core::FerrumError::AutogradError {
                 message: "backward through a graph that an earlier backward already consumed; its saved tensors \
-                          are freed. Run the forward pass again, or sum the losses and call backward once"
+                          are freed. Run the first one with GradientTape::backward_retain_graph, or sum the losses"
                     .into(),
             })?;
             stack.extend(node.inputs.iter().copied());
+        }
+        if retain {
+            drop(nodes);
+            return Ok(seen.into_keys().filter_map(|id| self.get_node(id).map(|n| (id, n))).collect());
         }
         Ok(seen.into_keys().filter_map(|id| nodes.remove(&id).map(|n| (id, n))).collect())
     }

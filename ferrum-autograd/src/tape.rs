@@ -151,7 +151,7 @@ impl GradientTape {
         }
 
         // Run backward pass
-        crate::backward::backward(output, &self.graph.lock())?;
+        crate::backward::backward(output, &self.graph.lock(), false)?;
 
         // Collect gradients for requested inputs
         let grads: Vec<Tensor> = inputs
@@ -228,7 +228,14 @@ impl GradientTape {
 
     /// Compute gradients via backward pass (internal method called from autograd_ops).
     fn backward(&self, output: &Tensor) -> Result<()> {
-        crate::backward::backward(output, &self.graph.lock())
+        crate::backward::backward(output, &self.graph.lock(), false)
+    }
+
+    /// `output.backward()` that keeps the graph, so a later backward can go
+    /// through the same nodes again (its gradients add to `.grad()`). What the
+    /// nodes saved stays in memory until the last backward or the tape's end.
+    pub fn backward_retain_graph(&self, output: &Tensor) -> Result<()> {
+        crate::backward::backward(output, &self.graph.lock(), true)
     }
 
     /// Get the current thread-local tape (if any).
