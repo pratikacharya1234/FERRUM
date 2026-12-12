@@ -404,6 +404,20 @@ impl Trainer {
         }
         let loss = loss / accum as f64;
         let _p = gpu::phase_scope("optimizer");
+        // Diagnostic (FERRUM_DUMP_GRADS=file): the first step's gradients,
+        // before clipping, as raw f32 in parameter order.
+        if self.step == 0 {
+            if let Ok(path) = std::env::var("FERRUM_DUMP_GRADS") {
+                let mut f = std::io::BufWriter::new(std::fs::File::create(path).expect("dump"));
+                for (n, p) in self.model.named_parameters() {
+                    let v = p.grad().expect("gradient").to_vec::<f32>()?;
+                    eprintln!("GRADDUMP {n} {}", v.len());
+                    for x in v {
+                        std::io::Write::write_all(&mut f, &x.to_le_bytes()).expect("dump");
+                    }
+                }
+            }
+        }
         let grad_norm = {
             let _l = gpu::layer_scope("clip_grad");
             self.opt.clip_grad_norm_(self.cfg.grad_clip)?

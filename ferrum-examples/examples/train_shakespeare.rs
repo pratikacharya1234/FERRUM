@@ -252,6 +252,12 @@ fn run() -> ferrum::core::Result<()> {
     while trainer.step < end {
         let s = trainer.train_step()?;
         losses.push(s.loss);
+        // Diagnostic: wall clock at the end of every step, to join with
+        // nvidia-smi clock samples.
+        if std::env::var("FERRUM_STEP_TIME").as_deref() == Ok("1") {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+            eprintln!("STEPTIME {} {t:.6}", s.step);
+        }
         if s.step > first + 10 {
             timed_steps += 1;
             timed_secs += tokens_per_step / s.tokens_per_sec;
