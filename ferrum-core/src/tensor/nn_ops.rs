@@ -45,7 +45,7 @@ impl Tensor {
             let outer: usize = shape[..dim].iter().product();
             let inner: usize = shape[dim + 1..].iter().product();
             let x = self.contiguous()?;
-            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
             // Profile only: what the softmax runs on, and its memory floor
             // (read x once, write y once).
             crate::gpu::note_op_shape(if log { "log_softmax" } else { "softmax" }, 2 * 4 * self.numel() as u64, || {
@@ -81,7 +81,7 @@ impl Tensor {
             let rows = if len == 0 { 0 } else { self.numel() / len };
             let y = self.contiguous()?;
             let g = grad.contiguous()?;
-            let dx = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            let dx = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
             // Profile only: read y and g, write dx.
             crate::gpu::note_op_shape("softmax_backward", 3 * 4 * self.numel() as u64, || {
                 format!("{:?} {:?} dim={} rows={rows} row_len={len} inner=1", self.shape(), self.dtype, self.shape().len() - 1)
@@ -150,7 +150,7 @@ impl Tensor {
                 None => (0, 1),
             };
             let x = self.contiguous()?;
-            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
             // Profile only: read x, write y (the mask is small and cached).
             crate::gpu::note_op_shape("attn_softmax", 2 * 4 * self.numel() as u64, || {
                 format!("{:?} {:?} rows={rows} row_len={len} mask={:?}", shape, self.dtype, mask.map(|m| m.shape().to_vec()))
@@ -186,7 +186,7 @@ impl Tensor {
             let rows = if len == 0 { 0 } else { self.numel() / len };
             let y = self.contiguous()?;
             let g = grad.contiguous()?;
-            let dx = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            let dx = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
             // Profile only: read y and g, write dx.
             crate::gpu::note_op_shape("attn_softmax_backward", 3 * 4 * self.numel() as u64, || {
                 format!("{:?} {:?} rows={rows} row_len={len}", self.shape(), self.dtype)
@@ -254,7 +254,7 @@ impl Tensor {
                 dims[pad + k] = s[k];
                 strides[pad + k] = st[k] as i64;
             }
-            let y = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            let y = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
             backend
                 .rope_f32(self.cuda_elem_ptr(), cos.cuda_elem_ptr(), sin.cuda_elem_ptr(), y.cuda_elem_ptr(), dims, strides, backward)
                 .map_err(|e| FerrumError::InternalError { message: format!("CUDA {op} failed: {e}") })?;
@@ -306,8 +306,8 @@ impl Tensor {
             }
             let len = weight.shape()[0];
             let rows = self.numel() / len;
-            let y = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
-            let rstd = Self::cuda_output([rows], DType::F32, self.device);
+            let y = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
+            let rstd = Self::cuda_output([rows], DType::F32, self.device)?;
             // Profile only: read x once, write y once.
             crate::gpu::note_op_shape("rms_norm", 2 * 4 * self.numel() as u64, || {
                 format!("{:?} {:?} rows={rows} row_len={len}", self.shape(), self.dtype)
@@ -361,12 +361,12 @@ impl Tensor {
                 return Ok((None, None));
             }
             let g = grad.contiguous()?;
-            let dx = want_dx.then(|| Self::cuda_output(self.shape.clone(), DType::F32, self.device));
+            let dx = want_dx.then(|| Self::cuda_output(self.shape.clone(), DType::F32, self.device)).transpose()?;
             let (dw, part) = if want_dw {
                 let parts = crate::gpu::rms_norm_dw_parts(rows, len).0;
                 (
-                    Some(Self::cuda_output(weight.shape.clone(), DType::F32, self.device)),
-                    Some(Self::cuda_output([parts, len], DType::F32, self.device)),
+                    Some(Self::cuda_output(weight.shape.clone(), DType::F32, self.device)?),
+                    Some(Self::cuda_output([parts, len], DType::F32, self.device)?),
                 )
             } else {
                 (None, None)
@@ -401,8 +401,8 @@ impl Tensor {
         {
             let backend = self.cuda_f32_backend("activation")?;
             let x = self.contiguous()?;
-            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
-            let deriv = with_derivative.then(|| Self::cuda_output(self.shape.clone(), DType::F32, self.device));
+            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
+            let deriv = with_derivative.then(|| Self::cuda_output(self.shape.clone(), DType::F32, self.device)).transpose()?;
             backend
                 .activation_f32(
                     x.cuda_elem_ptr(),
@@ -444,7 +444,7 @@ impl Tensor {
                     });
                 }
                 let (x, g) = (self.contiguous()?, grad.contiguous()?);
-                let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+                let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
                 backend
                     .relu_backward_f32(x.cuda_elem_ptr(), g.cuda_elem_ptr(), out.cuda_elem_ptr(), self.numel())
                     .map_err(|e| FerrumError::InternalError { message: format!("CUDA relu_backward failed: {e}") })?;
@@ -485,7 +485,7 @@ impl Tensor {
             let mut out_shape = indices.shape().to_vec();
             out_shape.push(dim);
             let w = weight.contiguous()?;
-            let out = Self::cuda_output(out_shape, DType::F32, weight.device);
+            let out = Self::cuda_output(out_shape, DType::F32, weight.device)?;
             let status = if check_bounds { Some(Tensor::zeros([1], DType::I32, weight.device)) } else { None };
             backend
                 .embedding_f32(
@@ -541,7 +541,7 @@ impl Tensor {
                 });
             }
             let (g, idx) = (grad.contiguous()?, indices.contiguous()?);
-            let out = Self::cuda_output([num, dim], DType::F32, grad.device);
+            let out = Self::cuda_output([num, dim], DType::F32, grad.device)?;
             backend
                 .embedding_backward_f32(g.cuda_elem_ptr(), idx.cuda_elem_ptr(), out.cuda_elem_ptr(), rows, num, dim, padding)
                 .map_err(|e| FerrumError::InternalError { message: format!("CUDA embedding_backward failed: {e}") })?;

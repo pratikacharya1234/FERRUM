@@ -36,7 +36,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ferrum::core::Device;
+use ferrum::core::{Device, FerrumError};
 use ferrum::data::text::{split_by_position, CharTokenizer, Tokenizer};
 use ferrum_examples::lm::{metrics_eval_line, metrics_step_line, sample, LmConfig, Trainer};
 
@@ -144,6 +144,16 @@ fn parse_args() -> Args {
 }
 
 fn main() -> ferrum::core::Result<()> {
+    match run() {
+        Err(e @ FerrumError::OutOfMemory { .. }) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+        r => r,
+    }
+}
+
+fn run() -> ferrum::core::Result<()> {
     let a = parse_args();
     init_device(a.device);
     let text = std::fs::read_to_string(&a.data).expect("read --data");

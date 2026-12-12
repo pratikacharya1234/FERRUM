@@ -44,9 +44,9 @@ impl Tensor {
                 .collect();
             let elements: u64 = entries.iter().map(|e| e.n).sum();
             let (table, chunks_ptr_off, nchunks) = Self::cuda_mt_table(&entries, device)?;
-            let partial = Self::cuda_output([nchunks.max(1)], DType::F64, device);
-            let out = Self::cuda_output([2], DType::F64, device);
-            let clip = max_norm.map(|_| Self::cuda_output([2], DType::F32, device));
+            let partial = Self::cuda_output([nchunks.max(1)], DType::F64, device)?;
+            let out = Self::cuda_output([2], DType::F64, device)?;
+            let clip = max_norm.map(|_| Self::cuda_output([2], DType::F32, device)).transpose()?;
             backend
                 .multi_sumsq_f32(
                     table.cuda_elem_ptr(),
@@ -114,9 +114,10 @@ impl Tensor {
             let out: Vec<(Tensor, Tensor)> = params
                 .iter()
                 .map(|p| {
-                    (Self::cuda_output(p.shape.clone(), DType::F32, device), Self::cuda_output(p.shape.clone(), DType::F32, device))
+                    let state = || Self::cuda_output(p.shape.clone(), DType::F32, device);
+                    Ok((state()?, state()?))
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             let entries: Vec<crate::gpu::MtEntry> = (0..n)
                 .map(|i| crate::gpu::MtEntry {
                     p: params[i].cuda_elem_ptr(),

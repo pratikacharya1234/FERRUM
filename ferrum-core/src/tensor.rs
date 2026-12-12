@@ -135,21 +135,27 @@ impl Tensor {
         tensor
     }
 
-    /// Create a tensor with uninitialized storage.
+    /// Create a tensor with uninitialized storage. Panics when the allocation
+    /// fails; [`Self::try_uninit`] returns the error.
     ///
     /// # Safety
     ///
     /// The contents are uninitialized. Reading before writing is undefined behavior.
     pub unsafe fn uninit(shape: impl Into<Shape>, dtype: DType, device: Device) -> Self {
+        Self::try_uninit(shape, dtype, device).expect("Failed to allocate storage")
+    }
+
+    /// [`Self::uninit`], returning an allocation failure (on CUDA,
+    /// [`FerrumError::OutOfMemory`]) as an error.
+    ///
+    /// # Safety
+    ///
+    /// The contents are uninitialized. Reading before writing is undefined behavior.
+    pub unsafe fn try_uninit(shape: impl Into<Shape>, dtype: DType, device: Device) -> Result<Self> {
         let shape = shape.into();
-        let numel = shape.numel();
-        let size_bytes = numel * dtype.size_of();
-
-        let storage = Storage::uninit(size_bytes, device).expect("Failed to allocate storage");
-
+        let storage = Storage::uninit(shape.numel() * dtype.size_of(), device)?;
         let strides = shape.strides_contiguous();
-
-        Self {
+        Ok(Self {
             storage,
             shape,
             strides,
@@ -159,7 +165,7 @@ impl Tensor {
             requires_grad: false,
             grad: None,
             tensor_id: autograd_ops::new_tensor_id(),
-        }
+        })
     }
 
     /// Create a tensor from a slice of data.
@@ -1071,10 +1077,10 @@ impl Tensor {
     /// element. `zeros` would upload a host buffer of zeros first (see
     /// `fill_scalar`), a full extra host-to-device copy per op.
     #[cfg(feature = "cuda")]
-    fn cuda_output(shape: impl Into<Shape>, dtype: DType, device: Device) -> Self {
+    fn cuda_output(shape: impl Into<Shape>, dtype: DType, device: Device) -> Result<Self> {
         // SAFETY: every caller passes the result to a GPU kernel or cuBLAS
         // call that overwrites all elements before anything reads them.
-        unsafe { Self::uninit(shape, dtype, device) }
+        unsafe { Self::try_uninit(shape, dtype, device) }
     }
 
     /// Materialize a non-contiguous CUDA view into contiguous storage.
@@ -1082,7 +1088,7 @@ impl Tensor {
     fn cuda_materialize_contiguous(&self) -> Result<Self> {
         self.cuda_f32_only("contiguous")?;
         let backend = Self::gpu_backend("contiguous")?;
-        let result = Self::cuda_output(self.shape.clone(), self.dtype, self.device);
+        let result = Self::cuda_output(self.shape.clone(), self.dtype, self.device)?;
         backend
             .copy_strided_f32(
                 self.cuda_elem_ptr(),
@@ -1119,7 +1125,7 @@ impl Tensor {
         let a_strides = self.broadcast_view_strides(&dims)?;
         let b_strides = other.broadcast_view_strides(&dims)?;
 
-        let result = Self::cuda_output(result_shape, self.dtype, self.device);
+        let result = Self::cuda_output(result_shape, self.dtype, self.device)?;
         backend
             .binary_f32(
                 self.cuda_elem_ptr(),
@@ -1159,7 +1165,7 @@ impl Tensor {
         let backend = Self::gpu_backend(op_name)?;
 
         let input = self.contiguous()?;
-        let result = Self::cuda_output(self.shape.clone(), self.dtype, self.device);
+        let result = Self::cuda_output(self.shape.clone(), self.dtype, self.device)?;
         backend
             .unary_f32(
                 input.cuda_elem_ptr(),
@@ -1180,7 +1186,7 @@ impl Tensor {
         let backend = Self::gpu_backend("scalar op")?;
 
         let input = self.contiguous()?;
-        let result = Self::cuda_output(self.shape.clone(), self.dtype, self.device);
+        let result = Self::cuda_output(self.shape.clone(), self.dtype, self.device)?;
         backend
             .scalar_f32(
                 input.cuda_elem_ptr(),
@@ -1203,7 +1209,7 @@ impl Tensor {
         let backend = Self::gpu_backend(op_name)?;
 
         let input = self.contiguous()?;
-        let result = Self::cuda_output(Shape::scalar(), self.dtype, self.device);
+        let result = Self::cuda_output(Shape::scalar(), self.dtype, self.device)?;
         backend
             .reduce_sum_f32(input.cuda_elem_ptr(), result.cuda_elem_ptr(), input.numel())
             .map_err(|e| FerrumError::InternalError {
@@ -1238,7 +1244,7 @@ impl Tensor {
         let backend = Self::gpu_backend("sum_dim")?;
 
         let input = self.contiguous()?;
-        let result = Self::cuda_output(new_shape, self.dtype, self.device);
+        let result = Self::cuda_output(new_shape, self.dtype, self.device)?;
         backend
             .reduce_sum_dim_f32(
                 input.cuda_elem_ptr(),
@@ -1267,7 +1273,7 @@ impl Tensor {
         }
         let a = self.contiguous()?;
         let b = other.contiguous()?;
-        let result = Self::cuda_output([m, n], self.dtype, self.device);
+        let result = Self::cuda_output([m, n], self.dtype, self.device)?;
         backend
             .matmul_f32(
                 a.cuda_elem_ptr(),
@@ -1772,7 +1778,7 @@ impl Tensor {
             let elem = src.dtype.size_of();
             let nbytes = src.numel() * elem;
 
-            let mut new_tensor = unsafe { Self::uninit(src.shape.clone(), src.dtype, device) };
+            let mut new_tensor = unsafe { Self::try_uninit(src.shape.clone(), src.dtype, device)? };
             {
                 let data = src.storage.read_as::<u8>();
                 let start = src.offset * elem;
@@ -3477,7 +3483,7 @@ impl Tensor {
         let mut a_full = batch.clone();
         a_full.extend([m, k]);
         let a = self.detach().expand(a_full)?.contiguous()?;
-        let mut result = Self::cuda_output(out_shape, self.dtype, self.device);
+        let mut result = Self::cuda_output(out_shape, self.dtype, self.device)?;
         result.requires_grad = self.requires_grad || other.requires_grad;
         if b_nd == 2 {
             let b = other.detach().contiguous()?;
@@ -3562,7 +3568,7 @@ impl Tensor {
 
         let mut out_shape = batch.to_vec();
         out_shape.extend([m, n]);
-        let result = Self::cuda_output(out_shape, self.dtype, self.device);
+        let result = Self::cuda_output(out_shape, self.dtype, self.device)?;
         let (pa, pb, pc) = (self.cuda_elem_ptr(), other.cuda_elem_ptr(), result.cuda_elem_ptr());
         let opa = |ptr: u64, batch_stride: usize| GemmOperand { ptr, trans: ta, ld: lda, batch_stride };
         let opb = |ptr: u64, batch_stride: usize| GemmOperand { ptr, trans: tb, ld: ldb, batch_stride };
