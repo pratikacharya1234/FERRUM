@@ -27,7 +27,7 @@ impl Tensor {
     }
 
     #[cfg(not(feature = "cuda"))]
-    fn no_cuda<T>(op: &str) -> Result<T> {
+    pub(super) fn no_cuda<T>(op: &str) -> Result<T> {
         Err(FerrumError::not_implemented(format!("{op}: ferrum-core was built without the `cuda` feature")))
     }
 

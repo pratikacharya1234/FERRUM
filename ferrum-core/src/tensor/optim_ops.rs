@@ -4,7 +4,9 @@
 //! `ferrum_optim::Adam`; its per-tensor path stays the fallback.
 
 use crate::gpu::MtAdamwScalars;
-use crate::{DType, Device, FerrumError, Result, Tensor};
+use crate::{DType, Result, Tensor};
+#[cfg(feature = "cuda")]
+use crate::{Device, FerrumError};
 
 impl Tensor {
     /// Whether the multi-tensor kernels take these tensors: the crate is
