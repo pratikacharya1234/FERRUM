@@ -823,6 +823,8 @@ fn shakespeare_steps(h: &mut Harness, gpu: Device) {
 /// gradient is summed with atomics, in an order that varies between runs.
 fn retained_graph(h: &mut Harness, gpu: Device) {
     use ferrum_examples::lm::{init_params, lm_loss, LmConfig, TinyLm};
+    // Diagnostic: with the fixed-order embedding backward, `emb` is compared too.
+    let ordered = std::env::var("FERRUM_DETERMINISTIC_EMBEDDING").as_deref() == Ok("1");
     h.check_ok("retained graph: LM gradients = freed graph's, bitwise; twice = 2x", || {
         let cfg = LmConfig {
             vocab: 17,
@@ -861,7 +863,7 @@ fn retained_graph(h: &mut Harness, gpu: Device) {
                 if last {
                     loss.backward()?;
                 }
-                let named = model.named_parameters().iter().filter(|(n, _)| n != "emb");
+                let named = model.named_parameters().iter().filter(|(n, _)| ordered || n != "emb");
                 named.map(|(n, t)| Ok((n.clone(), grad(t, n)?.to_vec::<f32>()?))).collect()
             })
         };
@@ -877,7 +879,8 @@ fn retained_graph(h: &mut Harness, gpu: Device) {
             }
             n += f.len();
         }
-        Ok(format!("{n} elements in {} tensors", freed.len()))
+        let emb = freed.iter().find(|(n, _)| n == "emb").map_or(0, |(_, v)| v.iter().filter(|x| **x != 0.0).count());
+        Ok(format!("{n} elements in {} tensors, emb compared: {ordered} ({emb} nonzero)", freed.len()))
     });
 }
 
