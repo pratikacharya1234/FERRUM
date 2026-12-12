@@ -766,6 +766,32 @@ pub fn cached_bytes() -> u64 {
     }
 }
 
+/// Device memory of this process's tensors, in bytes, counted at every
+/// allocation and release (so a peak cannot fall between two samples). The
+/// CUDA context and libraries are not included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    /// Held by live tensors.
+    pub allocated: u64,
+    pub peak_allocated: u64,
+    /// `allocated` plus the blocks the caching allocator keeps for reuse.
+    pub reserved: u64,
+    pub peak_reserved: u64,
+}
+
+/// The current [`MemoryStats`], over all CUDA devices; zeros without the
+/// `cuda` feature.
+pub fn memory_stats() -> MemoryStats {
+    #[cfg(feature = "cuda")]
+    {
+        crate::storage::cuda_cache::memory_stats()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        MemoryStats::default()
+    }
+}
+
 /// True once a GPU compute backend has been registered.
 pub fn backend_registered() -> bool {
     GPU_BACKEND.get().is_some()

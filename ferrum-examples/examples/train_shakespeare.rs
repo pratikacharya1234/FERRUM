@@ -164,6 +164,15 @@ fn main() -> ferrum::core::Result<()> {
     }
 }
 
+/// Peak device memory of the whole run, counted by the allocator.
+fn print_memory(device: Device) {
+    if device.is_cuda() {
+        let m = ferrum::core::gpu::memory_stats();
+        let mib = |b: u64| b as f64 / (1 << 20) as f64;
+        eprintln!("MEMORY peak_allocated_mib={:.1} peak_reserved_mib={:.1}", mib(m.peak_allocated), mib(m.peak_reserved));
+    }
+}
+
 fn run() -> ferrum::core::Result<()> {
     let a = parse_args();
     init_device(a.device);
@@ -269,6 +278,7 @@ fn run() -> ferrum::core::Result<()> {
         std::fs::write(a.out.join("sample.txt"), &text).expect("write sample.txt");
         eprintln!("--- sample ---\n{text}");
     }
+    print_memory(a.device);
     eprintln!(
         "RESULT device={:?} steps={} final_loss={:.4} mean_loss_last10={mean_last:.4} tokens_per_sec={tokens_per_sec:.0}",
         trainer.device()?,
