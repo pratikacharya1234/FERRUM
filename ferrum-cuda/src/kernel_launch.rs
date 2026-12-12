@@ -1350,7 +1350,22 @@ fn kernel_source(name: &str) -> &'static str {
         | RMS_NORM_DW_KERNEL => SRC_RMS_NORM,
         MULTI_SUMSQ_KERNEL | MULTI_SUMSQ_FINAL_KERNEL | MULTI_ADAMW_KERNEL => SRC_MULTI_TENSOR,
         ACTIVATION_KERNEL => SRC_ACTIVATION,
-        ACTIVATION_BACKWARD_KERNEL => SRC_ACTIVATION_BACKWARD,
+        // Diagnostic: the gelu derivative as 047aaa4 wrote it ("plain"), or
+        // with one of its two possible fusions written out.
+        ACTIVATION_BACKWARD_KERNEL => match std::env::var("FERRUM_GELU_VARIANT") {
+            Ok(v) => {
+                let fixed = "d = fmaf(x * 0.39894228040143268f, expf(-0.5f * x * x), cdf);";
+                assert!(SRC_ACTIVATION_BACKWARD.contains(fixed));
+                let new = match v.as_str() {
+                    "plain" => "d = cdf + x * 0.39894228040143268f * expf(-0.5f * x * x);",
+                    "fuse_cdf" => "d = fmaf(0.5f, erfcf(-x * 0.70710678118654752f), x * 0.39894228040143268f * expf(-0.5f * x * x));",
+                    "fuse_exp" => fixed,
+                    _ => panic!("FERRUM_GELU_VARIANT={v}"),
+                };
+                Box::leak(SRC_ACTIVATION_BACKWARD.replace(fixed, new).into_boxed_str())
+            }
+            Err(_) => SRC_ACTIVATION_BACKWARD,
+        },
         RELU_BACKWARD_KERNEL => SRC_RELU_BACKWARD,
         EMBEDDING_KERNEL => SRC_EMBEDDING,
         EMBEDDING_BACKWARD_KERNEL => SRC_EMBEDDING_BACKWARD,
