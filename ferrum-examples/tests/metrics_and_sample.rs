@@ -21,6 +21,7 @@ fn config(vocab: usize) -> LmConfig {
         hidden: 24,
         seq_len: 12,
         batch: 4,
+        grad_accum: 1,
         lr: 3e-3,
         min_lr: 3e-4,
         warmup_steps: 2,

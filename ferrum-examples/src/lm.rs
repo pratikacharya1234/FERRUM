@@ -43,7 +43,10 @@ pub struct LmConfig {
     pub n_heads: usize,
     pub hidden: usize,
     pub seq_len: usize,
+    /// Windows per micro-batch: what one forward and backward holds in memory.
     pub batch: usize,
+    /// Micro-batches per optimizer step, their gradients averaged; 1 for none.
+    pub grad_accum: usize,
     pub lr: f64,
     pub min_lr: f64,
     pub warmup_steps: usize,
@@ -68,6 +71,7 @@ impl LmConfig {
             ("cfg.hidden", self.hidden as u64),
             ("cfg.seq_len", self.seq_len as u64),
             ("cfg.batch", self.batch as u64),
+            ("cfg.grad_accum", self.grad_accum as u64),
             ("cfg.lr", self.lr.to_bits()),
             ("cfg.min_lr", self.min_lr.to_bits()),
             ("cfg.warmup_steps", self.warmup_steps as u64),
@@ -272,7 +276,7 @@ pub struct StepStats {
     pub lr: f64,
     /// Global gradient norm before clipping.
     pub grad_norm: f64,
-    /// `batch * seq_len` divided by the wall time of forward, backward, clip
+    /// `batch * grad_accum * seq_len` divided by the wall time of forward, backward, clip
     /// and update (data sampling included, logging excluded).
     pub tokens_per_sec: f64,
 }
@@ -341,6 +345,9 @@ impl Trainer {
         params: &BTreeMap<String, Tensor>,
         device: Device,
     ) -> Result<Self> {
+        if cfg.grad_accum == 0 {
+            return Err(FerrumError::InvalidShape { message: "grad_accum must be at least 1".into() });
+        }
         let params = params
             .iter()
             .map(|(n, t)| Ok((n.clone(), move_tensor(t, device)?)))
@@ -365,7 +372,7 @@ impl Trainer {
         let lr = self.sched.lr_at(self.step);
         // Token ids stay on the host: the embedding checks and uploads them,
         // and the loss builds its one-hot targets from them.
-        let (x, y) = self.sampler.next_batch()?;
+        let accum = self.cfg.grad_accum;
         // Phases and layers for gpu_profile's per-op attribution; the
         // backward pass takes each op's layer from the autograd graph.
         {
@@ -373,18 +380,29 @@ impl Trainer {
             let _l = gpu::layer_scope("adamw");
             self.opt.zero_grad();
         }
-        let model = &self.model;
-        let loss = GradientTape::with_tape(|_| -> Result<f64> {
-            let l = {
-                let _p = gpu::phase_scope("forward");
-                lm_loss(&model.forward(&x)?, &y)?
-            };
-            let _p = gpu::phase_scope("backward");
-            // The seed gradient of the loss; every node sets its own layer.
-            let _l = gpu::layer_scope("cross_entropy");
-            l.backward()?;
-            l.item()
-        })?;
+        // Each micro-batch frees its graph before the next one's forward; the
+        // gradients add up in the parameters' `.grad()`.
+        let mut loss = 0.0;
+        for _ in 0..accum {
+            let (x, y) = self.sampler.next_batch()?;
+            let model = &self.model;
+            loss += GradientTape::with_tape(|_| -> Result<f64> {
+                let l = {
+                    let _p = gpu::phase_scope("forward");
+                    lm_loss(&model.forward(&x)?, &y)?
+                };
+                let _p = gpu::phase_scope("backward");
+                // The seed gradient of the loss; every node sets its own layer.
+                let _l = gpu::layer_scope("cross_entropy");
+                if accum == 1 {
+                    l.backward()?;
+                } else {
+                    l.mul_scalar(1.0 / accum as f64)?.backward()?;
+                }
+                l.item()
+            })?;
+        }
+        let loss = loss / accum as f64;
         let _p = gpu::phase_scope("optimizer");
         let grad_norm = {
             let _l = gpu::layer_scope("clip_grad");
@@ -401,7 +419,7 @@ impl Trainer {
             loss,
             lr,
             grad_norm,
-            tokens_per_sec: (self.cfg.batch * self.cfg.seq_len) as f64 / secs,
+            tokens_per_sec: (self.cfg.batch * accum * self.cfg.seq_len) as f64 / secs,
         })
     }
 
@@ -468,7 +486,8 @@ impl Trainer {
     ) -> Result<Self> {
         let ck = load_checkpoint(path)?;
         for (k, v) in cfg.to_scalars() {
-            let saved = ck.scalar(k)?;
+            // Checkpoints from before gradient accumulation do not name it.
+            let saved = if k == "cfg.grad_accum" { ck.scalars.get(k).copied().unwrap_or(1) } else { ck.scalar(k)? };
             if saved != v {
                 return Err(FerrumError::SerializationError {
                     message: format!("checkpoint {k} = {saved}, this run has {v}"),
