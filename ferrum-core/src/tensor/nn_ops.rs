@@ -421,6 +421,34 @@ impl Tensor {
         }
     }
 
+    /// GELU / SiLU backward with `self` the forward input: `grad * op'(self)`,
+    /// one kernel. The forward then saves its input, not a derivative.
+    pub fn cuda_activation_backward(&self, grad: &Tensor, op: GpuActivation) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        {
+            let backend = self.cuda_f32_backend("activation_backward")?;
+            grad.cuda_f32_only("activation_backward")?;
+            if self.shape() != grad.shape() || self.device != grad.device {
+                return Err(FerrumError::shape_mismatch(
+                    "activation_backward",
+                    format!("{:?} on {:?}", self.shape(), self.device),
+                    format!("{:?} on {:?}", grad.shape(), grad.device),
+                ));
+            }
+            let (x, g) = (self.contiguous()?, grad.contiguous()?);
+            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
+            backend
+                .activation_backward_f32(x.cuda_elem_ptr(), g.cuda_elem_ptr(), out.cuda_elem_ptr(), self.numel(), op)
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA {op:?} backward failed: {e}") })?;
+            Ok(out)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (grad, op);
+            Self::no_cuda("activation_backward")
+        }
+    }
+
     /// ReLU backward with `self` the ReLU input: `grad` where `self > 0`,
     /// zero elsewhere. On CUDA one kernel; on the CPU `grad * (self > 0)`.
     pub fn relu_backward(&self, grad: &Tensor) -> Result<Tensor> {

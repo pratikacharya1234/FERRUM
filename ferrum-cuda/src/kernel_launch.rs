@@ -65,6 +65,7 @@ const MULTI_SUMSQ_KERNEL: &str = "multi_sumsq_kernel";
 const MULTI_SUMSQ_FINAL_KERNEL: &str = "multi_sumsq_final_kernel";
 const MULTI_ADAMW_KERNEL: &str = "multi_adamw_kernel";
 const ACTIVATION_KERNEL: &str = "activation_kernel";
+const ACTIVATION_BACKWARD_KERNEL: &str = "activation_backward_kernel";
 const RELU_BACKWARD_KERNEL: &str = "relu_backward_kernel";
 const EMBEDDING_KERNEL: &str = "embedding_kernel";
 const EMBEDDING_BACKWARD_KERNEL: &str = "embedding_backward_kernel";
@@ -1013,6 +1014,33 @@ extern "C" __global__ void activation_kernel(
 }
 "#;
 
+/// GELU / SiLU backward from the forward input: `out = g * d`, with `d` the
+/// derivative exactly as `activation_kernel` computes it, rounded to f32
+/// before the product, so the result is bitwise that kernel's derivative
+/// followed by a separate multiply.
+const SRC_ACTIVATION_BACKWARD: &str = r#"
+extern "C" __global__ void activation_backward_kernel(
+    const float* __restrict__ in,
+    const float* __restrict__ g,
+    float* __restrict__ out,
+    unsigned int op,
+    unsigned int n
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float x = in[i];
+    float d;
+    if (op == 0) {
+        float cdf = 0.5f * erfcf(-x * 0.70710678118654752f);
+        d = cdf + x * 0.39894228040143268f * expf(-0.5f * x * x);
+    } else {
+        float s = 1.0f / (1.0f + expf(-x));
+        d = s * (1.0f + x * (1.0f - s));
+    }
+    out[i] = g[i] * d;
+}
+"#;
+
 /// ReLU backward: the upstream gradient where the input is positive, else 0.
 const SRC_RELU_BACKWARD: &str = r#"
 extern "C" __global__ void relu_backward_kernel(
@@ -1288,6 +1316,7 @@ fn kernel_source(name: &str) -> &'static str {
         | RMS_NORM_DW_KERNEL => SRC_RMS_NORM,
         MULTI_SUMSQ_KERNEL | MULTI_SUMSQ_FINAL_KERNEL | MULTI_ADAMW_KERNEL => SRC_MULTI_TENSOR,
         ACTIVATION_KERNEL => SRC_ACTIVATION,
+        ACTIVATION_BACKWARD_KERNEL => SRC_ACTIVATION_BACKWARD,
         RELU_BACKWARD_KERNEL => SRC_RELU_BACKWARD,
         EMBEDDING_KERNEL => SRC_EMBEDDING,
         EMBEDDING_BACKWARD_KERNEL => SRC_EMBEDDING_BACKWARD,
@@ -2513,6 +2542,20 @@ pub fn launch_activation(in_ptr: u64, out_ptr: u64, deriv_ptr: u64, op: u32, n: 
     let mut args = kernel_args!(i, o, dv, op, count);
     let desc = || flat_desc(n as usize, 1, if deriv_ptr != 0 { 2 } else { 1 });
     cuda_launch_kernel_desc(activation_op_name(op, deriv_ptr != 0), desc, f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
+}
+
+/// `out = g * op'(x)` over `n` elements, `op` as in [`launch_activation`].
+pub fn launch_activation_backward(x_ptr: u64, g_ptr: u64, out_ptr: u64, op: u32, n: usize) -> CudaResult<()> {
+    let n = to_u32(n, "activation_backward elements")?;
+    if n == 0 {
+        return Ok(());
+    }
+    let f = get_kernel(ACTIVATION_BACKWARD_KERNEL)?;
+    let (mut x, mut g, mut o) = (x_ptr as *mut c_void, g_ptr as *mut c_void, out_ptr as *mut c_void);
+    let (mut op, mut count) = (op, n);
+    let mut args = kernel_args!(x, g, o, op, count);
+    let name = if op == 0 { "gelu_backward" } else { "silu_backward" };
+    cuda_launch_kernel_desc(name, || flat_desc(n as usize, 2, 1), f, (grid_for(n), 1, 1), (256, 1, 1), 0, &mut args)
 }
 
 /// `out = x > 0 ? g : 0` over `n` elements.

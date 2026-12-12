@@ -326,6 +326,11 @@ impl GpuBackend for CudaComputeBackend {
             .map_err(|e| format!("activation_kernel: {e}"))
     }
 
+    fn activation_backward_f32(&self, x: u64, grad: u64, out: u64, n: usize, op: GpuActivation) -> Result<(), String> {
+        kernel_launch::launch_activation_backward(x, grad, out, op as u32, n)
+            .map_err(|e| format!("activation_backward_kernel: {e}"))
+    }
+
     fn relu_backward_f32(&self, x: u64, grad: u64, out: u64, n: usize) -> Result<(), String> {
         kernel_launch::launch_relu_backward(x, grad, out, n)
             .map_err(|e| format!("relu_backward_kernel: {e}"))

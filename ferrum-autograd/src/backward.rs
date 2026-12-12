@@ -81,13 +81,13 @@ pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
         // Compute gradients for the inputs that require grad; an input
         // that does not (a constant: RoPE tables, mask, rotation) gets none.
         let input_grads = node.backward_needed(&grad_output)?;
-        if input_grads.len() != node.input_tensors.len() && !node.input_tensors.is_empty() {
+        if input_grads.len() != node.needs_grad.len() && !node.needs_grad.is_empty() {
             return Err(ferrum_core::FerrumError::AutogradError {
                 message: format!(
                     "{}: backward returned {} gradients for {} inputs",
                     node.function.name(),
                     input_grads.len(),
-                    node.input_tensors.len()
+                    node.needs_grad.len()
                 ),
             });
         }
@@ -95,7 +95,7 @@ pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
         // This node is done: free its output's gradient and what it saved
         // before the sums below allocate.
         drop(grad_output);
-        let Node { input_tensors, input_node_ids, .. } = node;
+        let Node { leaf_inputs, input_node_ids, .. } = node;
 
         // Route each input gradient by position: to the node that produced
         // the input, or, for a leaf, to its `.grad()`. Intermediate results
@@ -108,7 +108,7 @@ pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
                     None => grad,
                 };
                 grad_table.insert(*input_id, sum);
-            } else if let Some(leaf) = input_tensors.get(i).filter(|t| t.requires_grad()) {
+            } else if let Some(Some(leaf)) = leaf_inputs.get(i) {
                 let sum = match leaf.grad() {
                     Some(existing) => existing.add(&grad)?,
                     None => grad,

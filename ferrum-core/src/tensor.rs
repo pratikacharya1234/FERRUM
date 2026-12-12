@@ -1842,7 +1842,7 @@ impl Tensor {
                 Box::new(backward),
                 &[self, other],
                 result.tensor_id,
-                vec![self.clone(), other.clone()], // Save inputs to set gradients
+                vec![],
             );
         }
         
@@ -1863,7 +1863,7 @@ impl Tensor {
                 Box::new(backward),
                 &[self, other],
                 result.tensor_id,
-                vec![self.clone(), other.clone()], // Save inputs to set gradients
+                vec![],
             );
         }
         
@@ -1876,12 +1876,8 @@ impl Tensor {
         
         // Record operation for autograd - save inputs for backward
         if (self.requires_grad || other.requires_grad) && autograd_ops::is_autograd_enabled() {
-            autograd_ops::record_operation(
-                Box::new(autograd_ops::MulBackward),
-                &[self, other],
-                result.tensor_id,
-                vec![self.clone(), other.clone()],
-            );
+            let (backward, saved) = autograd_ops::MulBackward::record(self, other);
+            autograd_ops::record_operation(Box::new(backward), &[self, other], result.tensor_id, saved);
         }
         
         Ok(result)
@@ -1893,12 +1889,8 @@ impl Tensor {
         
         // Record operation for autograd - save inputs for backward
         if (self.requires_grad || other.requires_grad) && autograd_ops::is_autograd_enabled() {
-            autograd_ops::record_operation(
-                Box::new(autograd_ops::DivBackward),
-                &[self, other],
-                result.tensor_id,
-                vec![self.clone(), other.clone()],
-            );
+            let (backward, saved) = autograd_ops::DivBackward::record(self, other);
+            autograd_ops::record_operation(Box::new(backward), &[self, other], result.tensor_id, saved);
         }
         
         Ok(result)
@@ -3330,12 +3322,8 @@ impl Tensor {
 
         if (self.requires_grad || other.requires_grad) && autograd_ops::is_autograd_enabled() {
             let result = result.into_op_output();
-            autograd_ops::record_operation(
-                Box::new(autograd_ops::MatMulBackward),
-                &[self, other],
-                result.tensor_id,
-                vec![self.clone(), other.clone()],
-            );
+            let (backward, saved) = autograd_ops::MatMulBackward::record(self, other);
+            autograd_ops::record_operation(Box::new(backward), &[self, other], result.tensor_id, saved);
             return Ok(result);
         }
         Ok(result)
