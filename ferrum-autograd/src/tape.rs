@@ -125,7 +125,9 @@ impl GradientTape {
     ///
     /// # Returns
     ///
-    /// A vector of gradients, one for each input tensor.
+    /// A vector of gradients, one for each input tensor (zeros for one that
+    /// `output` does not depend on). An error when an input is the result of a
+    /// recorded op: backward keeps gradients only for leaves.
     pub fn gradient(&self, output: &Tensor, inputs: &[&Tensor]) -> Result<Vec<Tensor>> {
         // Verify output is scalar
         if output.numel() != 1 {
@@ -135,6 +137,17 @@ impl GradientTape {
                     output.shape()
                 ),
             });
+        }
+
+        {
+            let graph = self.graph.lock();
+            if let Some(i) = inputs.iter().position(|t| graph.get_node_for_tensor(t.autograd_id()).is_some()) {
+                return Err(ferrum_core::FerrumError::AutogradError {
+                    message: format!(
+                        "gradient(): input {i} is the result of a recorded op; only leaf tensors keep a gradient"
+                    ),
+                });
+            }
         }
 
         // Run backward pass
