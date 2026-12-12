@@ -55,7 +55,7 @@ export FERRUM_REQUIRE_GPU=1
 # Defaults only: full-FP32 matmul, fused RMSNorm, fused RoPE, fused attention softmax, multi-tensor AdamW and a real GPU run of gpu_smoke.
 unset FERRUM_ALLOW_TF32 FERRUM_SMOKE_SELFTEST FERRUM_RMSNORM_COMPOSED FERRUM_ROPE_COMPOSED FERRUM_ATTN_SOFTMAX_COMPOSED FERRUM_OPTIM_COMPOSED
 # gpu_smoke checks in this commit; fewer passing means some did not run.
-SMOKE_CHECKS=585
+SMOKE_CHECKS=586
 export CARGO_TERM_COLOR=never
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
 
