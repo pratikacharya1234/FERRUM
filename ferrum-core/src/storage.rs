@@ -44,6 +44,8 @@ struct CudaFns {
     cu_mem_alloc: unsafe extern "C" fn(*mut u64, usize) -> i32,
     cu_ctx_synchronize: unsafe extern "C" fn() -> i32,
     cu_mem_free: unsafe extern "C" fn(u64) -> i32,
+    /// Only for the out-of-memory message, so it may be missing.
+    cu_mem_get_info: Option<unsafe extern "C" fn(*mut usize, *mut usize) -> i32>,
 }
 
 // SAFETY: CUDA function pointers are process-wide constants after dlopen.
@@ -78,6 +80,7 @@ fn init_cuda_fns() -> Option<&'static CudaFns> {
                 cu_mem_alloc: resolve!(b"cuMemAlloc_v2\0"),
                 cu_ctx_synchronize: resolve!(b"cuCtxSynchronize\0"),
                 cu_mem_free: resolve!(b"cuMemFree_v2\0"),
+                cu_mem_get_info: resolve!(b"cuMemGetInfo_v2\0"),
             }
         }
     }).into()
@@ -257,7 +260,11 @@ impl StorageInner {
                         result = alloc(&mut device_ptr);
                     }
                     if result != 0 || device_ptr == 0 {
-                        return Err(FerrumError::AllocationError { bytes: size, device });
+                        let (mut free, mut total) = (0usize, 0usize);
+                        if fns.cu_mem_get_info.is_none_or(|info| info(&mut free, &mut total) != 0) {
+                            (free, total) = (0, 0);
+                        }
+                        return Err(FerrumError::OutOfMemory { device, requested: size, free, total });
                     }
                     return Ok(Self {
                         ptr: NonNull::new(device_ptr as *mut u8).unwrap(),

@@ -93,6 +93,12 @@ pub enum FerrumError {
     #[error("Failed to allocate {bytes} bytes on {device:?}")]
     AllocationError { bytes: usize, device: Device },
 
+    /// A GPU allocation failed, also after the allocator gave its cached
+    /// blocks back. `requested` is what the tensor needs; `free` and `total`
+    /// are the device's memory then, in bytes (0 when the driver cannot say).
+    #[error("out of memory on {device:?}: requested {requested} bytes, free {free} bytes, total {total} bytes")]
+    OutOfMemory { device: Device, requested: usize, free: usize, total: usize },
+
     /// Internal invariant violation (bug in FERRUM).
     #[error("Internal error: {message}. This is a bug, please report it.")]
     InternalError { message: String },
