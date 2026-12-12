@@ -52,6 +52,24 @@ fn second_backward_errors_and_independent_losses_accumulate() {
     .unwrap();
 }
 
+/// `gradient` answers for leaves and refuses an intermediate result, whose
+/// gradient is not kept, instead of returning zeros for it.
+#[test]
+fn gradient_of_an_intermediate_is_an_error() {
+    GradientTape::with_tape(|tape| -> Result<()> {
+        let x = leaf(&[1.0, 2.0]);
+        let y = x.mul(&x)?;
+        for mid in [y.reshape(vec![2, 1])?, y.clone()] {
+            let loss = mid.sum()?;
+            assert!(tape.gradient(&loss, &[&x, &mid]).unwrap_err().to_string().contains("input 1"));
+        }
+        let loss = y.sum()?;
+        assert_eq!(tape.gradient(&loss, &[&x])?[0].to_vec::<f32>()?, [2.0, 4.0]);
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// A product saves an operand only when the other one needs a gradient, and
 /// the gradients are those of saving both.
 #[test]
