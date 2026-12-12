@@ -162,9 +162,9 @@ pub fn new_tensor_id() -> u64 {
 /// The output_tensor_id should be the tensor_id of the result tensor.
 ///
 /// `inputs` are the tensors the op consumed, in the same order as the
-/// gradients returned by `backward`. They are stored separately from
-/// `saved_tensors` so that gradients reach the inputs even when the op
-/// saves nothing (e.g. sum, neg, exp).
+/// gradients returned by `backward`; the tape uses them to route gradients
+/// and keeps only the leaves. `saved_tensors` is what `backward` reads, and
+/// nothing else: it stays in memory until the node's backward has run.
 pub fn record_operation(
     backward_fn: Box<dyn BackwardFn>,
     inputs: &[&Tensor],
@@ -333,9 +333,62 @@ impl BackwardFn for SubBackward {
     }
 }
 
+/// What the backward of a two-operand product reads: `b` for the gradient of
+/// `a`, and `a` for the gradient of `b` (or `b` too, for a quotient). An operand
+/// no needed gradient reads is not saved, only its shape is kept.
+#[derive(Clone)]
+pub struct SavedOperands {
+    a_shape: Shape,
+    b_shape: Shape,
+    has_a: bool,
+}
+
+impl SavedOperands {
+    fn new(a: &Tensor, b: &Tensor, save_a: bool, save_b: bool) -> (Self, Vec<Tensor>) {
+        let mut saved = Vec::with_capacity(2);
+        if save_a {
+            saved.push(a.detach());
+        }
+        if save_b {
+            saved.push(b.detach());
+        }
+        (Self { a_shape: a.shape_obj().clone(), b_shape: b.shape_obj().clone(), has_a: save_a }, saved)
+    }
+
+    fn a<'a>(&self, saved: &'a [Tensor]) -> Result<&'a Tensor> {
+        saved.first().filter(|_| self.has_a).ok_or_else(Self::missing)
+    }
+
+    fn b<'a>(&self, saved: &'a [Tensor]) -> Result<&'a Tensor> {
+        saved.get(self.has_a as usize).ok_or_else(Self::missing)
+    }
+
+    fn missing() -> crate::FerrumError {
+        crate::FerrumError::AutogradError { message: "backward needs an operand the forward did not save".into() }
+    }
+
+    /// Which gradients to compute: those asked for (`needs`), or with an
+    /// unknown `needs`, those whose operands were saved.
+    fn wanted(&self, saved: &[Tensor], needs: &[bool]) -> (bool, bool) {
+        if needs.is_empty() {
+            (self.b(saved).is_ok(), self.a(saved).is_ok())
+        } else {
+            (input_needed(needs, 0), input_needed(needs, 1))
+        }
+    }
+}
+
 /// Multiplication backward: ∂(a*b)/∂a = b, ∂(a*b)/∂b = a
 #[derive(Clone)]
-pub struct MulBackward;
+pub struct MulBackward(SavedOperands);
+
+impl MulBackward {
+    /// The backward of `a * b` and the tensors to save for it.
+    pub fn record(a: &Tensor, b: &Tensor) -> (Self, Vec<Tensor>) {
+        let (ops, saved) = SavedOperands::new(a, b, b.requires_grad(), a.requires_grad());
+        (Self(ops), saved)
+    }
+}
 
 impl BackwardFn for MulBackward {
     fn name(&self) -> &'static str { "mul_backward" }
@@ -345,9 +398,9 @@ impl BackwardFn for MulBackward {
     }
 
     fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
-        let (a, b) = (&saved[0], &saved[1]);
-        let grad_a = if input_needed(needs, 0) { Some(reduce_to_shape(&grad_output.mul(b)?, a.shape_obj())?) } else { None };
-        let grad_b = if input_needed(needs, 1) { Some(reduce_to_shape(&grad_output.mul(a)?, b.shape_obj())?) } else { None };
+        let (want_a, want_b) = self.0.wanted(saved, needs);
+        let grad_a = if want_a { Some(reduce_to_shape(&grad_output.mul(self.0.b(saved)?)?, &self.0.a_shape)?) } else { None };
+        let grad_b = if want_b { Some(reduce_to_shape(&grad_output.mul(self.0.a(saved)?)?, &self.0.b_shape)?) } else { None };
         Ok(vec![grad_a, grad_b])
     }
     
@@ -358,7 +411,15 @@ impl BackwardFn for MulBackward {
 
 /// Division backward: ∂(a/b)/∂a = 1/b, ∂(a/b)/∂b = -a/b²
 #[derive(Clone)]
-pub struct DivBackward;
+pub struct DivBackward(SavedOperands);
+
+impl DivBackward {
+    /// The backward of `a / b` and the tensors to save for it.
+    pub fn record(a: &Tensor, b: &Tensor) -> (Self, Vec<Tensor>) {
+        let (ops, saved) = SavedOperands::new(a, b, b.requires_grad(), true);
+        (Self(ops), saved)
+    }
+}
 
 impl BackwardFn for DivBackward {
     fn name(&self) -> &'static str { "div_backward" }
@@ -368,11 +429,12 @@ impl BackwardFn for DivBackward {
     }
 
     fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
-        let (a, b) = (&saved[0], &saved[1]);
-        let grad_a = if input_needed(needs, 0) { Some(reduce_to_shape(&grad_output.div(b)?, a.shape_obj())?) } else { None };
-        let grad_b = if input_needed(needs, 1) {
+        let (want_a, want_b) = self.0.wanted(saved, needs);
+        let b = self.0.b(saved)?;
+        let grad_a = if want_a { Some(reduce_to_shape(&grad_output.div(b)?, &self.0.a_shape)?) } else { None };
+        let grad_b = if want_b {
             let b_sq = b.pow(2.0)?;
-            Some(reduce_to_shape(&grad_output.mul(&a.neg()?)?.div(&b_sq)?, b.shape_obj())?)
+            Some(reduce_to_shape(&grad_output.mul(&self.0.a(saved)?.neg()?)?.div(&b_sq)?, &self.0.b_shape)?)
         } else {
             None
         };
@@ -389,7 +451,15 @@ impl BackwardFn for DivBackward {
 /// `grad_a = grad @ bᵀ`, `grad_b = aᵀ @ grad` (transposing the last two dims),
 /// each summed over the batch dimensions its operand was broadcast along.
 #[derive(Clone)]
-pub struct MatMulBackward;
+pub struct MatMulBackward(SavedOperands);
+
+impl MatMulBackward {
+    /// The backward of `a @ b` and the tensors to save for it.
+    pub fn record(a: &Tensor, b: &Tensor) -> (Self, Vec<Tensor>) {
+        let (ops, saved) = SavedOperands::new(a, b, b.requires_grad(), a.requires_grad());
+        (Self(ops), saved)
+    }
+}
 
 impl BackwardFn for MatMulBackward {
     fn name(&self) -> &'static str { "matmul_backward" }
@@ -399,14 +469,14 @@ impl BackwardFn for MatMulBackward {
     }
 
     fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
-        let (a, b) = (&saved[0], &saved[1]);
-        let grad_a = if input_needed(needs, 0) {
-            Some(reduce_to_shape(&grad_output.matmul(&b.transpose(-1, -2)?)?, a.shape_obj())?)
+        let (want_a, want_b) = self.0.wanted(saved, needs);
+        let grad_a = if want_a {
+            Some(reduce_to_shape(&grad_output.matmul(&self.0.b(saved)?.transpose(-1, -2)?)?, &self.0.a_shape)?)
         } else {
             None
         };
-        let grad_b = if input_needed(needs, 1) {
-            Some(reduce_to_shape(&a.transpose(-1, -2)?.matmul(grad_output)?, b.shape_obj())?)
+        let grad_b = if want_b {
+            Some(reduce_to_shape(&self.0.a(saved)?.transpose(-1, -2)?.matmul(grad_output)?, &self.0.b_shape)?)
         } else {
             None
         };
@@ -843,6 +913,40 @@ pub fn record_elementwise(
         out.autograd_id(),
         vec![deriv],
     );
+    Ok(out)
+}
+
+/// GELU / SiLU backward on CUDA ([`Tensor::cuda_activation_backward`]):
+/// `grad * op'(x)`, the derivative recomputed from the saved input.
+#[derive(Clone)]
+pub struct ActivationBackward {
+    pub op: crate::gpu::GpuActivation,
+}
+
+impl BackwardFn for ActivationBackward {
+    fn name(&self) -> &'static str {
+        match self.op {
+            crate::gpu::GpuActivation::Gelu => "gelu_backward",
+            crate::gpu::GpuActivation::Silu => "silu_backward",
+        }
+    }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(saved[0].cuda_activation_backward(grad_output, self.op)?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record `out = op(input)` from [`Tensor::cuda_activation`].
+pub fn record_activation(input: &Tensor, out: Tensor, op: crate::gpu::GpuActivation) -> Result<Tensor> {
+    if !needs_grad(input) {
+        return Ok(out);
+    }
+    let out = out.into_op_output();
+    record_operation(Box::new(ActivationBackward { op }), &[input], out.autograd_id(), vec![input.detach()]);
     Ok(out)
 }
 

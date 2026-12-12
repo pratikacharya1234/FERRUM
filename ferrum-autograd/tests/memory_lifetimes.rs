@@ -1,6 +1,7 @@
 //! What the tape keeps alive, and until when.
 
 use ferrum_autograd::tape::GradientTape;
+use ferrum_core::autograd_ops::{BackwardFn, DivBackward, MatMulBackward, MulBackward};
 use ferrum_core::{AutogradTensor, Device, Result, Tensor};
 
 fn leaf(v: &[f32]) -> Tensor {
@@ -49,4 +50,38 @@ fn second_backward_errors_and_independent_losses_accumulate() {
         Ok(())
     })
     .unwrap();
+}
+
+/// A product saves an operand only when the other one needs a gradient, and
+/// the gradients are those of saving both.
+#[test]
+fn products_save_only_what_their_backward_reads() {
+    let t = |grad: bool, v: f32| {
+        Tensor::from_slice(&[v, 2.0, 3.0, 4.0], vec![2, 2], Device::Cpu).unwrap().with_requires_grad(grad)
+    };
+    let g = t(false, 0.5);
+    type Case = (Box<dyn BackwardFn>, Vec<Tensor>);
+    let record = |op: usize, a: &Tensor, b: &Tensor| -> Case {
+        match op {
+            0 => { let (f, s) = MulBackward::record(a, b); (Box::new(f), s) }
+            1 => { let (f, s) = MatMulBackward::record(a, b); (Box::new(f), s) }
+            _ => { let (f, s) = DivBackward::record(a, b); (Box::new(f), s) }
+        }
+    };
+    for op in 0..3 {
+        let (full, saved) = record(op, &t(true, 1.0), &t(true, 5.0));
+        assert_eq!(saved.len(), 2);
+        let want = full.backward(&saved, &g).unwrap();
+        for needs in [[true, false], [false, true]] {
+            let (f, saved) = record(op, &t(needs[0], 1.0), &t(needs[1], 5.0));
+            assert_eq!(saved.len(), if op == 2 && needs[1] { 2 } else { 1 }, "op {op} {needs:?}");
+            let got = f.backward_needed(&saved, &g, &needs).unwrap();
+            for i in 0..2 {
+                assert_eq!(got[i].is_some(), needs[i]);
+                if let Some(x) = &got[i] {
+                    assert_eq!(x.to_vec::<f32>().unwrap(), want[i].as_ref().unwrap().to_vec::<f32>().unwrap());
+                }
+            }
+        }
+    }
 }

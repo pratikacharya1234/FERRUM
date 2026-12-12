@@ -319,7 +319,7 @@ pub fn log_softmax(input: &Tensor, dim: i64) -> Result<Tensor> {
 /// The gradient is `Φ(x) + x * φ(x)`, with `φ` the standard normal density.
 pub fn gelu(input: &Tensor) -> Result<Tensor> {
     if input.device().is_cuda() {
-        return device_activation("gelu_backward", input, GpuActivation::Gelu);
+        return device_activation(input, GpuActivation::Gelu);
     }
     let data = input.to_vec::<f32>()?;
     // Φ(x) = erfc(-x/√2) / 2, which unlike (1 + erf(x/√2)) / 2 keeps its
@@ -345,7 +345,7 @@ pub fn gelu(input: &Tensor) -> Result<Tensor> {
 /// The gradient is `σ(x) * (1 + x * (1 - σ(x)))`.
 pub fn silu(input: &Tensor) -> Result<Tensor> {
     if input.device().is_cuda() {
-        return device_activation("silu_backward", input, GpuActivation::Silu);
+        return device_activation(input, GpuActivation::Silu);
     }
     let data = input.to_vec::<f32>()?;
     let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
@@ -360,16 +360,11 @@ pub fn silu(input: &Tensor) -> Result<Tensor> {
     })
 }
 
-/// GELU / SiLU on a CUDA tensor: value and derivative from one kernel, the
-/// derivative only when the op is recorded.
-fn device_activation(op: &'static str, input: &Tensor, act: GpuActivation) -> Result<Tensor> {
-    let need = ferrum_core::autograd_ops::needs_grad(input);
-    let (out, deriv) = input.cuda_activation(act, need)?;
-    ferrum_core::autograd_ops::record_elementwise(op, input, out, || {
-        deriv.ok_or_else(|| ferrum_core::FerrumError::InternalError {
-            message: format!("{op}: derivative was not computed"),
-        })
-    })
+/// GELU / SiLU on a CUDA tensor. The backward recomputes the derivative from
+/// the input, so no derivative is kept between forward and backward.
+fn device_activation(input: &Tensor, act: GpuActivation) -> Result<Tensor> {
+    let (out, _) = input.cuda_activation(act, false)?;
+    ferrum_core::autograd_ops::record_activation(input, out, act)
 }
 
 #[cfg(test)]

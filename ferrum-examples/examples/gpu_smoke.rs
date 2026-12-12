@@ -2320,6 +2320,21 @@ fn main() -> Result<()> {
             Ok(vec![y, grad(&x, "x")?])
         })
     });
+    // The one-kernel backward recomputes the derivative: bitwise the stored
+    // derivative times the gradient, over the whole range of inputs.
+    for (op, name) in [
+        (ferrum::core::gpu::GpuActivation::Silu, "silu backward = saved derivative * grad, bitwise"),
+        (ferrum::core::gpu::GpuActivation::Gelu, "gelu backward = saved derivative * grad, bitwise"),
+    ] {
+        h.check_exact(name, || {
+            let n = 100_003;
+            let x: Vec<f32> = det(n, 15).iter().enumerate().map(|(i, v)| v * [0.1, 1.0, 10.0, 100.0][i % 4]).collect();
+            let x = Tensor::from_slice(&x, [n], gpu)?;
+            let g = Tensor::from_slice(&det(n, 16), [n], gpu)?;
+            let deriv = x.cuda_activation(op, true)?.1.expect("derivative");
+            Ok((x.cuda_activation_backward(&g, op)?, g.mul(&deriv)?))
+        });
+    }
     // Indices on the GPU: the kernel checks bounds, one 4-byte read-back.
     h.group(&["embedding", "embedding: weight grad"], || {
         both_on_device(gpu, 1, |d| {

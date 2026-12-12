@@ -317,6 +317,10 @@ pub trait GpuBackend: Send + Sync {
     /// derivative into `deriv` unless `deriv` is 0.
     fn activation_f32(&self, input: u64, out: u64, deriv: u64, n: usize, op: GpuActivation) -> Result<(), String>;
 
+    /// Backward of [`Self::activation_f32`] over `n` contiguous elements:
+    /// `out = grad * op'(x)`, the derivative rounded to f32 before the product.
+    fn activation_backward_f32(&self, x: u64, grad: u64, out: u64, n: usize, op: GpuActivation) -> Result<(), String>;
+
     /// ReLU backward over `n` contiguous elements: `out = x > 0 ? grad : 0`.
     fn relu_backward_f32(&self, x: u64, grad: u64, out: u64, n: usize) -> Result<(), String>;
 
