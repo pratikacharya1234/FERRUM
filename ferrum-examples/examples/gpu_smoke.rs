@@ -817,6 +817,70 @@ fn shakespeare_steps(h: &mut Harness, gpu: Device) {
     h.compare_tol("train_shakespeare 20 steps: losses", &c, &g, SHAKESPEARE_TOL);
 }
 
+/// The LM's gradients on the GPU when backward frees the graph as it goes and
+/// when it retains it: the same bits. Then a second backward through the
+/// retained graph doubles them. `emb` is left out of the comparison: its
+/// gradient is summed with atomics, in an order that varies between runs.
+fn retained_graph(h: &mut Harness, gpu: Device) {
+    use ferrum_examples::lm::{init_params, lm_loss, LmConfig, TinyLm};
+    h.check_ok("retained graph: LM gradients = freed graph's, bitwise; twice = 2x", || {
+        let cfg = LmConfig {
+            vocab: 17,
+            d_model: 64,
+            n_layers: 3,
+            n_heads: 4,
+            hidden: 160,
+            seq_len: 48,
+            batch: 4,
+            grad_accum: 1,
+            lr: 3e-3,
+            min_lr: 3e-4,
+            warmup_steps: 5,
+            total_steps: 20,
+            weight_decay: 0.1,
+            beta1: 0.9,
+            beta2: 0.95,
+            grad_clip: 1.0,
+            init_seed: 1,
+            data_seed: 2,
+        };
+        let ids = |k: usize| (0..4 * 48).map(|i| ((i * 7 + i / 5 + k) % 17) as i64).collect::<Vec<_>>();
+        let x = Tensor::from_slice(&ids(0), [4, 48], Device::Cpu)?;
+        let y = Tensor::from_slice(&ids(3), [4, 48], Device::Cpu)?;
+        let grads = |retained: usize, last: bool| -> Result<Vec<(String, Vec<f32>)>> {
+            let params = init_params(&cfg)?
+                .into_iter()
+                .map(|(n, t)| Ok((n, ferrum::nn::module::move_tensor(&t, gpu)?)))
+                .collect::<Result<_>>()?;
+            let model = TinyLm::from_params(&cfg, &params)?;
+            GradientTape::with_tape(|tape| {
+                let loss = lm_loss(&model.forward(&x)?, &y)?;
+                for _ in 0..retained {
+                    tape.backward_retain_graph(&loss)?;
+                }
+                if last {
+                    loss.backward()?;
+                }
+                let named = model.named_parameters().iter().filter(|(n, _)| n != "emb");
+                named.map(|(n, t)| Ok((n.clone(), grad(t, n)?.to_vec::<f32>()?))).collect()
+            })
+        };
+        let (freed, kept, twice) = (grads(0, true)?, grads(1, false)?, grads(1, true)?);
+        let mut n = 0;
+        for (((name, f), (_, k)), (_, t)) in freed.iter().zip(&kept).zip(&twice) {
+            let differ = |a: &[f32], b: &[f32], m: f32| a.iter().zip(b).filter(|(a, b)| (*a * m).to_bits() != b.to_bits()).count();
+            let (dk, dt) = (differ(f, k, 1.0), differ(f, t, 2.0));
+            if dk + dt > 0 || f.iter().all(|v| *v == 0.0) {
+                return Err(FerrumError::InternalError {
+                    message: format!("{name}: {dk} retained, {dt} doubled of {} differ, or all zero", f.len()),
+                });
+            }
+            n += f.len();
+        }
+        Ok(format!("{n} elements in {} tensors", freed.len()))
+    });
+}
+
 const TRANSFORMER_CHECKS: [&str; 12] = [
     "transformer step: loss",
     "transformer step: grad embedding",
@@ -3392,6 +3456,7 @@ fn main() -> Result<()> {
 
     // ── train_shakespeare: 20 steps, GPU against CPU ────────────────
     shakespeare_steps(&mut h, gpu);
+    retained_graph(&mut h, gpu);
 
     // ── Tiny transformer: one training step ─────────────────────────
     h.group(&TRANSFORMER_CHECKS, || both(gpu, tiny_transformer_step));
