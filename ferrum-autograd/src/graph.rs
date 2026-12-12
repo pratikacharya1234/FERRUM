@@ -3,7 +3,7 @@
 //! The graph records operations during the forward pass and enables
 //! gradient computation during the backward pass.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
@@ -234,6 +234,27 @@ impl ComputationGraph {
             scope: n.scope,
             })
             .collect()
+    }
+
+    /// Remove `root` and every node it depends on from the graph and return
+    /// them by id. An error, with the graph unchanged, when one of them is
+    /// gone because an earlier backward consumed it.
+    pub(crate) fn take_ancestors(&self, root: NodeId) -> Result<BTreeMap<NodeId, Node>> {
+        let mut nodes = self.nodes.write();
+        let mut seen: BTreeMap<NodeId, ()> = BTreeMap::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if seen.insert(id, ()).is_some() {
+                continue;
+            }
+            let node = nodes.get(&id).ok_or_else(|| ferrum_core::FerrumError::AutogradError {
+                message: "backward through a graph that an earlier backward already consumed; its saved tensors \
+                          are freed. Run the forward pass again, or sum the losses and call backward once"
+                    .into(),
+            })?;
+            stack.extend(node.inputs.iter().copied());
+        }
+        Ok(seen.into_keys().filter_map(|id| nodes.remove(&id).map(|n| (id, n))).collect())
     }
 
     /// Clear the graph (used after backward pass or between iterations).
