@@ -1032,7 +1032,9 @@ extern "C" __global__ void activation_backward_kernel(
     float d;
     if (op == 0) {
         float cdf = 0.5f * erfcf(-x * 0.70710678118654752f);
-        d = cdf + x * 0.39894228040143268f * expf(-0.5f * x * x);
+        // Explicit fma: with `cdf` used only here the compiler may fuse its
+        // product instead, which rounds differently from activation_kernel.
+        d = fmaf(x * 0.39894228040143268f, expf(-0.5f * x * x), cdf);
     } else {
         float s = 1.0f / (1.0f + expf(-x));
         d = s * (1.0f + x * (1.0f - s));
