@@ -20,7 +20,9 @@ use crate::graph::{ComputationGraph, Node, NodeId};
 /// The nodes `output` depends on are consumed: each node, the tensors it saved
 /// and the gradient of its output are freed once its backward has run. Only
 /// leaves keep a gradient, and a second backward through the same nodes is an
-/// error. Nodes `output` does not depend on stay in the graph.
+/// error. Nodes `output` does not depend on stay in the graph. `retain_graph`
+/// keeps the nodes and what they saved, so backward can run through them again;
+/// the gradients are the same either way.
 ///
 /// # Arguments
 ///
@@ -37,7 +39,7 @@ use crate::graph::{ComputationGraph, Node, NodeId};
 ///     for (input, grad_input) in zip(node.inputs, grad_inputs):
 ///         grad_table[input] += grad_input
 /// ```
-pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
+pub fn backward(output: &Tensor, graph: &ComputationGraph, retain_graph: bool) -> Result<()> {
     // Disable autograd during backward pass to prevent recording gradient operations
     let _guard = ferrum_core::autograd_ops::NoGradGuard::new();
 
@@ -64,7 +66,7 @@ pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
     // increase in creation order and an input's producer is always older, so
     // decreasing id is a reverse topological order, and the same one on every
     // run (the order decides how gradients reaching one tensor are summed).
-    let mut nodes = graph.take_ancestors(root)?;
+    let mut nodes = graph.take_ancestors(root, retain_graph)?;
 
     // Gradient of each node's output, removed when the node consumes it.
     let mut grad_table: HashMap<NodeId, Tensor> = HashMap::new();

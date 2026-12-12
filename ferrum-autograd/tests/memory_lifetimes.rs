@@ -52,6 +52,35 @@ fn second_backward_errors_and_independent_losses_accumulate() {
     .unwrap();
 }
 
+/// A retained graph gives the same gradient bits, can be used again (adding to
+/// `.grad()`), and is freed by a last plain backward.
+#[test]
+fn retained_graph_can_be_used_again() {
+    let run = |retain: usize| -> Result<(Vec<f32>, usize)> {
+        GradientTape::with_tape(|tape| {
+            let x = leaf(&[0.3, -1.7, 2.9, 0.1]);
+            let loss = x.mul(&x)?.reshape(vec![2, 2])?.matmul(&x.exp()?.reshape(vec![2, 2])?)?.sum()?;
+            let n = tape.len();
+            for _ in 0..retain {
+                tape.backward_retain_graph(&loss)?;
+                assert_eq!(tape.len(), n);
+            }
+            if retain != 1 {
+                loss.backward()?;
+                assert!(tape.is_empty());
+            }
+            Ok((x.grad().unwrap().to_vec::<f32>()?, n))
+        })
+    };
+    let bits = |v: &[f32], k: f32| v.iter().map(|x| (x * k).to_bits()).collect::<Vec<_>>();
+    let once = run(0).unwrap().0;
+    assert_eq!(bits(&run(1).unwrap().0, 1.0), bits(&once, 1.0), "retained vs consumed");
+    let four = run(3).unwrap().0;
+    for (a, b) in four.iter().zip(&once) {
+        assert!((a - 4.0 * b).abs() <= 1e-5 * b.abs() * 4.0, "{a} vs 4 x {b}");
+    }
+}
+
 /// `gradient` answers for leaves and refuses an intermediate result, whose
 /// gradient is not kept, instead of returning zeros for it.
 #[test]
