@@ -168,6 +168,7 @@ fn main() -> ferrum::core::Result<()> {
         hidden: 344,
         seq_len: a.seq,
         batch: a.batch,
+        grad_accum: 1,
         lr: 3e-3,
         min_lr: 3e-4,
         // The schedule does not change the work done per step.

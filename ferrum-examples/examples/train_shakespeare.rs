@@ -26,6 +26,13 @@
 //! (the first steps include one-time GPU kernel compilation), counting step
 //! time only (forward, backward, clip, update), not evaluation or checkpoints.
 //!
+//! `--grad-accum N` (default 1) adds the gradients of N batches of `--batch`
+//! windows, each loss divided by N, before one clip and update: an effective
+//! batch of `N * --batch` in the memory of one `--batch`.
+//!
+//! When the GPU runs out of memory the run prints the requested, free and total
+//! bytes and exits with status 2.
+//!
 //! `--stop-at N` ends the run after step N (checkpoint written), and
 //! `--resume` continues from `checkpoint.ckpt` in `--out`, appending to
 //! `metrics.jsonl`. `--steps` is the schedule length and must be the same.
@@ -50,6 +57,7 @@ struct Args {
     steps: usize,
     warmup: usize,
     batch: usize,
+    grad_accum: usize,
     seq: usize,
     d_model: usize,
     n_layers: usize,
@@ -94,6 +102,7 @@ fn parse_args() -> Args {
         steps: 2000,
         warmup: 100,
         batch: 16,
+        grad_accum: 1,
         seq: 128,
         d_model: 128,
         n_layers: 5,
@@ -123,6 +132,7 @@ fn parse_args() -> Args {
             "--steps" => a.steps = n(),
             "--warmup" => a.warmup = n(),
             "--batch" => a.batch = n(),
+            "--grad-accum" => a.grad_accum = n(),
             "--seq" => a.seq = n(),
             "--d-model" => a.d_model = n(),
             "--layers" => a.n_layers = n(),
@@ -140,6 +150,7 @@ fn parse_args() -> Args {
         }
     }
     assert!(!a.data.as_os_str().is_empty(), "--data is required");
+    assert!(a.grad_accum > 0, "--grad-accum must be at least 1");
     a
 }
 
@@ -170,6 +181,7 @@ fn run() -> ferrum::core::Result<()> {
         hidden: a.hidden,
         seq_len: a.seq,
         batch: a.batch,
+        grad_accum: a.grad_accum,
         lr: a.lr,
         min_lr: a.lr / 10.0,
         warmup_steps: a.warmup,
@@ -225,7 +237,7 @@ fn run() -> ferrum::core::Result<()> {
     let mut losses = Vec::new();
     // Throughput: step time (forward, backward, clip, update; no eval or
     // checkpoint) summed over the steps after the first 10 of this run.
-    let tokens_per_step = (cfg.batch * cfg.seq_len) as f64;
+    let tokens_per_step = (cfg.batch * cfg.grad_accum * cfg.seq_len) as f64;
     let (mut timed_steps, mut timed_secs) = (0usize, 0.0f64);
     while trainer.step < end {
         let s = trainer.train_step()?;
