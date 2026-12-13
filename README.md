@@ -37,7 +37,32 @@ FERRUM is an **experimental** deep learning framework written entirely in Rust:
 
 This README describes FERRUM 0.5.1 (2026-12-07). What changed in
 each release, including breaking changes and the 0.3.0 bugs that 0.4.0 fixes,
-is in [CHANGELOG.md](CHANGELOG.md).
+is in [CHANGELOG.md](CHANGELOG.md). Work since 0.5.1, not yet released, is
+listed under [Since 0.5.1](#since-051-unreleased-as-of-2026-12-13).
+
+### Since 0.5.1 (unreleased, as of 2026-12-13)
+
+On the `perf-m1` branch; none of it is in `main` or a release yet. The
+speed figures elsewhere in this README are from 0.5.1 and have not been
+re-measured on this work. `gpu_smoke` counts are from Colab T4 runs of each
+step's branch.
+
+| Step | What changed | `gpu_smoke` (T4) |
+|---|---|---|
+| perf-b3 | Per-launch GPU attribution: op, phase, layer, operand shapes, achieved bandwidth | — |
+| perf-b4, b5 | Contiguous, broadcast and strided kernels for add/sub/mul/div | — |
+| perf-b6 | matmul reads transposed and strided operands in place | — |
+| perf-b7 | No gradient (and no launch) for operands that do not require one | — |
+| perf-b8 | Fused RMSNorm forward/backward, fixed-order `dw`; `FERRUM_RMSNORM_COMPOSED=1` turns it off | 487 passed, 0 failed |
+| perf-b9 | Multi-tensor AdamW and gradient-norm kernels; `FERRUM_OPTIM_COMPOSED=1` turns them off | 507 passed, 0 failed |
+| perf-b10 | Fused RoPE forward/backward; `FERRUM_ROPE_COMPOSED=1` | 540 passed, 0 failed |
+| perf-b11 | Fused attention scale, mask and softmax; `FERRUM_ATTN_SOFTMAX_COMPOSED=1` | 583 passed, 0 failed |
+| gate1 | `train_shakespeare.py --allow-tf32` (counterpart of `FERRUM_ALLOW_TF32=1`) | — |
+| perf-m1 | Memory: backward frees each node once used; nodes keep only what their backward reads; GELU/SiLU backward in one kernel; `train_shakespeare --grad-accum N`; allocation failures report requested/free/total bytes; `gpu::memory_stats` peak; `GradientTape::backward_retain_graph` | not yet run (586 checks expected) |
+
+perf-b12 (fused SwiGLU, 595 passed on a T4) is on its own branch and not in
+`perf-m1`. The last perf-m1 commits (GELU backward rounding, peak memory
+stats, retained graph) have not yet run on a GPU.
 
 ---
 
