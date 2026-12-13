@@ -92,7 +92,7 @@ impl GpuBackend for CudaComputeBackend {
         n: usize,
     ) -> Result<(), String> {
         let handle = cublas_for_matmul()?;
-        ferrum_core::gpu::record_op(ferrum_core::gpu::GpuEvent::Cublas, "gemm", 0, || handle
+        ferrum_core::gpu::record_op_desc(ferrum_core::gpu::GpuEvent::Cublas, "gemm", 0, || Some(gemm_desc(1, m, k, n)), || handle
             .sgemm(
                 false,
                 false,
@@ -124,7 +124,7 @@ impl GpuBackend for CudaComputeBackend {
         let as_i32 = |v: usize, what: &str| i32::try_from(v).map_err(|_| format!("{what} {v} exceeds i32"));
         let handle = cublas_for_matmul()?;
         let (bi, mi, ki, ni) = (as_i32(batch, "batch")?, as_i32(m, "m")?, as_i32(k, "k")?, as_i32(n, "n")?);
-        ferrum_core::gpu::record_op(ferrum_core::gpu::GpuEvent::Cublas, "gemm_batched", 0, || {
+        ferrum_core::gpu::record_op_desc(ferrum_core::gpu::GpuEvent::Cublas, "gemm_batched", 0, || Some(gemm_desc(batch, m, k, n)), || {
             handle.sgemm_strided_batched(
                 mi,
                 ni,
@@ -143,6 +143,40 @@ impl GpuBackend for CudaComputeBackend {
         .map_err(|e| format!("cublasSgemmStridedBatched: {e}"))
     }
 
+    fn supports_gemm_strided(&self) -> bool {
+        true
+    }
+
+    fn gemm_strided_f32(
+        &self,
+        a: ferrum_core::gpu::GemmOperand,
+        b: ferrum_core::gpu::GemmOperand,
+        c: u64,
+        stride_c: usize,
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        let i32_of = |v: usize, what: &str| i32::try_from(v).map_err(|_| format!("{what} {v} exceeds i32"));
+        let i64_of = |v: usize, what: &str| i64::try_from(v).map_err(|_| format!("{what} {v} exceeds i64"));
+        let (mi, ki, ni, bi) = (i32_of(m, "m")?, i32_of(k, "k")?, i32_of(n, "n")?, i32_of(batch, "batch")?);
+        let (lda, ldb) = (i32_of(a.ld, "lda")?, i32_of(b.ld, "ldb")?);
+        let handle = cublas_for_matmul()?;
+        let desc = || Some(gemm_strided_desc(&a, &b, stride_c, batch, m, k, n));
+        if batch == 1 {
+            return ferrum_core::gpu::record_op_desc(ferrum_core::gpu::GpuEvent::Cublas, "gemm", 0, desc, || {
+                handle.sgemm(a.trans, b.trans, mi, ni, ki, 1.0, a.ptr, lda, b.ptr, ldb, 0.0, c, ni)
+            })
+            .map_err(|e| format!("cublasSgemm: {e}"));
+        }
+        let (sa, sb, sc) = (i64_of(a.batch_stride, "stride_a")?, i64_of(b.batch_stride, "stride_b")?, i64_of(stride_c, "stride_c")?);
+        ferrum_core::gpu::record_op_desc(ferrum_core::gpu::GpuEvent::Cublas, "gemm_batched", 0, desc, || {
+            handle.sgemm_strided_batched_ex(a.trans, b.trans, mi, ni, ki, 1.0, a.ptr, lda, sa, b.ptr, ldb, sb, 0.0, c, ni, sc, bi)
+        })
+        .map_err(|e| format!("cublasSgemmStridedBatched: {e}"))
+    }
+
     fn binary_f32(
         &self,
         a: u64,
@@ -153,8 +187,17 @@ impl GpuBackend for CudaComputeBackend {
         b_strides: &[usize],
         op: GpuBinaryOp,
     ) -> Result<(), String> {
-        kernel_launch::launch_strided_binary(a, b, out, op as u32, dims, a_strides, b_strides)
-            .map_err(|e| format!("strided_binary_kernel: {e}"))
+        // Contiguous same-shape inputs (both `Tensor::cuda_binary` and
+        // `cuda_binary_inplace` come through here) take the flat kernel;
+        // broadcast and strided views take the broadcast path (row, column
+        // or general kernel after coalescing; the old strided kernel is its
+        // fallback).
+        if kernel_launch::flat_binary_applies(op as u32, dims, a_strides, b_strides) {
+            return kernel_launch::launch_flat_binary(a, b, out, op as u32, dims, a_strides, b_strides)
+                .map_err(|e| format!("flat_binary_kernel: {e}"));
+        }
+        kernel_launch::launch_broadcast_binary(a, b, out, op as u32, dims, a_strides, b_strides)
+            .map_err(|e| format!("broadcast binary kernel: {e}"))
     }
 
     fn unary_f32(&self, input: u64, out: u64, n: usize, op: GpuUnaryOp) -> Result<(), String> {
@@ -219,9 +262,73 @@ impl GpuBackend for CudaComputeBackend {
         kernel_launch::launch_softmax_backward(y, g, dx, rows, len).map_err(|e| format!("softmax_backward: {e}"))
     }
 
+    fn multi_sumsq_f32(
+        &self,
+        tab: u64,
+        chunks: u64,
+        nchunks: usize,
+        partial: u64,
+        out: u64,
+        clip: u64,
+        max_norm: f64,
+        elements: u64,
+    ) -> Result<(), String> {
+        kernel_launch::launch_multi_sumsq(tab, chunks, nchunks, partial, out, clip, max_norm, elements)
+            .map_err(|e| format!("multi_sumsq: {e}"))
+    }
+
+    fn multi_adamw_f32(
+        &self,
+        tab: u64,
+        chunks: u64,
+        nchunks: usize,
+        clip: u64,
+        s: ferrum_core::gpu::MtAdamwScalars,
+        elements: u64,
+    ) -> Result<(), String> {
+        kernel_launch::launch_multi_adamw(tab, chunks, nchunks, clip, s, elements).map_err(|e| format!("multi_adamw: {e}"))
+    }
+
+    fn attn_softmax_f32(&self, x: u64, mask: u64, y: u64, rows: usize, len: usize, mask_rows: usize, scale: f32) -> Result<(), String> {
+        kernel_launch::launch_attn_softmax(x, mask, y, rows, len, mask_rows, scale).map_err(|e| format!("attn_softmax: {e}"))
+    }
+
+    fn attn_softmax_backward_f32(&self, y: u64, g: u64, dx: u64, rows: usize, len: usize, scale: f32) -> Result<(), String> {
+        kernel_launch::launch_attn_softmax_backward(y, g, dx, rows, len, scale).map_err(|e| format!("attn_softmax_backward: {e}"))
+    }
+
+    fn rope_f32(&self, x: u64, cos: u64, sin: u64, y: u64, dims: [usize; 4], strides: [i64; 4], backward: bool) -> Result<(), String> {
+        kernel_launch::launch_rope(x, cos, sin, y, dims, strides, backward).map_err(|e| format!("rope: {e}"))
+    }
+
+    fn rms_norm_f32(&self, x: u64, w: u64, y: u64, rstd: u64, rows: usize, len: usize, eps: f32) -> Result<(), String> {
+        kernel_launch::launch_rms_norm(x, w, y, rstd, rows, len, eps).map_err(|e| format!("rms_norm: {e}"))
+    }
+
+    fn rms_norm_backward_f32(
+        &self,
+        x: u64,
+        w: u64,
+        g: u64,
+        rstd: u64,
+        dx: u64,
+        part: u64,
+        dw: u64,
+        rows: usize,
+        len: usize,
+    ) -> Result<(), String> {
+        kernel_launch::launch_rms_norm_backward(x, w, g, rstd, dx, part, dw, rows, len)
+            .map_err(|e| format!("rms_norm_backward: {e}"))
+    }
+
     fn activation_f32(&self, input: u64, out: u64, deriv: u64, n: usize, op: GpuActivation) -> Result<(), String> {
         kernel_launch::launch_activation(input, out, deriv, op as u32, n)
             .map_err(|e| format!("activation_kernel: {e}"))
+    }
+
+    fn activation_backward_f32(&self, x: u64, grad: u64, out: u64, n: usize, op: GpuActivation) -> Result<(), String> {
+        kernel_launch::launch_activation_backward(x, grad, out, op as u32, n)
+            .map_err(|e| format!("activation_backward_kernel: {e}"))
     }
 
     fn relu_backward_f32(&self, x: u64, grad: u64, out: u64, n: usize) -> Result<(), String> {
@@ -265,4 +372,35 @@ impl GpuBackend for CudaComputeBackend {
 /// registered). Safe to call multiple times.
 pub fn register_gpu_backend() -> bool {
     ferrum_core::gpu::register_gpu_backend(Box::new(CudaComputeBackend))
+}
+
+/// Attribution of a [`GpuBackend::gemm_strided_f32`] call. Flags: the
+/// transpose of each operand in row-major terms (`NN`, `NT`, `TN`, `TT`;
+/// `T` = read as the transpose of its stored matrix), the leading dimensions
+/// and, when batched, the batch strides of A, B and C in elements.
+fn gemm_strided_desc(
+    a: &ferrum_core::gpu::GemmOperand,
+    b: &ferrum_core::gpu::GemmOperand,
+    stride_c: usize,
+    batch: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> ferrum_core::gpu::LaunchDesc {
+    let t = |x: bool| if x { 'T' } else { 'N' };
+    let mut flags = format!("{}{},lda={},ldb={}", t(a.trans), t(b.trans), a.ld, b.ld);
+    if batch > 1 {
+        flags.push_str(&format!(",bs={}/{}/{}", a.batch_stride, b.batch_stride, stride_c));
+    }
+    ferrum_core::gpu::LaunchDesc { flags, ..gemm_desc(batch, m, k, n) }
+}
+
+/// Attribution description of `batch` row-major `[m,k] @ [k,n]` products:
+/// reads both operands, writes the result.
+fn gemm_desc(batch: usize, m: usize, k: usize, n: usize) -> ferrum_core::gpu::LaunchDesc {
+    ferrum_core::gpu::LaunchDesc {
+        sig: if batch == 1 { format!("[{m},{k}]@[{k},{n}]") } else { format!("{batch}x[{m},{k}]@[{k},{n}]") },
+        flags: "contig".into(),
+        bytes: 4 * batch as u64 * (m * k + k * n + m * n) as u64,
+    }
 }

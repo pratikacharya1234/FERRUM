@@ -31,9 +31,31 @@ pub trait BackwardFn: Send + Sync {
         saved_tensors: &[Tensor],
         grad_output: &Tensor,
     ) -> Result<Vec<Option<Tensor>>>;
-    
+
+    /// [`Self::backward`], told which inputs need a gradient: `needs[i]` is
+    /// false when input `i` does not require grad, and the function may then
+    /// return `None` for it without computing it. `needs` is empty when the
+    /// caller does not know; then every gradient is wanted. The default
+    /// computes all of them; [`AddBackward`], [`SubBackward`],
+    /// [`MulBackward`], [`DivBackward`] and [`MatMulBackward`] skip.
+    fn backward_needed(
+        &self,
+        saved_tensors: &[Tensor],
+        grad_output: &Tensor,
+        needs: &[bool],
+    ) -> Result<Vec<Option<Tensor>>> {
+        let _ = needs;
+        self.backward(saved_tensors, grad_output)
+    }
+
     /// Clone into a boxed trait object.
     fn clone_box(&self) -> Box<dyn BackwardFn>;
+}
+
+/// Whether input `i` needs a gradient (`needs` empty: every input does).
+#[inline]
+pub fn input_needed(needs: &[bool], i: usize) -> bool {
+    needs.get(i).copied().unwrap_or(true)
 }
 
 // ============================================================================
@@ -140,9 +162,9 @@ pub fn new_tensor_id() -> u64 {
 /// The output_tensor_id should be the tensor_id of the result tensor.
 ///
 /// `inputs` are the tensors the op consumed, in the same order as the
-/// gradients returned by `backward`. They are stored separately from
-/// `saved_tensors` so that gradients reach the inputs even when the op
-/// saves nothing (e.g. sum, neg, exp).
+/// gradients returned by `backward`; the tape uses them to route gradients
+/// and keeps only the leaves. `saved_tensors` is what `backward` reads, and
+/// nothing else: it stays in memory until the node's backward has run.
 pub fn record_operation(
     backward_fn: Box<dyn BackwardFn>,
     inputs: &[&Tensor],
@@ -270,10 +292,14 @@ pub struct AddBackward {
 impl BackwardFn for AddBackward {
     fn name(&self) -> &'static str { "add_backward" }
     
-    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
-        let grad_a = reduce_to_shape(grad_output, &self.a_shape)?;
-        let grad_b = reduce_to_shape(grad_output, &self.b_shape)?;
-        Ok(vec![Some(grad_a), Some(grad_b)])
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, _saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        let grad_a = if input_needed(needs, 0) { Some(reduce_to_shape(grad_output, &self.a_shape)?) } else { None };
+        let grad_b = if input_needed(needs, 1) { Some(reduce_to_shape(grad_output, &self.b_shape)?) } else { None };
+        Ok(vec![grad_a, grad_b])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
@@ -291,10 +317,15 @@ pub struct SubBackward {
 impl BackwardFn for SubBackward {
     fn name(&self) -> &'static str { "sub_backward" }
     
-    fn backward(&self, _saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
-        let grad_a = reduce_to_shape(grad_output, &self.a_shape)?;
-        let grad_b = reduce_to_shape(&grad_output.neg()?, &self.b_shape)?;
-        Ok(vec![Some(grad_a), Some(grad_b)])
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, _saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        let grad_a = if input_needed(needs, 0) { Some(reduce_to_shape(grad_output, &self.a_shape)?) } else { None };
+        let grad_b =
+            if input_needed(needs, 1) { Some(reduce_to_shape(&grad_output.neg()?, &self.b_shape)?) } else { None };
+        Ok(vec![grad_a, grad_b])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
@@ -302,18 +333,75 @@ impl BackwardFn for SubBackward {
     }
 }
 
+/// What the backward of a two-operand product reads: `b` for the gradient of
+/// `a`, and `a` for the gradient of `b` (or `b` too, for a quotient). An operand
+/// no needed gradient reads is not saved, only its shape is kept.
+#[derive(Clone)]
+pub struct SavedOperands {
+    a_shape: Shape,
+    b_shape: Shape,
+    has_a: bool,
+}
+
+impl SavedOperands {
+    fn new(a: &Tensor, b: &Tensor, save_a: bool, save_b: bool) -> (Self, Vec<Tensor>) {
+        let mut saved = Vec::with_capacity(2);
+        if save_a {
+            saved.push(a.detach());
+        }
+        if save_b {
+            saved.push(b.detach());
+        }
+        (Self { a_shape: a.shape_obj().clone(), b_shape: b.shape_obj().clone(), has_a: save_a }, saved)
+    }
+
+    fn a<'a>(&self, saved: &'a [Tensor]) -> Result<&'a Tensor> {
+        saved.first().filter(|_| self.has_a).ok_or_else(Self::missing)
+    }
+
+    fn b<'a>(&self, saved: &'a [Tensor]) -> Result<&'a Tensor> {
+        saved.get(self.has_a as usize).ok_or_else(Self::missing)
+    }
+
+    fn missing() -> crate::FerrumError {
+        crate::FerrumError::AutogradError { message: "backward needs an operand the forward did not save".into() }
+    }
+
+    /// Which gradients to compute: those asked for (`needs`), or with an
+    /// unknown `needs`, those whose operands were saved.
+    fn wanted(&self, saved: &[Tensor], needs: &[bool]) -> (bool, bool) {
+        if needs.is_empty() {
+            (self.b(saved).is_ok(), self.a(saved).is_ok())
+        } else {
+            (input_needed(needs, 0), input_needed(needs, 1))
+        }
+    }
+}
+
 /// Multiplication backward: ∂(a*b)/∂a = b, ∂(a*b)/∂b = a
 #[derive(Clone)]
-pub struct MulBackward;
+pub struct MulBackward(SavedOperands);
+
+impl MulBackward {
+    /// The backward of `a * b` and the tensors to save for it.
+    pub fn record(a: &Tensor, b: &Tensor) -> (Self, Vec<Tensor>) {
+        let (ops, saved) = SavedOperands::new(a, b, b.requires_grad(), a.requires_grad());
+        (Self(ops), saved)
+    }
+}
 
 impl BackwardFn for MulBackward {
     fn name(&self) -> &'static str { "mul_backward" }
     
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
-        let (a, b) = (&saved[0], &saved[1]);
-        let grad_a = reduce_to_shape(&grad_output.mul(b)?, a.shape_obj())?;
-        let grad_b = reduce_to_shape(&grad_output.mul(a)?, b.shape_obj())?;
-        Ok(vec![Some(grad_a), Some(grad_b)])
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        let (want_a, want_b) = self.0.wanted(saved, needs);
+        let grad_a = if want_a { Some(reduce_to_shape(&grad_output.mul(self.0.b(saved)?)?, &self.0.a_shape)?) } else { None };
+        let grad_b = if want_b { Some(reduce_to_shape(&grad_output.mul(self.0.a(saved)?)?, &self.0.b_shape)?) } else { None };
+        Ok(vec![grad_a, grad_b])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
@@ -323,17 +411,34 @@ impl BackwardFn for MulBackward {
 
 /// Division backward: ∂(a/b)/∂a = 1/b, ∂(a/b)/∂b = -a/b²
 #[derive(Clone)]
-pub struct DivBackward;
+pub struct DivBackward(SavedOperands);
+
+impl DivBackward {
+    /// The backward of `a / b` and the tensors to save for it.
+    pub fn record(a: &Tensor, b: &Tensor) -> (Self, Vec<Tensor>) {
+        let (ops, saved) = SavedOperands::new(a, b, b.requires_grad(), true);
+        (Self(ops), saved)
+    }
+}
 
 impl BackwardFn for DivBackward {
     fn name(&self) -> &'static str { "div_backward" }
     
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
-        let (a, b) = (&saved[0], &saved[1]);
-        let grad_a = reduce_to_shape(&grad_output.div(b)?, a.shape_obj())?;
-        let b_sq = b.pow(2.0)?;
-        let grad_b = reduce_to_shape(&grad_output.mul(&a.neg()?)?.div(&b_sq)?, b.shape_obj())?;
-        Ok(vec![Some(grad_a), Some(grad_b)])
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        let (want_a, want_b) = self.0.wanted(saved, needs);
+        let b = self.0.b(saved)?;
+        let grad_a = if want_a { Some(reduce_to_shape(&grad_output.div(b)?, &self.0.a_shape)?) } else { None };
+        let grad_b = if want_b {
+            let b_sq = b.pow(2.0)?;
+            Some(reduce_to_shape(&grad_output.mul(&self.0.a(saved)?.neg()?)?.div(&b_sq)?, &self.0.b_shape)?)
+        } else {
+            None
+        };
+        Ok(vec![grad_a, grad_b])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
@@ -346,19 +451,36 @@ impl BackwardFn for DivBackward {
 /// `grad_a = grad @ bᵀ`, `grad_b = aᵀ @ grad` (transposing the last two dims),
 /// each summed over the batch dimensions its operand was broadcast along.
 #[derive(Clone)]
-pub struct MatMulBackward;
+pub struct MatMulBackward(SavedOperands);
+
+impl MatMulBackward {
+    /// The backward of `a @ b` and the tensors to save for it.
+    pub fn record(a: &Tensor, b: &Tensor) -> (Self, Vec<Tensor>) {
+        let (ops, saved) = SavedOperands::new(a, b, b.requires_grad(), a.requires_grad());
+        (Self(ops), saved)
+    }
+}
 
 impl BackwardFn for MatMulBackward {
     fn name(&self) -> &'static str { "matmul_backward" }
     
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
-        let (a, b) = (&saved[0], &saved[1]);
-        let grad_a = grad_output.matmul(&b.transpose(-1, -2)?)?;
-        let grad_b = a.transpose(-1, -2)?.matmul(grad_output)?;
-        Ok(vec![
-            Some(reduce_to_shape(&grad_a, a.shape_obj())?),
-            Some(reduce_to_shape(&grad_b, b.shape_obj())?),
-        ])
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        let (want_a, want_b) = self.0.wanted(saved, needs);
+        let grad_a = if want_a {
+            Some(reduce_to_shape(&grad_output.matmul(&self.0.b(saved)?.transpose(-1, -2)?)?, &self.0.a_shape)?)
+        } else {
+            None
+        };
+        let grad_b = if want_b {
+            Some(reduce_to_shape(&self.0.a(saved)?.transpose(-1, -2)?.matmul(grad_output)?, &self.0.b_shape)?)
+        } else {
+            None
+        };
+        Ok(vec![grad_a, grad_b])
     }
     
     fn clone_box(&self) -> Box<dyn BackwardFn> {
@@ -794,6 +916,40 @@ pub fn record_elementwise(
     Ok(out)
 }
 
+/// GELU / SiLU backward on CUDA ([`Tensor::cuda_activation_backward`]):
+/// `grad * op'(x)`, the derivative recomputed from the saved input.
+#[derive(Clone)]
+pub struct ActivationBackward {
+    pub op: crate::gpu::GpuActivation,
+}
+
+impl BackwardFn for ActivationBackward {
+    fn name(&self) -> &'static str {
+        match self.op {
+            crate::gpu::GpuActivation::Gelu => "gelu_backward",
+            crate::gpu::GpuActivation::Silu => "silu_backward",
+        }
+    }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        Ok(vec![Some(saved[0].cuda_activation_backward(grad_output, self.op)?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record `out = op(input)` from [`Tensor::cuda_activation`].
+pub fn record_activation(input: &Tensor, out: Tensor, op: crate::gpu::GpuActivation) -> Result<Tensor> {
+    if !needs_grad(input) {
+        return Ok(out);
+    }
+    let out = out.into_op_output();
+    record_operation(Box::new(ActivationBackward { op }), &[input], out.autograd_id(), vec![input.detach()]);
+    Ok(out)
+}
+
 /// Softmax backward along `dim`, from the saved output `y = softmax(x)`:
 /// `grad_x = y * (grad_y - sum(grad_y * y, dim))`.
 #[derive(Clone)]
@@ -841,6 +997,146 @@ pub fn record_softmax(input: &Tensor, out: Tensor, dim: usize) -> Result<Tensor>
         &[input],
         out.autograd_id(),
         vec![out.detach()],
+    );
+    Ok(out)
+}
+
+/// Fused attention softmax backward on CUDA
+/// ([`Tensor::cuda_attn_softmax_backward`]): `dx = softmax_backward(y, dy)
+/// * f32(scale)` in one launch. Input: `x` (0). Saved: the forward output
+/// `y`. The mask gets no gradient. Nothing runs when `x`'s gradient is not
+/// needed.
+#[derive(Clone)]
+pub struct AttnSoftmaxBackward {
+    /// The forward's scale, rounded to f32 by the kernel (as `mul_scalar`).
+    pub scale: f64,
+}
+
+impl BackwardFn for AttnSoftmaxBackward {
+    fn name(&self) -> &'static str { "attn_softmax_backward" }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        if !input_needed(needs, 0) {
+            return Ok(vec![None]);
+        }
+        Ok(vec![Some(saved[0].cuda_attn_softmax_backward(grad_output, self.scale)?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record a fused attention softmax whose output `out` came from
+/// [`Tensor::cuda_attn_softmax`] on `input` with `scale` and `mask`.
+/// Records nothing (returns `out` unchanged) when `input` does not require
+/// grad. The mask must not require grad: it gets none (an error if it
+/// does, rather than a silently missing gradient).
+pub fn record_attn_softmax(input: &Tensor, mask: Option<&Tensor>, scale: f64, out: Tensor) -> Result<Tensor> {
+    if mask.is_some_and(|m| m.requires_grad()) {
+        return Err(crate::FerrumError::InvalidShape {
+            message: "attn_softmax: the fused kernel gives the mask no gradient; it must not require grad".into(),
+        });
+    }
+    if !(is_autograd_enabled() && input.requires_grad()) {
+        return Ok(out);
+    }
+    let out = out.into_op_output();
+    record_operation(Box::new(AttnSoftmaxBackward { scale }), &[input], out.autograd_id(), vec![out.detach()]);
+    Ok(out)
+}
+
+/// Fused rotary embedding backward on CUDA ([`Tensor::cuda_rope`] with
+/// `backward`): `dx = dy*cos + rot^T(dy*sin)`. Input: `x` (0). Saved: the
+/// `cos` and `sin` tables, which get no gradient. One launch, and none when
+/// `x`'s gradient is not needed.
+#[derive(Clone)]
+pub struct RopeBackward;
+
+impl BackwardFn for RopeBackward {
+    fn name(&self) -> &'static str { "rope_backward" }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        if !input_needed(needs, 0) {
+            return Ok(vec![None]);
+        }
+        Ok(vec![Some(grad_output.cuda_rope(&saved[0], &saved[1], true)?)])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record a fused rotary embedding whose output `out` came from
+/// [`Tensor::cuda_rope`] on `input` with the tables `cos` and `sin`.
+/// Records nothing (returns `out` unchanged) when `input` does not require
+/// grad. The tables must not require grad: they get none (an error if they
+/// do, rather than a silently missing gradient).
+pub fn record_rope(input: &Tensor, cos: &Tensor, sin: &Tensor, out: Tensor) -> Result<Tensor> {
+    if cos.requires_grad() || sin.requires_grad() {
+        return Err(crate::FerrumError::InvalidShape { message: "rope: the fused kernel gives cos and sin no gradient; they must not require grad".into() });
+    }
+    if !(is_autograd_enabled() && input.requires_grad()) {
+        return Ok(out);
+    }
+    let out = out.into_op_output();
+    record_operation(Box::new(RopeBackward), &[input], out.autograd_id(), vec![cos.detach(), sin.detach()]);
+    Ok(out)
+}
+
+/// Fused RMSNorm backward on CUDA ([`Tensor::cuda_rms_norm_backward`]).
+/// Inputs: the norm input `x` (0) and the weight (1). Saved: `x`, the
+/// weight and the forward's per-row `rstd`. Only the gradients of inputs
+/// that require grad are computed: without the weight's, dw (and its
+/// second launch) is skipped; without x's, dx is not written.
+#[derive(Clone)]
+pub struct RmsNormBackward;
+
+impl BackwardFn for RmsNormBackward {
+    fn name(&self) -> &'static str { "rms_norm_backward" }
+
+    fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.backward_needed(saved, grad_output, &[])
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        let (dx, dw) = saved[0].cuda_rms_norm_backward(
+            &saved[1],
+            &saved[2],
+            grad_output,
+            input_needed(needs, 0),
+            input_needed(needs, 1),
+        )?;
+        Ok(vec![dx, dw])
+    }
+
+    fn clone_box(&self) -> Box<dyn BackwardFn> {
+        Box::new(self.clone())
+    }
+}
+
+/// Record a fused RMSNorm whose output `out` and per-row `rstd` came from
+/// [`Tensor::cuda_rms_norm`] on `input` and `weight`. Returns `out`
+/// unchanged when neither input requires grad.
+pub fn record_rms_norm(input: &Tensor, weight: &Tensor, out: Tensor, rstd: Tensor) -> Result<Tensor> {
+    if !(is_autograd_enabled() && (input.requires_grad() || weight.requires_grad())) {
+        return Ok(out);
+    }
+    let out = out.into_op_output();
+    record_operation(
+        Box::new(RmsNormBackward),
+        &[input, weight],
+        out.autograd_id(),
+        vec![input.detach(), weight.detach(), rstd],
     );
     Ok(out)
 }

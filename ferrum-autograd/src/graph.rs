@@ -3,7 +3,7 @@
 //! The graph records operations during the forward pass and enables
 //! gradient computation during the backward pass.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
@@ -49,11 +49,16 @@ pub struct Node {
     /// Saved tensors needed for backward computation (values used by the
     /// backward formula). These do NOT receive gradients.
     pub saved_tensors: Vec<Tensor>,
-    /// The input tensors, positionally aligned with the gradients returned by
-    /// `function.backward`. Gradients are written to these tensors (leaves
-    /// and intermediates that require grad).
-    pub input_tensors: Vec<Tensor>,
-    /// Producer node of each input, positionally aligned with `input_tensors`
+    /// The leaf inputs that receive a gradient in `.grad()`, positionally
+    /// aligned with the gradients returned by `function.backward`. `None` for
+    /// an input another node produced (its gradient goes to that node) and
+    /// for one that does not require grad, so the node does not keep those
+    /// tensors alive: what the backward reads is in `saved_tensors`.
+    pub leaf_inputs: Vec<Option<Tensor>>,
+    /// Whether each input requires grad. Empty when the inputs were not
+    /// recorded: then every gradient is computed.
+    pub needs_grad: SmallVec<[bool; 4]>,
+    /// Producer node of each input, positionally aligned with `leaf_inputs`
     /// (`None` for inputs with no producer, i.e. leaves).
     pub input_node_ids: Vec<Option<NodeId>>,
     /// The layer scope (`ferrum_core::gpu::layer_scope`) that was current
@@ -75,7 +80,8 @@ impl Node {
             inputs,
             num_outputs: 1,
             saved_tensors,
-            input_tensors: Vec::new(),
+            leaf_inputs: Vec::new(),
+            needs_grad: SmallVec::new(),
             input_node_ids: Vec::new(),
             scope: if ferrum_core::gpu::op_attribution() { ferrum_core::gpu::current_layer() } else { "" },
         }
@@ -84,6 +90,12 @@ impl Node {
     /// Compute gradients for inputs given output gradient.
     pub fn backward(&self, grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
         self.function.backward(&self.saved_tensors, grad_output)
+    }
+
+    /// [`Self::backward`], computing only the gradients of inputs that
+    /// require grad. Without recorded inputs every gradient is computed.
+    pub fn backward_needed(&self, grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
+        self.function.backward_needed(&self.saved_tensors, grad_output, &self.needs_grad)
     }
 }
 
@@ -165,7 +177,15 @@ impl ComputationGraph {
 
         // Create the new node
         let mut node = Node::new(function, input_nodes.clone(), saved_tensors);
-        node.input_tensors = input_tensors;
+        node.needs_grad = input_tensors.iter().map(|t| t.requires_grad()).collect();
+        node.leaf_inputs = input_tensors
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let leaf = input_node_ids.get(i).copied().flatten().is_none();
+                (leaf && t.requires_grad()).then_some(t)
+            })
+            .collect();
         node.input_node_ids = input_node_ids;
         let node_id = node.id;
 
@@ -203,7 +223,8 @@ impl ComputationGraph {
             inputs: n.inputs.clone(),
             num_outputs: n.num_outputs,
             saved_tensors: n.saved_tensors.clone(),
-            input_tensors: n.input_tensors.clone(),
+            leaf_inputs: n.leaf_inputs.clone(),
+            needs_grad: n.needs_grad.clone(),
             input_node_ids: n.input_node_ids.clone(),
             scope: n.scope,
         })
@@ -220,11 +241,38 @@ impl ComputationGraph {
                 inputs: n.inputs.clone(),
                 num_outputs: n.num_outputs,
                 saved_tensors: n.saved_tensors.clone(),
-                input_tensors: n.input_tensors.clone(),
+                leaf_inputs: n.leaf_inputs.clone(),
+                needs_grad: n.needs_grad.clone(),
                 input_node_ids: n.input_node_ids.clone(),
             scope: n.scope,
             })
             .collect()
+    }
+
+    /// Remove `root` and every node it depends on from the graph and return
+    /// them by id. An error, with the graph unchanged, when one of them is
+    /// gone because an earlier backward consumed it. With `retain` the graph
+    /// keeps its nodes and the result holds copies that share their tensors.
+    pub(crate) fn take_ancestors(&self, root: NodeId, retain: bool) -> Result<BTreeMap<NodeId, Node>> {
+        let mut nodes = self.nodes.write();
+        let mut seen: BTreeMap<NodeId, ()> = BTreeMap::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if seen.insert(id, ()).is_some() {
+                continue;
+            }
+            let node = nodes.get(&id).ok_or_else(|| ferrum_core::FerrumError::AutogradError {
+                message: "backward through a graph that an earlier backward already consumed; its saved tensors \
+                          are freed. Run the first one with GradientTape::backward_retain_graph, or sum the losses"
+                    .into(),
+            })?;
+            stack.extend(node.inputs.iter().copied());
+        }
+        if retain {
+            drop(nodes);
+            return Ok(seen.into_keys().filter_map(|id| self.get_node(id).map(|n| (id, n))).collect());
+        }
+        Ok(seen.into_keys().filter_map(|id| nodes.remove(&id).map(|n| (id, n))).collect())
     }
 
     /// Clear the graph (used after backward pass or between iterations).

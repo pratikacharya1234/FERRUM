@@ -45,6 +45,7 @@ pub mod prelude {
     pub use crate::transformer::{
         MultiHeadAttention, TransformerEncoderLayer, LayerNorm as TransformerLayerNorm,
         PositionalEncoding, RotaryEmbedding, CausalSelfAttention, SwiGLU, causal_mask, causal_mask_on,
+        attn_softmax, attn_softmax_composed,
     };
 }
 

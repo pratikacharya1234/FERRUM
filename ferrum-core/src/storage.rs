@@ -44,6 +44,8 @@ struct CudaFns {
     cu_mem_alloc: unsafe extern "C" fn(*mut u64, usize) -> i32,
     cu_ctx_synchronize: unsafe extern "C" fn() -> i32,
     cu_mem_free: unsafe extern "C" fn(u64) -> i32,
+    /// Only for the out-of-memory message, so it may be missing.
+    cu_mem_get_info: Option<unsafe extern "C" fn(*mut usize, *mut usize) -> i32>,
 }
 
 // SAFETY: CUDA function pointers are process-wide constants after dlopen.
@@ -78,6 +80,7 @@ fn init_cuda_fns() -> Option<&'static CudaFns> {
                 cu_mem_alloc: resolve!(b"cuMemAlloc_v2\0"),
                 cu_ctx_synchronize: resolve!(b"cuCtxSynchronize\0"),
                 cu_mem_free: resolve!(b"cuMemFree_v2\0"),
+                cu_mem_get_info: resolve!(b"cuMemGetInfo_v2\0"),
             }
         }
     }).into()
@@ -120,6 +123,42 @@ pub(crate) mod cuda_cache {
     type FreeLists = HashMap<(usize, usize), Vec<u64>>;
     static FREE: Mutex<Option<FreeLists>> = Mutex::new(None);
     static CACHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    /// Bytes held by live buffers, and the most there have been; the same for
+    /// live plus cached. Rounded sizes, so they are what the driver handed out.
+    static LIVE: AtomicU64 = AtomicU64::new(0);
+    static PEAK_LIVE: AtomicU64 = AtomicU64::new(0);
+    static RESERVED: AtomicU64 = AtomicU64::new(0);
+    static PEAK_RESERVED: AtomicU64 = AtomicU64::new(0);
+
+    /// A buffer of `bytes` came into use; `fresh` when the driver allocated it.
+    pub(crate) fn count_alloc(bytes: usize, fresh: bool) {
+        let b = bytes as u64;
+        PEAK_LIVE.fetch_max(LIVE.fetch_add(b, Relaxed) + b, Relaxed);
+        if fresh {
+            PEAK_RESERVED.fetch_max(RESERVED.fetch_add(b, Relaxed) + b, Relaxed);
+        }
+    }
+
+    /// A buffer went out of use.
+    pub(crate) fn count_release(bytes: usize) {
+        LIVE.fetch_sub(bytes as u64, Relaxed);
+    }
+
+    /// The driver got `bytes` back.
+    pub(crate) fn count_free(bytes: usize) {
+        RESERVED.fetch_sub(bytes as u64, Relaxed);
+    }
+
+    pub(crate) fn memory_stats() -> crate::gpu::MemoryStats {
+        crate::gpu::MemoryStats {
+            allocated: LIVE.load(Relaxed),
+            peak_allocated: PEAK_LIVE.load(Relaxed),
+            reserved: RESERVED.load(Relaxed),
+            peak_reserved: PEAK_RESERVED.load(Relaxed),
+        }
+    }
 
     pub(crate) fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -170,6 +209,7 @@ pub(crate) fn cuda_empty_cache() -> u64 {
     let mut total = 0u64;
     for (bytes, ptr) in cuda_cache::drain() {
         crate::gpu::record(crate::gpu::GpuEvent::Free, bytes, || unsafe { (fns.cu_mem_free)(ptr) });
+        cuda_cache::count_free(bytes);
         total += bytes as u64;
     }
     total
@@ -242,6 +282,7 @@ impl StorageInner {
                     let bytes = if cache { cuda_cache::round(size) } else { size };
                     if let Some(p) = cache.then(|| cuda_cache::take(device_id, bytes)).flatten() {
                         crate::gpu::note(crate::gpu::GpuEvent::CachedAlloc, bytes);
+                        cuda_cache::count_alloc(bytes, false);
                         return Ok(Self { ptr: NonNull::new(p as *mut u8).unwrap(), size, capacity: bytes, device });
                     }
                     let alloc = |out: &mut u64| {
@@ -257,8 +298,13 @@ impl StorageInner {
                         result = alloc(&mut device_ptr);
                     }
                     if result != 0 || device_ptr == 0 {
-                        return Err(FerrumError::AllocationError { bytes: size, device });
+                        let (mut free, mut total) = (0usize, 0usize);
+                        if fns.cu_mem_get_info.is_none_or(|info| info(&mut free, &mut total) != 0) {
+                            (free, total) = (0, 0);
+                        }
+                        return Err(FerrumError::OutOfMemory { device, requested: size, free, total });
                     }
+                    cuda_cache::count_alloc(bytes, true);
                     return Ok(Self {
                         ptr: NonNull::new(device_ptr as *mut u8).unwrap(),
                         size,
@@ -497,6 +543,7 @@ impl Drop for StorageInner {
             #[cfg(feature = "cuda")]
             Device::Cuda(device_id) => {
                 let ptr = self.ptr.as_ptr() as u64;
+                cuda_cache::count_release(self.capacity);
                 if cuda_cache::enabled() {
                     // Back to the free list for the next buffer of this size.
                     cuda_cache::put(device_id, self.capacity, ptr);
@@ -504,6 +551,7 @@ impl Drop for StorageInner {
                     crate::gpu::record(crate::gpu::GpuEvent::Free, self.capacity, || unsafe {
                         (fns.cu_mem_free)(ptr)
                     });
+                    cuda_cache::count_free(self.capacity);
                 }
             }
             #[cfg(feature = "metal")]

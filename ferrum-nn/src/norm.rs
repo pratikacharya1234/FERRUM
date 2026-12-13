@@ -10,8 +10,15 @@ use crate::module::Module;
 /// y = x / sqrt(mean(x², last dim) + eps) * weight
 /// ```
 ///
-/// Built from differentiable tensor ops, so gradients reach the input and
-/// `weight`.
+/// On CUDA, an F32 contiguous input with an F32 contiguous `weight` on the
+/// same device runs the fused kernels (`Tensor::cuda_rms_norm`: one launch
+/// forward, one or two backward). Everything else (the CPU, other dtypes,
+/// non-contiguous views) composes differentiable tensor ops. Either way
+/// gradients reach the input and `weight`.
+///
+/// `FERRUM_RMSNORM_COMPOSED=1` turns the fused kernels off for the whole
+/// process: every RMSNorm composes the ops below, as before the fused
+/// kernels existed. It is read once, at the first forward.
 #[derive(Debug, Clone)]
 pub struct RMSNorm {
     /// Scale, shape `[dim]`, initialized to ones.
@@ -32,6 +39,12 @@ impl RMSNorm {
     }
 }
 
+/// `FERRUM_RMSNORM_COMPOSED=1`: no fused RMSNorm kernels in this process.
+fn composed_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_RMSNORM_COMPOSED").as_deref() == Ok("1"))
+}
+
 impl Module for RMSNorm {
     fn tensors_mut(&mut self) -> Vec<&mut Tensor> {
         vec![&mut self.weight]
@@ -43,6 +56,24 @@ impl Module for RMSNorm {
                 message: format!("RMSNorm({}) got input of shape {:?}", self.dim, input.shape()),
             });
         }
+        if !composed_forced() && input.cuda_rms_norm_supported(&self.weight) {
+            let (y, rstd) = input.cuda_rms_norm(&self.weight, self.eps)?;
+            return ferrum_core::autograd_ops::record_rms_norm(input, &self.weight, y, rstd);
+        }
+        // The composed formula. On CUDA each step below is its own f32
+        // kernel. Per row x[0..D] (D = self.dim), with eps = self.eps and
+        // the [D] weight w:
+        //   sq[j] = x[j] * x[j]            pow_scalar (exponent 2 is x*x)
+        //   s     = sq[0] + ... + sq[D-1]  sum_dim: one thread per row, adds
+        //                                  in order j = 0, 1, ..., D-1
+        //   ms    = s * (float)(1/D)       mul_scalar (1/D rounded to f32)
+        //   v     = ms + (float)eps        add_scalar (eps rounded to f32)
+        //   r     = powf(v, -0.5f)         pow_scalar
+        //   y[j]  = (x[j] * r) * w[j]      mul (r broadcast over the row),
+        //                                  then mul (w broadcast over rows)
+        // The language model uses eps = 1e-5 (NORM_EPS in
+        // ferrum-examples/src/lm.rs). A fused version must compute the same
+        // function.
         let mean_sq = input.pow(2.0)?.sum_dim(-1, true)?.mul_scalar(1.0 / self.dim as f64)?;
         let inv_rms = mean_sq.add_scalar(self.eps)?.pow(-0.5)?;
         input.mul(&inv_rms)?.mul(&self.weight)

@@ -520,19 +520,163 @@ impl RotaryEmbedding {
     }
 
     /// Rotate `x` of shape `[..., seq, dim]` by position along `seq`.
+    ///
+    /// The composed computation, every step its own f32 op (on CUDA, its
+    /// own launch). With `half = dim / 2`, for position `t` and index `j`:
+    ///
+    /// ```text
+    /// cos[t][j], sin[t][j]   f32 tables [seq, dim] from cos_sin_on, built on
+    ///                        the host each call and uploaded: angle =
+    ///                        f32(t) * inv_freq(j % half), both halves equal
+    /// rotate                 [dim, dim] constant, one ±1 per column:
+    ///                        (x @ rotate)[j] = -x[j + half] for j < half,
+    ///                                           x[j - half] for j >= half
+    /// a = x * cos            elementwise, cos broadcast over leading dims
+    /// r = x @ rotate         matmul; each r[j] is a dot product over all
+    ///                        dim entries of x, so it is exactly ±x[partner]
+    ///                        for finite x (the other terms are ±0), and
+    ///                        NaN for every j of a row holding an inf or NaN
+    /// b = r * sin            elementwise
+    /// y = a + b              elementwise; y is a new contiguous tensor
+    /// ```
+    ///
+    /// Backward (rotate and the tables get no gradient): `dx = dy * cos +
+    /// (dy * sin) @ rotate^T`, where `(v @ rotate^T)[j] = v[j + half]` for
+    /// `j < half` and `-v[j - half]` for `j >= half`; the two contributions
+    /// to dx are added by the autograd accumulation.
+    ///
+    /// Call site (`CausalSelfAttention::forward`): `x` is `split_heads` of a
+    /// `[b, t, d_model]` projection, i.e. a permuted view `[b, heads, t,
+    /// head_dim]` with strides `[t * d_model, head_dim, d_model, 1]` (for
+    /// the language model, t = 128, d_model = 128, head_dim = 32: strides
+    /// `[16384, 32, 128, 1]`), not contiguous. It is called for q and for k.
+    ///
+    /// Launches per call of the composed ops on CUDA, from the b9b profile
+    /// at batch 256 (5 layers, so 10 calls; launch groups inside the
+    /// attention scope) and the gpu_smoke rope-scope check: forward one
+    /// `mul_nd` (`x * cos`, x strided, cos broadcast), several cuBLAS
+    /// `gemm_batched` calls for `x @ rotate` on the strided x (4 per call in
+    /// the language model, [256, 4, 128, 32]: one per head, batched over
+    /// the 256; 3 for a [3, 4, 5, 32] input), one `mul_row` (`r * sin`) and
+    /// one `add_flat`; backward two elementwise products (`dy * cos`, `dy *
+    /// sin`; `mul_nd` or `mul_row` depending on the layout of dy), one
+    /// cuBLAS `gemm` (`@ rotate^T` on the contiguous product) and two
+    /// `add_flat`.
+    ///
+    /// On CUDA, an F32 `x` of rank 2 to 4 (any strides) runs instead the
+    /// fused kernels (`Tensor::cuda_rope`): one launch forward, one
+    /// backward, the same f32 operations in the same order, reading `x`
+    /// through its strides. That is bitwise the composed result for finite
+    /// inputs, up to the sign of a zero. For an inf or NaN in `x` it differs:
+    /// the composed matmul spreads NaN (inf * 0) over the whole row, the
+    /// fused kernel only touches the elements whose formula reads it.
+    /// `FERRUM_ROPE_COMPOSED=1` turns the fused kernels off for the whole
+    /// process (read once); [`Self::apply_composed`] always composes.
     pub fn apply(&self, x: &Tensor) -> Result<Tensor> {
-        let shape = x.shape();
+        let shape = self.check_input(x)?;
+        let (cos, sin) = self.cos_sin_on(shape[shape.len() - 2], x.device())?;
+        if !rope_composed_forced() && x.cuda_rope_supported(&cos, &sin) {
+            let y = x.cuda_rope(&cos, &sin, false)?;
+            return ferrum_core::autograd_ops::record_rope(x, &cos, &sin, y);
+        }
+        self.composed(x, &cos, &sin)
+    }
+
+    /// [`Self::apply`] always from the composed ops, on any device.
+    pub fn apply_composed(&self, x: &Tensor) -> Result<Tensor> {
+        let shape = self.check_input(x)?;
+        let (cos, sin) = self.cos_sin_on(shape[shape.len() - 2], x.device())?;
+        self.composed(x, &cos, &sin)
+    }
+
+    fn check_input(&self, x: &Tensor) -> Result<Vec<usize>> {
+        let shape = x.shape().to_vec();
         if shape.len() < 2 || shape[shape.len() - 1] != self.dim {
             return Err(ferrum_core::FerrumError::InvalidShape {
                 message: format!("RotaryEmbedding({}) got input of shape {shape:?}", self.dim),
             });
         }
-        // cos, sin and the rotation are constants: build them on x's device
-        // (on the CPU they were a device mismatch for a GPU `x`).
-        let (cos, sin) = self.cos_sin_on(shape[shape.len() - 2], x.device())?;
-        let rotate = self.rotate.to_device(x.device())?;
-        x.mul(&cos)?.add(&x.matmul(&rotate)?.mul(&sin)?)
+        Ok(shape)
     }
+
+    fn composed(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+        // cos, sin and the rotation are constants, on x's device (on the CPU
+        // they were a device mismatch for a GPU `x`).
+        let rotate = self.rotate.to_device(x.device())?;
+        x.mul(cos)?.add(&x.matmul(&rotate)?.mul(sin)?)
+    }
+}
+
+/// `FERRUM_ROPE_COMPOSED=1`: no fused RoPE kernels in this process.
+fn rope_composed_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_ROPE_COMPOSED").as_deref() == Ok("1"))
+}
+
+/// `softmax(x * scale + mask)` over the last axis of `x`: the attention
+/// weights from raw scores `x` (e.g. `[b, heads, t, t]`) with an additive
+/// `mask` (e.g. [`causal_mask_on`], `[t, t]`, broadcast over the leading
+/// dims) or none.
+///
+/// Composed (any device and dtype): `x.mul_scalar(scale)`, then `add(mask)`
+/// (broadcast), then [`crate::activation::softmax`] on the last axis; each
+/// step is its own f32 op and the backward is softmax_backward, then the
+/// multiply by `scale` (see the comment in `CausalSelfAttention::forward`).
+///
+/// On CUDA, F32 `x` with no mask or a contiguous F32 mask of shape equal to
+/// the last two dims of `x` runs instead one fused kernel forward and one
+/// backward (`Tensor::cuda_attn_softmax`): the same f32 operations in the
+/// same order (the product and the sum rounded on their own, the
+/// reductions of the softmax kernel), so the result is meant to be the
+/// composed one bit for bit, inf and NaN included (gpu_smoke checks this
+/// on the GPU). A strided `x` is made contiguous first. Other masks
+/// (other shapes, strided, other dtypes) and the CPU take the composed ops. `FERRUM_ATTN_SOFTMAX_COMPOSED=1` turns the fused
+/// kernels off for the whole process (read once);
+/// [`attn_softmax_composed`] always composes.
+///
+/// `scale` is f64 and rounded to f32 as `mul_scalar` rounds it. The mask
+/// gets no gradient and must not require grad (an error on every path, so
+/// a model does not train differently on the CPU and the GPU). When `x`
+/// does not require grad, nothing is recorded.
+pub fn attn_softmax(x: &Tensor, scale: f64, mask: Option<&Tensor>) -> Result<Tensor> {
+    check_attn_mask(mask)?;
+    if !attn_softmax_composed_forced() && x.cuda_attn_softmax_supported(mask) {
+        let y = x.cuda_attn_softmax(scale, mask)?;
+        return ferrum_core::autograd_ops::record_attn_softmax(x, mask, scale, y);
+    }
+    composed_attn_softmax(x, scale, mask)
+}
+
+/// [`attn_softmax`] always from the composed ops (`mul_scalar`, `add`,
+/// `softmax`), on any device.
+pub fn attn_softmax_composed(x: &Tensor, scale: f64, mask: Option<&Tensor>) -> Result<Tensor> {
+    check_attn_mask(mask)?;
+    composed_attn_softmax(x, scale, mask)
+}
+
+fn check_attn_mask(mask: Option<&Tensor>) -> Result<()> {
+    if mask.is_some_and(|m| m.requires_grad()) {
+        return Err(ferrum_core::FerrumError::InvalidShape {
+            message: "attn_softmax: the mask gets no gradient; it must not require grad".into(),
+        });
+    }
+    Ok(())
+}
+
+fn composed_attn_softmax(x: &Tensor, scale: f64, mask: Option<&Tensor>) -> Result<Tensor> {
+    let scaled = x.mul_scalar(scale)?;
+    let masked = match mask {
+        Some(m) => scaled.add(m)?,
+        None => scaled,
+    };
+    crate::activation::softmax(&masked, -1)
+}
+
+/// `FERRUM_ATTN_SOFTMAX_COMPOSED=1`: no fused attention softmax kernels in
+/// this process.
+fn attn_softmax_composed_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_ATTN_SOFTMAX_COMPOSED").as_deref() == Ok("1"))
 }
 
 /// `[seq, seq]` additive causal mask: 0 on and below the diagonal, `-inf`
@@ -614,11 +758,54 @@ impl Module for CausalSelfAttention {
         let k = self.rope.apply(&self.split_heads(&self.wk.forward(x)?)?)?;
         let v = self.split_heads(&self.wv.forward(x)?)?;
 
-        let scores = q
-            .matmul(&k.transpose(-1, -2)?)?
-            .mul_scalar(1.0 / (self.head_dim as f64).sqrt())?
-            .add(&causal_mask_on(t, x.device())?)?;
-        let weights = crate::activation::softmax(&scores, -1)?;
+        // Attention scores, the composed computation. Each step is its own
+        // f32 op (on CUDA, its own launch), in this order:
+        //
+        //   raw     = q @ k^T              cuBLAS gemm_batched; a new
+        //                                  contiguous [b, heads, t, t]
+        //   scaled  = raw * scale          mul_scalar (scalar_kernel, op 2):
+        //                                  one f32 multiply per element
+        //   masked  = scaled + mask        add, mask [t, t] broadcast over
+        //                                  [b, heads] (add_row kernel): one
+        //                                  f32 add per element
+        //   weights = softmax(masked, -1)  last axis (softmax_rows_warp_kernel
+        //                                  for rows up to 1024, block kernel
+        //                                  above): per row m = max_j x[j],
+        //                                  s = sum_j exp(x[j] - m) (warp or
+        //                                  block reduction), y[j] =
+        //                                  exp(x[j] - m) / s
+        //
+        // scale = 1.0 / sqrt(head_dim), computed in f64 and passed to
+        // mul_scalar as f64, which rounds it to f32 (`scalar as f32`, on the
+        // CPU and on CUDA). For the language model, head_dim = 32: scale =
+        // 0.17677669529663687 (f64) -> 0.17677669 (f32 bits 0x3e3504f3).
+        //
+        // mask = causal_mask_on(t, device): F32 [t, t], contiguous, filled
+        // on the host on every forward and uploaded (an H2D copy, no
+        // launch): 0.0 on and below the diagonal (j <= i), -inf above. It is
+        // a new leaf that does not require grad.
+        //
+        // Backward, in reverse order (autograd): softmax_backward, on CUDA
+        // the last-axis kernel, g_m[j] = (dy[j] - dot) * y[j] with dot =
+        // sum_j dy[j] * y[j] per row and y the saved softmax output;
+        // add_backward hands g_m to `scaled` unchanged (same shape, no
+        // reduction, no launch) and computes nothing for the mask (it does
+        // not require grad); scale_backward multiplies by the same scalar,
+        // g_raw = g_m * f32(scale) (mul_scalar, its own launch). So
+        // d(raw) = mul_scalar(softmax_backward(y, dy), scale), each step
+        // rounded to f32, and the mask gets no gradient.
+        //
+        // Launches per layer on CUDA (b9 launch groups, b10 --launch-top
+        // 100, attention scope): forward mul_scalar, add_row, softmax;
+        // backward softmax_backward, mul_scalar.
+        //
+        // attn_softmax runs these steps as one fused launch forward
+        // (attn_softmax) and one backward (attn_softmax_backward) on CUDA,
+        // the same f32 operations in the same order; the composed ops stay
+        // for the CPU and with FERRUM_ATTN_SOFTMAX_COMPOSED=1.
+        let raw = q.matmul(&k.transpose(-1, -2)?)?;
+        let mask = causal_mask_on(t, x.device())?;
+        let weights = attn_softmax(&raw, 1.0 / (self.head_dim as f64).sqrt(), Some(&mask))?;
         let heads = weights.matmul(&v)?; // [b, heads, t, head_dim]
         let merged = heads.permute(&[0, 2, 1, 3])?.reshape(vec![b, t, d])?;
         self.wo.forward(&merged)

@@ -47,6 +47,19 @@ pub trait Function: Send + Sync {
         grad_output: &Tensor,
     ) -> Result<Vec<Option<Tensor>>>;
 
+    /// [`Self::backward`], told which inputs need a gradient (`needs[i]`
+    /// false: input `i` does not require grad and may get `None`; empty:
+    /// all do). The default computes every gradient.
+    fn backward_needed(
+        &self,
+        saved_tensors: &[Tensor],
+        grad_output: &Tensor,
+        needs: &[bool],
+    ) -> Result<Vec<Option<Tensor>>> {
+        let _ = needs;
+        self.backward(saved_tensors, grad_output)
+    }
+
     /// Clone this function into a boxed trait object.
     fn clone_box(&self) -> Box<dyn Function>;
 }

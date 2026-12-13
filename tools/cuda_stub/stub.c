@@ -28,6 +28,8 @@ int cuDeviceGetAttribute(int *v, int a, int d) {
     case 16: *v = 108; break;
     case 75: *v = 8; break;
     case 76: *v = 0; break;
+    case 36: *v = 1593000; break;  /* memory clock, kHz (A100 80GB) */
+    case 37: *v = 5120; break;     /* memory bus width, bits */
     default: *v = 1;
     }
     return 0;

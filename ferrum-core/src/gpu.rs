@@ -62,8 +62,54 @@ pub enum GpuActivation {
     Silu = 1,
 }
 
+/// One operand of [`GpuBackend::gemm_strided_f32`]: a batch of row-major
+/// `rows×cols` matrices (`rows×cols` is `m×k` for `a`, `k×n` for `b`) read
+/// from device memory without a copy.
+///
+/// - `trans == false`: element `(i, j)` of matrix `t` is at
+///   `ptr + (t·batch_stride + i·ld + j)·4`; needs `ld >= cols`.
+/// - `trans == true`: the matrix is the transpose of a stored row-major
+///   `cols×rows` one: `(i, j)` is at `ptr + (t·batch_stride + j·ld + i)·4`;
+///   needs `ld >= rows`.
+///
+/// `ptr` already includes the view offset. `batch_stride` may be 0 (the
+/// same matrix for every batch entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GemmOperand {
+    pub ptr: u64,
+    pub trans: bool,
+    pub ld: usize,
+    pub batch_stride: usize,
+}
+
 /// Compute backend for `Device::Cuda` tensors.
 pub trait GpuBackend: Send + Sync {
+    /// Whether [`Self::gemm_strided_f32`] is implemented. When false, matmul
+    /// makes its operands contiguous and calls [`Self::matmul_f32`] /
+    /// [`Self::matmul_batched_f32`].
+    fn supports_gemm_strided(&self) -> bool {
+        false
+    }
+
+    /// `batch` row-major products `C_t[m,n] = A_t[m,k] @ B_t[k,n]` with each
+    /// operand read through its own layout ([`GemmOperand`]); `C_t` is
+    /// contiguous `m×n` at `c + t·stride_c·4`. One cuBLAS call.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_strided_f32(
+        &self,
+        a: GemmOperand,
+        b: GemmOperand,
+        c: u64,
+        stride_c: usize,
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        let _ = (a, b, c, stride_c, batch, m, k, n);
+        Err("gemm_strided_f32 is not implemented by this backend".into())
+    }
+
     /// Row-major matmul: `c[m,n] = a[m,k] @ b[k,n]`, all contiguous.
     /// `batch` contiguous row-major matmuls: matrix `i` of `a` (`m×k`), `b`
     /// (`k×n`) and `c` (`m×n`) starts `i·m·k`, `i·k·n`, `i·m·n` elements in.
@@ -174,9 +220,106 @@ pub trait GpuBackend: Send + Sync {
         Err("softmax_backward_f32 not implemented by this backend".into())
     }
 
+    /// Fused attention softmax over the last axis of contiguous `[rows,
+    /// len]` `x`, one launch: `y = softmax(x * scale + mask)` per row, the
+    /// product and the sum each rounded to f32 (no FMA), then the reductions
+    /// of [`Self::softmax_f32`] on the last axis. `mask` 0 means no mask;
+    /// otherwise a contiguous `[mask_rows, len]` table, row `r` of `x` using
+    /// mask row `r % mask_rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_softmax_f32(&self, x: u64, mask: u64, y: u64, rows: usize, len: usize, mask_rows: usize, scale: f32) -> Result<(), String> {
+        let _ = (x, mask, y, rows, len, mask_rows, scale);
+        Err("attn_softmax_f32 not implemented by this backend".into())
+    }
+
+    /// Backward of [`Self::attn_softmax_f32`], one launch:
+    /// `dx = ((g - sum(g * y)) * y) * scale` per row of contiguous `[rows,
+    /// len]` tensors (the lines of [`Self::softmax_backward_f32`], then the
+    /// multiply by `scale`, rounded on its own).
+    fn attn_softmax_backward_f32(&self, y: u64, g: u64, dx: u64, rows: usize, len: usize, scale: f32) -> Result<(), String> {
+        let _ = (y, g, dx, rows, len, scale);
+        Err("attn_softmax_backward_f32 not implemented by this backend".into())
+    }
+
+    /// Fused rotary embedding, one launch: `x` of shape `dims` = `[n0, n1,
+    /// T, D]` (D even) read through `strides` (in elements), `cos` and `sin`
+    /// contiguous `[T, D]`, `y` a contiguous output. Forward `y = x*cos +
+    /// rot(x)*sin`; with `backward`, `x` is dy and `y` gets `dy*cos +
+    /// rot^T(dy*sin)`. Every product and sum rounded to f32 on its own.
+    #[allow(clippy::too_many_arguments)]
+    fn rope_f32(&self, x: u64, cos: u64, sin: u64, y: u64, dims: [usize; 4], strides: [i64; 4], backward: bool) -> Result<(), String> {
+        let _ = (x, cos, sin, y, dims, strides, backward);
+        Err("rope_f32 not implemented by this backend".into())
+    }
+
+    /// Fused RMSNorm over the last axis of contiguous `[rows, len]` `x`
+    /// with the `[len]` weight `w`: `y = (x * r) * w`,
+    /// `r = 1 / sqrt(sum(x^2) / len + eps)` per row, and `rstd[row] = r`.
+    /// A backend without it returns an error.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_f32(&self, x: u64, w: u64, y: u64, rstd: u64, rows: usize, len: usize, eps: f32) -> Result<(), String> {
+        let _ = (x, w, y, rstd, rows, len, eps);
+        Err("rms_norm_f32 not implemented by this backend".into())
+    }
+
+    /// Fused RMSNorm backward from `x`, `w`, the upstream gradient `g` and
+    /// the forward's `rstd`. `dx` 0 skips dx, `dw` 0 skips dw; with dw,
+    /// `part` is scratch of `rms_norm_dw_parts(rows, len).0 * len` floats.
+    /// dw is summed in a fixed order (no atomics). A backend without it
+    /// returns an error.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_backward_f32(
+        &self,
+        x: u64,
+        w: u64,
+        g: u64,
+        rstd: u64,
+        dx: u64,
+        part: u64,
+        dw: u64,
+        rows: usize,
+        len: usize,
+    ) -> Result<(), String> {
+        let _ = (x, w, g, rstd, dx, part, dw, rows, len);
+        Err("rms_norm_backward_f32 not implemented by this backend".into())
+    }
+
+    /// Multi-tensor sum of squares of the `g` of every entry of the table
+    /// at `tab` (see [`MtEntry`]) over the `nchunks` chunks at `chunks`:
+    /// per-chunk f64 partials into `partial` (`nchunks` f64), then their
+    /// sum in chunk order into `out` (2 f64: sum, sqrt(sum)) and, unless
+    /// `clip` is 0, the clip scale and flag for `max_norm` (2 f32). No
+    /// atomics. A backend without it returns an error.
+    #[allow(clippy::too_many_arguments)]
+    fn multi_sumsq_f32(
+        &self,
+        tab: u64,
+        chunks: u64,
+        nchunks: usize,
+        partial: u64,
+        out: u64,
+        clip: u64,
+        max_norm: f64,
+        elements: u64,
+    ) -> Result<(), String> {
+        let _ = (tab, chunks, nchunks, partial, out, clip, max_norm, elements);
+        Err("multi_sumsq_f32 not implemented by this backend".into())
+    }
+
+    /// One AdamW update of every entry of the table (one launch); `clip`
+    /// 0 means no clip scale. A backend without it returns an error.
+    fn multi_adamw_f32(&self, tab: u64, chunks: u64, nchunks: usize, clip: u64, s: MtAdamwScalars, elements: u64) -> Result<(), String> {
+        let _ = (tab, chunks, nchunks, clip, s, elements);
+        Err("multi_adamw_f32 not implemented by this backend".into())
+    }
+
     /// `op` over `n` contiguous elements into `out`, and its local
     /// derivative into `deriv` unless `deriv` is 0.
     fn activation_f32(&self, input: u64, out: u64, deriv: u64, n: usize, op: GpuActivation) -> Result<(), String>;
+
+    /// Backward of [`Self::activation_f32`] over `n` contiguous elements:
+    /// `out = grad * op'(x)`, the derivative rounded to f32 before the product.
+    fn activation_backward_f32(&self, x: u64, grad: u64, out: u64, n: usize, op: GpuActivation) -> Result<(), String>;
 
     /// ReLU backward over `n` contiguous elements: `out = x > 0 ? grad : 0`.
     fn relu_backward_f32(&self, x: u64, grad: u64, out: u64, n: usize) -> Result<(), String>;
@@ -318,15 +461,79 @@ pub fn record<R>(event: GpuEvent, bytes: usize, call: impl FnOnce() -> R) -> R {
 /// timed, under `(event, phase, layer, op)` with the current
 /// [`phase_scope`] and [`layer_scope`]; see [`op_stats`].
 pub fn record_op<R>(event: GpuEvent, op: &'static str, bytes: usize, call: impl FnOnce() -> R) -> R {
+    record_op_desc(event, op, bytes, || None, call)
+}
+
+/// [`record_op`] with a description of the call's operands, built by `desc`
+/// only when op attribution is on. Attributed calls are also aggregated by
+/// `(event, phase, layer, op, signature, flags)` in [`launch_stats`]; a call
+/// with no description is aggregated under the signature `"?"`.
+pub fn record_op_desc<R>(
+    event: GpuEvent,
+    op: &'static str,
+    bytes: usize,
+    desc: impl FnOnce() -> Option<LaunchDesc>,
+    call: impl FnOnce() -> R,
+) -> R {
     let (out, nanos) = timed(event, bytes, call);
     if op_attribution() {
-        let key = OpKey { event, phase: current_phase(), layer: current_layer(), op };
-        let mut m = OP_STATS.lock().unwrap_or_else(|e| e.into_inner());
+        let (phase, layer) = (current_phase(), current_layer());
+        {
+            let key = OpKey { event, phase, layer, op };
+            let mut m = OP_STATS.lock().unwrap_or_else(|e| e.into_inner());
+            let e = m.entry(key).or_default();
+            e.count += 1;
+            e.nanos += nanos;
+        }
+        let d = desc().unwrap_or_else(|| LaunchDesc { sig: "?".into(), flags: String::new(), bytes: 0 });
+        let key = LaunchKey { event, phase, layer, op, sig: d.sig, flags: d.flags };
+        let mut m = LAUNCH_STATS.lock().unwrap_or_else(|e| e.into_inner());
         let e = m.entry(key).or_default();
         e.count += 1;
         e.nanos += nanos;
+        e.bytes += d.bytes;
     }
     out
+}
+
+/// What one launch worked on, for [`launch_stats`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchDesc {
+    /// Operand shapes and strides, output shape and launch configuration,
+    /// e.g. `out[256,4,128,128] a[..]{strides} b[..]{strides} grid=65536x256`.
+    pub sig: String,
+    /// Layout of each input: `contig`, `bcast` (a stride-0 dimension) or
+    /// `strided` (any other non-contiguous view), e.g. `a=contig,b=bcast`.
+    pub flags: String,
+    /// Bytes the launch must read plus write at least: each input element
+    /// it reads once, each output element once.
+    pub bytes: u64,
+}
+
+/// Key of [`launch_stats`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LaunchKey {
+    pub event: GpuEvent,
+    pub phase: &'static str,
+    pub layer: &'static str,
+    pub op: &'static str,
+    pub sig: String,
+    pub flags: String,
+}
+
+/// Calls, nanoseconds (profiling mode only) and bytes under one [`LaunchKey`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaunchStat {
+    pub count: u64,
+    pub nanos: u64,
+    pub bytes: u64,
+}
+
+static LAUNCH_STATS: Mutex<BTreeMap<LaunchKey, LaunchStat>> = Mutex::new(BTreeMap::new());
+
+/// Snapshot of the per-launch totals since the last [`reset_op_stats`].
+pub fn launch_stats() -> BTreeMap<LaunchKey, LaunchStat> {
+    LAUNCH_STATS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Count `event`, run `call`, and in profiling mode time it; returns the
@@ -406,6 +613,7 @@ pub fn op_stats() -> BTreeMap<OpKey, OpCount> {
 pub fn reset_op_stats() {
     OP_STATS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     OP_SHAPES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    LAUNCH_STATS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Shapes seen by an attributed op: `(op, description)` -> `(calls, bytes)`.
@@ -558,14 +766,157 @@ pub fn cached_bytes() -> u64 {
     }
 }
 
+/// Device memory of this process's tensors, in bytes, counted at every
+/// allocation and release (so a peak cannot fall between two samples). The
+/// CUDA context and libraries are not included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    /// Held by live tensors.
+    pub allocated: u64,
+    pub peak_allocated: u64,
+    /// `allocated` plus the blocks the caching allocator keeps for reuse.
+    pub reserved: u64,
+    pub peak_reserved: u64,
+}
+
+/// The current [`MemoryStats`], over all CUDA devices; zeros without the
+/// `cuda` feature.
+pub fn memory_stats() -> MemoryStats {
+    #[cfg(feature = "cuda")]
+    {
+        crate::storage::cuda_cache::memory_stats()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        MemoryStats::default()
+    }
+}
+
 /// True once a GPU compute backend has been registered.
 pub fn backend_registered() -> bool {
     GPU_BACKEND.get().is_some()
 }
 
+/// Elements per chunk of the multi-tensor optimizer kernels: each chunk
+/// (one CUDA block of [`MT_THREADS`] threads) covers this many elements of
+/// one tensor, fewer at its end.
+pub const MT_CHUNK: usize = 4096;
+/// Threads per block of the multi-tensor optimizer kernels.
+pub const MT_THREADS: usize = 256;
+
+/// One tensor of a multi-tensor optimizer table, as the kernels read it
+/// (8 u64): device pointers of the parameter `p`, its gradient `g`, the
+/// moments read (`m_in`, `v_in`) and written (`m_out`, `v_out`), the element
+/// count `n`, and `flags` (bit 0: m_in and v_in hold state). Pointers a
+/// kernel does not use may be 0.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MtEntry {
+    pub p: u64,
+    pub g: u64,
+    pub m_in: u64,
+    pub v_in: u64,
+    pub m_out: u64,
+    pub v_out: u64,
+    pub n: u64,
+    pub flags: u64,
+}
+
+impl MtEntry {
+    /// The table as the kernels read it, followed by the chunk list (2 u64
+    /// per chunk: tensor index, first element), and the number of chunks.
+    /// Chunks run in table order, then element order; the split depends
+    /// only on the element counts.
+    pub fn table_and_chunks(entries: &[MtEntry]) -> (Vec<u64>, usize) {
+        let mut words = Vec::with_capacity(entries.len() * 8);
+        let mut chunks = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            words.extend_from_slice(&[e.p, e.g, e.m_in, e.v_in, e.m_out, e.v_out, e.n, e.flags]);
+            let mut start = 0u64;
+            while start < e.n {
+                chunks.extend_from_slice(&[i as u64, start]);
+                start += MT_CHUNK as u64;
+            }
+        }
+        let nchunks = chunks.len() / 2;
+        words.extend_from_slice(&chunks);
+        (words, nchunks)
+    }
+}
+
+/// The scalars of one AdamW update, rounded to f32 exactly as the
+/// per-tensor path rounds them (`ferrum_optim::Adam::step`): `decay` =
+/// f32(lr * weight_decay), `omb1` = f32(1 - beta1), `ibc1` = f32(1 / (1 -
+/// beta1^t)), and so on. `has_wd` false skips the decay, as the per-tensor
+/// path does when weight_decay is 0.
+#[derive(Clone, Copy, Debug)]
+pub struct MtAdamwScalars {
+    pub decay: f32,
+    pub b1: f32,
+    pub omb1: f32,
+    pub b2: f32,
+    pub omb2: f32,
+    pub ibc1: f32,
+    pub ibc2: f32,
+    pub eps: f32,
+    pub lr: f32,
+    pub has_wd: bool,
+}
+
+/// Longest RMSNorm row the fused CUDA kernels handle one warp per row;
+/// longer rows get a block per row.
+pub const RMS_NORM_WARP_MAX_LEN: usize = 1024;
+
+/// How the fused RMSNorm backward splits `rows` rows of `len` for the
+/// weight gradient: `(parts, rows_per_part)`. Each part (a CUDA block)
+/// sums its `rows_per_part` consecutive rows into one partial row; a second
+/// kernel adds the `parts` partial rows in order. At most 256 parts, and at
+/// least 8 rows per part for warp-per-row lengths (one row per warp of an
+/// 8-warp block). Depends only on the shape, so the summation order, and
+/// with it the bits of dw, is the same on every run.
+pub fn rms_norm_dw_parts(rows: usize, len: usize) -> (usize, usize) {
+    if rows == 0 {
+        return (0, 1);
+    }
+    let min_per_part = if len <= RMS_NORM_WARP_MAX_LEN { 8 } else { 1 };
+    let per_part = rows.div_ceil(256).max(min_per_part);
+    (rows.div_ceil(per_part), per_part)
+}
+
 #[cfg(test)]
 mod attribution_tests {
     use super::*;
+
+    #[test]
+    fn mt_chunks_cover_every_element_once() {
+        let ns = [1u64, 3, 127, 128, 4096, 4097, 8192, 0, 1_000_000];
+        let entries: Vec<MtEntry> = ns.iter().map(|&n| MtEntry { n, ..Default::default() }).collect();
+        let (words, nchunks) = MtEntry::table_and_chunks(&entries);
+        assert_eq!(words.len(), 8 * ns.len() + 2 * nchunks);
+        let chunks = &words[8 * ns.len()..];
+        let mut covered = vec![0u64; ns.len()];
+        for c in chunks.chunks(2) {
+            let (t, start) = (c[0] as usize, c[1]);
+            assert_eq!(start, covered[t], "chunks of tensor {t} in order, no gap");
+            covered[t] += (ns[t] - start).min(MT_CHUNK as u64);
+        }
+        assert_eq!(covered, ns.to_vec());
+    }
+
+    #[test]
+    fn rms_norm_dw_parts_cover_every_row_once() {
+        for len in [1usize, 344, 1024, 1025, 4097] {
+            for rows in [1usize, 5, 7, 8, 9, 255, 256, 257, 1000, 2048, 16384, 100_000] {
+                let (parts, per) = rms_norm_dw_parts(rows, len);
+                assert!(parts >= 1 && parts <= 256, "rows {rows} len {len}: {parts} parts");
+                assert!(parts * per >= rows && (parts - 1) * per < rows, "rows {rows} len {len}: {parts} x {per}");
+                if len <= RMS_NORM_WARP_MAX_LEN {
+                    assert!(per >= 8);
+                }
+            }
+        }
+        assert_eq!(rms_norm_dw_parts(0, 8), (0, 1));
+    }
+
 
     #[test]
     fn record_op_attributes_to_phase_layer_and_op() {
@@ -580,6 +931,9 @@ mod attribution_tests {
                 assert_eq!(current_layer(), "test_layer");
                 record_op(GpuEvent::Launch, "attr_test_op", 0, || ());
                 record_op(GpuEvent::Launch, "attr_test_op", 0, || ());
+                let d = || Some(LaunchDesc { sig: "[4]".into(), flags: "a=bcast".into(), bytes: 48 });
+                record_op_desc(GpuEvent::Launch, "attr_test_desc", 0, d, || ());
+                record_op_desc(GpuEvent::Launch, "attr_test_desc", 0, d, || ());
             }
             assert_eq!(current_layer(), "outer");
         }
@@ -587,9 +941,26 @@ mod attribution_tests {
         assert_eq!(current_layer(), "");
         let s = op_stats();
         assert_eq!(s.get(&key("attr_test_op")).map(|c| c.count), Some(2));
+        assert_eq!(s.get(&key("attr_test_desc")).map(|c| c.count), Some(2));
+        let l = launch_stats();
+        let lk = |op: &'static str, sig: &str, flags: &str| LaunchKey {
+            event: GpuEvent::Launch,
+            phase: "test_phase",
+            layer: "test_layer",
+            op,
+            sig: sig.into(),
+            flags: flags.into(),
+        };
+        let st = l.get(&lk("attr_test_desc", "[4]", "a=bcast")).copied().unwrap_or_default();
+        assert_eq!((st.count, st.bytes), (2, 96));
+        // A call without a description is still a launch group: the sum
+        // check against the launch counter must hold.
+        assert_eq!(l.get(&lk("attr_test_op", "?", "")).map(|c| c.count), Some(2));
         set_op_attribution(false);
         record_op(GpuEvent::Launch, "attr_test_off", 0, || ());
+        record_op_desc(GpuEvent::Launch, "attr_test_off", 0, || -> Option<LaunchDesc> { panic!("desc built with attribution off") }, || ());
         assert!(!op_stats().keys().any(|k| k.op == "attr_test_off"));
+        assert!(!launch_stats().keys().any(|k| k.op == "attr_test_off"));
     }
 
     #[test]
@@ -609,3 +980,4 @@ mod attribution_tests {
         .unwrap();
     }
 }
+

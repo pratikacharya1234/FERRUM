@@ -3,6 +3,27 @@
 All notable changes to FERRUM. Versions follow [SemVer](https://semver.org/);
 while the version is 0.x, a minor release may break the API.
 
+## Unreleased (perf-b3)
+
+Measurement only; no kernel changed.
+
+- Evidence (T4, batch 256, log `gpu_check_20261208-075333Z.log` at 255d63f):
+  mul (220 calls, 246 ms), add (224, 128 ms) and copy_strided (168, 51 ms)
+  are 78% of the profiled step.
+- Per-launch attribution, on only in the attribution steps: every kernel
+  launch and cuBLAS call records op, phase, layer, input shapes and
+  strides, `contig`/`bcast`/`strided` flags, output shape, grid x block,
+  and the bytes it must read plus write. `gpu_profile` aggregates by
+  (phase, layer, op, operands, flags) and prints the top 30 by GPU time
+  (`--launch-top`) with calls, ms per call, achieved GB/s and percent of
+  peak, a sum check against the launch counter, and a `PROFILE_LAUNCHES`
+  line. The peak is `2 x memory clock x bus width / 8` from
+  `CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE` and `_GLOBAL_MEMORY_BUS_WIDTH`,
+  printed with the GPU name; `--peak-gbs` now only overrides it (the
+  softmax floors use the same value instead of a fixed 320 GB/s).
+- `DeviceProperties` gains `memory_clock_khz`, `memory_bus_width_bits` and
+  `peak_memory_bandwidth()`. The CUDA stub reports A100 80GB values.
+
 ## Unreleased (perf-b2)
 
 Stage 1 of the per-token work: softmax only. No other kernel changed.
@@ -14,7 +35,7 @@ Stage 1 of the per-token work: softmax only. No other kernel changed.
   writing y once is 134 MB, a floor of 0.42 ms per call at a T4's 320 GB/s;
   the old kernel took about 37x that. `gpu_profile` now prints the shape,
   dtype, axis and this floor for softmax, log_softmax and softmax_backward
-  (`--peak-gbs`, default 320).
+  (`--peak-gbs`, default 320; perf-b3 reads it from the device).
 - Forward, last axis: a row-parallel kernel replaces the one-thread-per-row
   kernel: one warp per row up to 1,024 elements, one 256-thread block per
   row above, coalesced loads, warp-shuffle reductions, max-subtracted.

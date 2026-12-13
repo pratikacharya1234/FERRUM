@@ -10,7 +10,7 @@ What it runs, in order:
 1. `nvidia-smi` and the git commit.
 2. Rust 1.83+, installed if missing.
 3. A release build with `ferrum-core`'s `cuda` feature.
-4. The `gpu_smoke` example: all 151 checks must pass. It runs every check and
+4. The `gpu_smoke` example: all 487 checks must pass. It runs every check and
    lists each failure.
 5. The `ferrum-cuda` unit tests with `FERRUM_REQUIRE_GPU=1`, so the 19 GPU
    tests fail instead of returning early.
@@ -30,8 +30,13 @@ What it runs, in order:
    than a normal one; its speed comes from the untimed steps. The same timed
    steps are attributed per op: the top 15 ops by launch count and by GPU
    time, launches by phase (forward, backward, optimizer) and layer type,
-   and a `PROFILE_OPS` line. The check fails if the groups do not sum to the
-   launch counter.
+   and a `PROFILE_OPS` line. Each launch is also described (op, phase,
+   layer, input shapes and strides, `contig`/`bcast`/`strided` flags, output
+   shape, grid x block, bytes read plus written); the top 30 groups by GPU
+   time are printed with calls, ms per call, achieved GB/s and percent of
+   the peak DRAM bandwidth, `2 x memory clock x bus width / 8` from the
+   device attributes, with the GPU name; a `PROFILE_LAUNCHES` line follows.
+   The check fails if either grouping does not sum to the launch counter.
 9. A batch sweep: FERRUM and PyTorch tokens/s at batch 16, 64 and 256
    (sequence 128), and a fit of step time = fixed + per-token cost for each.
 10. A 3-epoch CIFAR-10 run on `cuda:0`, unless `FERRUM_SKIP_CIFAR=1`; then it

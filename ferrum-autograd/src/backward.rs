@@ -3,7 +3,7 @@
 //! This module implements the core backward algorithm that traverses
 //! the computation graph in reverse topological order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use ferrum_core::{Result, Tensor};
 
@@ -15,7 +15,14 @@ use crate::graph::{ComputationGraph, Node, NodeId};
 /// 1. Starting from the output with gradient = 1
 /// 2. Traversing nodes in reverse topological order
 /// 3. Accumulating gradients for nodes with multiple outputs
-/// 4. Storing gradients in tensors that require them
+/// 4. Storing gradients in the leaves that require them
+///
+/// The nodes `output` depends on are consumed: each node, the tensors it saved
+/// and the gradient of its output are freed once its backward has run. Only
+/// leaves keep a gradient, and a second backward through the same nodes is an
+/// error. Nodes `output` does not depend on stay in the graph. `retain_graph`
+/// keeps the nodes and what they saved, so backward can run through them again;
+/// the gradients are the same either way.
 ///
 /// # Arguments
 ///
@@ -32,7 +39,7 @@ use crate::graph::{ComputationGraph, Node, NodeId};
 ///     for (input, grad_input) in zip(node.inputs, grad_inputs):
 ///         grad_table[input] += grad_input
 /// ```
-pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
+pub fn backward(output: &Tensor, graph: &ComputationGraph, retain_graph: bool) -> Result<()> {
     // Disable autograd during backward pass to prevent recording gradient operations
     let _guard = ferrum_core::autograd_ops::NoGradGuard::new();
 
@@ -46,160 +53,74 @@ pub fn backward(output: &Tensor, graph: &ComputationGraph) -> Result<()> {
         });
     }
 
-    // Get all nodes and perform topological sort. `graph.nodes()` comes from a
-    // HashMap (random order per map), and the visit order decides the order in
-    // which gradients reaching one tensor are summed; sort by id (creation
-    // order) so the same graph always gives bit-identical gradients.
-    let mut nodes = graph.nodes();
-    nodes.sort_by_key(|n| n.id);
-    
-    if nodes.is_empty() {
+    let Some(root) = graph.get_node_for_tensor(output.autograd_id()) else {
+        // `output` was not produced by a recorded op (e.g. it is a leaf).
+        if output.requires_grad() && !graph.is_empty() {
+            output.set_grad(Some(Tensor::ones(output.shape_obj().clone(), output.dtype(), output.device())));
+        }
         return Ok(());
-    }
+    };
 
-    // Build reverse topological order
-    let sorted_nodes = topological_sort(&nodes)?;
+    // Take the nodes `output` depends on out of the graph: each is dropped,
+    // with the tensors it saved, as soon as its backward has run. Ids
+    // increase in creation order and an input's producer is always older, so
+    // decreasing id is a reverse topological order, and the same one on every
+    // run (the order decides how gradients reaching one tensor are summed).
+    let mut nodes = graph.take_ancestors(root, retain_graph)?;
 
-    // Initialize gradient accumulator
-    // Maps node ID -> accumulated gradient
+    // Gradient of each node's output, removed when the node consumes it.
     let mut grad_table: HashMap<NodeId, Tensor> = HashMap::new();
+    grad_table.insert(root, Tensor::ones(output.shape_obj().clone(), output.dtype(), output.device()));
 
-    // Seed the node that produced `output` with gradient 1. Do not use "the
-    // last sorted node": `graph.nodes()` iterates a HashMap, so that node is
-    // arbitrary and the seed would land on an intermediate op.
-    let seed = Tensor::ones(output.shape_obj().clone(), output.dtype(), output.device());
-    match graph.get_node_for_tensor(output.autograd_id()) {
-        Some(root) => {
-            grad_table.insert(root, seed);
-        }
-        None => {
-            // `output` was not produced by a recorded op (e.g. it is a leaf).
-            if output.requires_grad() {
-                output.set_grad(Some(seed));
-            }
-            return Ok(());
-        }
-    }
-
-    // Traverse in reverse order
-    for node in sorted_nodes.into_iter().rev() {
-        // Get accumulated gradient for this node's output
-        let grad_output = match grad_table.get(&node.id) {
-            Some(g) => g.clone(),
-            None => continue, // No gradient to propagate
+    while let Some((id, node)) = nodes.pop_last() {
+        let Some(grad_output) = grad_table.remove(&id) else {
+            continue; // No gradient to propagate
         };
         // Attribute this node's GPU calls, gradient accumulation included,
         // to the layer that recorded it.
         let _scope = ferrum_core::gpu::layer_scope(node.scope);
 
-        // Compute gradients for inputs
-        let input_grads = node.backward(&grad_output)?;
-
-        // Route each input gradient by position: to the input tensor itself
-        // (leaves and intermediates that require grad), and to the producer
-        // node's output gradient for further propagation.
-        if input_grads.len() != node.input_tensors.len() && !node.input_tensors.is_empty() {
+        // Compute gradients for the inputs that require grad; an input
+        // that does not (a constant: RoPE tables, mask, rotation) gets none.
+        let input_grads = node.backward_needed(&grad_output)?;
+        if input_grads.len() != node.needs_grad.len() && !node.needs_grad.is_empty() {
             return Err(ferrum_core::FerrumError::AutogradError {
                 message: format!(
                     "{}: backward returned {} gradients for {} inputs",
                     node.function.name(),
                     input_grads.len(),
-                    node.input_tensors.len()
+                    node.needs_grad.len()
                 ),
             });
         }
+
+        // This node is done: free its output's gradient and what it saved
+        // before the sums below allocate.
+        drop(grad_output);
+        let Node { leaf_inputs, input_node_ids, .. } = node;
+
+        // Route each input gradient by position: to the node that produced
+        // the input, or, for a leaf, to its `.grad()`. Intermediate results
+        // do not keep a gradient.
         for (i, grad) in input_grads.into_iter().enumerate() {
             let Some(grad) = grad else { continue };
-
-            if let Some(input_tensor) = node.input_tensors.get(i) {
-                if input_tensor.requires_grad() {
-                    let new_grad = match input_tensor.grad() {
-                        Some(existing) => existing.add(&grad)?,
-                        None => grad.clone(),
-                    };
-                    input_tensor.set_grad(Some(new_grad));
-                }
-            }
-
-            if let Some(Some(input_id)) = node.input_node_ids.get(i) {
-                grad_table
-                    .entry(*input_id)
-                    .and_modify(|existing| {
-                        if let Ok(sum) = existing.add(&grad) {
-                            *existing = sum;
-                        }
-                    })
-                    .or_insert(grad);
+            if let Some(Some(input_id)) = input_node_ids.get(i) {
+                let sum = match grad_table.remove(input_id) {
+                    Some(existing) => existing.add(&grad)?,
+                    None => grad,
+                };
+                grad_table.insert(*input_id, sum);
+            } else if let Some(Some(leaf)) = leaf_inputs.get(i) {
+                let sum = match leaf.grad() {
+                    Some(existing) => existing.add(&grad)?,
+                    None => grad,
+                };
+                leaf.set_grad(Some(sum));
             }
         }
     }
 
     Ok(())
-}
-
-/// Topological sort of computation graph nodes.
-///
-/// Returns nodes in dependency order (inputs before outputs).
-fn topological_sort(nodes: &[Node]) -> Result<Vec<Node>> {
-    let mut sorted = Vec::with_capacity(nodes.len());
-    let mut visited = HashSet::new();
-    let mut temp_visited = HashSet::new();
-
-    // Build node lookup
-    let node_map: HashMap<NodeId, &Node> = nodes.iter().map(|n| (n.id, n)).collect();
-
-    fn visit(
-        node_id: NodeId,
-        node_map: &HashMap<NodeId, &Node>,
-        visited: &mut HashSet<NodeId>,
-        temp_visited: &mut HashSet<NodeId>,
-        sorted: &mut Vec<Node>,
-    ) -> Result<()> {
-        if visited.contains(&node_id) {
-            return Ok(());
-        }
-        if temp_visited.contains(&node_id) {
-            return Err(ferrum_core::FerrumError::AutogradError {
-                message: "Cycle detected in computation graph".to_string(),
-            });
-        }
-
-        temp_visited.insert(node_id);
-
-        if let Some(&node) = node_map.get(&node_id) {
-            for &input_id in &node.inputs {
-                visit(input_id, node_map, visited, temp_visited, sorted)?;
-            }
-
-            temp_visited.remove(&node_id);
-            visited.insert(node_id);
-            sorted.push(Node {
-                id: node.id,
-                function: node.function.clone_box(),
-                inputs: node.inputs.clone(),
-                num_outputs: node.num_outputs,
-                saved_tensors: node.saved_tensors.clone(),
-                input_tensors: node.input_tensors.clone(),
-                input_node_ids: node.input_node_ids.clone(),
-                scope: node.scope,
-            });
-        }
-
-        Ok(())
-    }
-
-    // Visit all nodes
-    for node in nodes {
-        visit(
-            node.id,
-            &node_map,
-            &mut visited,
-            &mut temp_visited,
-            &mut sorted,
-        )?;
-    }
-
-    Ok(sorted)
 }
 
 /// Gradient checker for testing backward implementations.

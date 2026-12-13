@@ -52,10 +52,10 @@ exec > >(tee -a "$LOG") 2>&1
 
 MIN_RUST="1.83.0"
 export FERRUM_REQUIRE_GPU=1
-# Defaults only: full-FP32 matmul and a real GPU run of gpu_smoke.
-unset FERRUM_ALLOW_TF32 FERRUM_SMOKE_SELFTEST
+# Defaults only: full-FP32 matmul, fused RMSNorm, fused RoPE, fused attention softmax, multi-tensor AdamW and a real GPU run of gpu_smoke.
+unset FERRUM_ALLOW_TF32 FERRUM_SMOKE_SELFTEST FERRUM_RMSNORM_COMPOSED FERRUM_ROPE_COMPOSED FERRUM_ATTN_SOFTMAX_COMPOSED FERRUM_OPTIM_COMPOSED
 # gpu_smoke checks in this commit; fewer passing means some did not run.
-SMOKE_CHECKS=151
+SMOKE_CHECKS=586
 export CARGO_TERM_COLOR=never
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
 
@@ -243,17 +243,55 @@ else
     record FAIL "ferrum-cuda tests" "exit $rc; ${#missing[@]} of ${#GPU_TESTS[@]} GPU tests not ok: ${missing[*]:-none}"
 fi
 
+# GPU clocks, power, temperature and throttle reasons, logged at the start
+# and end of the benchmark sections (6-9) and before the profile, to tell a
+# slower session from a slower build. Logging only; nothing is checked.
+# Newer drivers call the throttle reasons clocks_event_reasons; older ones
+# only know clocks_throttle_reasons.
+gpu_clocks() {
+    local q="clocks.sm,clocks.mem,power.draw,temperature.gpu"
+    local line
+    line="$(nvidia-smi --query-gpu="$q,clocks_event_reasons.active,clocks_event_reasons.sw_power_cap,clocks_event_reasons.hw_slowdown,clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.hw_power_brake_slowdown" --format=csv,noheader 2>/dev/null | head -1)" \
+        || line=""
+    if [ -z "$line" ] || [[ "$line" == *"Field"* ]]; then
+        line="$(nvidia-smi --query-gpu="$q,clocks_throttle_reasons.active,clocks_throttle_reasons.sw_power_cap,clocks_throttle_reasons.hw_slowdown,clocks_throttle_reasons.sw_thermal_slowdown,clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.hw_power_brake_slowdown" --format=csv,noheader 2>&1 | head -1)"
+    fi
+    echo "GPU_CLOCKS at=$1 $(date -u +%H:%M:%SZ) sm,mem,power,temp,reasons_active,sw_power_cap,hw_slowdown,sw_thermal,hw_thermal,hw_power_brake: $line"
+}
+
+# Background GPU sampler around each timed run: nvidia-smi every 250 ms,
+# then one GPU_SAMPLES line with min/median/max SM clock, power and
+# temperature over the run. Logging only. Runs the command in this shell,
+# so run_capture's $out and $rc are kept.
+sample_stat() {  # $1 = column, $2 = file -> "min/median/max" or "n/a"
+    cut -d, -f"$1" "$2" | tr -d ' ' | grep -E '^[0-9]+(\.[0-9]+)?$' | sort -n |
+        awk '{ a[NR] = $1 } END { if (NR == 0) { print "n/a"; exit }
+             m = (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2
+             printf "%s/%s/%s", a[1], m, a[NR] }'
+}
+sampled() {  # $1 = section name, then the command
+    local name="$1"; shift
+    local f pid; f="$(mktemp)"
+    nvidia-smi --query-gpu=clocks.sm,power.draw,temperature.gpu --format=csv,noheader,nounits -lms 250 >"$f" 2>/dev/null &
+    pid=$!
+    "$@"
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    echo "GPU_SAMPLES section=$name n=$(grep -c . "$f") sm_mhz(min/med/max)=$(sample_stat 1 "$f") power_w=$(sample_stat 2 "$f") temp_c=$(sample_stat 3 "$f")"
+    rm -f "$f"
+}
+
 # ── 6. Matmul benchmark: FERRUM vs PyTorch ────────────────────────────
 section "Matmul benchmark: FERRUM"
+gpu_clocks benchmarks_start
 FERRUM_BENCH=""
 if [ "$BUILT" = 1 ]; then
-    run_capture "$EX/gpu_matmul_bench"; FERRUM_BENCH="$out"; frc=$rc
+    sampled matmul_ferrum run_capture "$EX/gpu_matmul_bench"; FERRUM_BENCH="$out"; frc=$rc
     echo "$FERRUM_BENCH"; echo "(exit $frc)"
 fi
 section "Matmul benchmark: PyTorch"
 TORCH_BENCH=""
 if [ -n "$PY" ] && "$PY" -c 'import torch' 2>/dev/null; then
-    run_capture "$PY" ferrum-examples/examples/gpu_matmul_bench.py; TORCH_BENCH="$out"; trc=$rc
+    sampled matmul_pytorch run_capture "$PY" ferrum-examples/examples/gpu_matmul_bench.py; TORCH_BENCH="$out"; trc=$rc
     echo "$TORCH_BENCH"; echo "(exit $trc)"
 else
     echo "PyTorch is not importable (Colab ships it; run: pip install torch)."
@@ -346,7 +384,7 @@ if [ "$BUILT" != 1 ]; then
 elif [ "$SHAKES_OK" != 1 ]; then
     record FAIL "train_shakespeare FERRUM GPU" "no Tiny Shakespeare at $SHAKES"
 else
-    run_capture "$EX/train_shakespeare" --data "$SHAKES" --out "$REPO/target/shakespeare_ferrum_gpu" \
+    sampled train_ferrum run_capture "$EX/train_shakespeare" --data "$SHAKES" --out "$REPO/target/shakespeare_ferrum_gpu" \
         --device cuda --ckpt-every 200 "${LM_ARGS[@]}"
     echo "$out"; FERRUM_LM="$out"
     IFS='|' read -r st det <<<"$(lm_status "$out" "$rc" "Cuda(0)")"
@@ -357,7 +395,7 @@ if [ "$SHAKES_OK" != 1 ]; then
 elif [ -z "$PY" ] || ! "$PY" -c 'import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)' 2>/dev/null; then
     record FAIL "train_shakespeare PyTorch GPU" "PyTorch with CUDA not available"
 else
-    run_capture "$PY" ferrum-examples/examples/train_shakespeare.py --data "$SHAKES" \
+    sampled train_pytorch run_capture "$PY" ferrum-examples/examples/train_shakespeare.py --data "$SHAKES" \
         --out "$REPO/target/shakespeare_torch_gpu" --device cuda "${LM_ARGS[@]}"
     echo "$out"; TORCH_LM="$out"
     IFS='|' read -r st det <<<"$(lm_status "$out" "$rc" "cuda")"
@@ -389,14 +427,17 @@ fi
 
 # ── 8. Profile one training step, batch 16 and batch 256 ──────────────
 section "Profile: one train_shakespeare step on GPU (batch 16 and 256)"
+gpu_clocks profile_start
 # Per batch size: counts per step (kernel launches, cuBLAS calls,
 # cuMemAlloc/cuMemFree, copies and bytes, syncs) from ferrum_core::gpu::stats;
 # then the same steps with a device sync around every call, to split the time
 # into cuBLAS, NVRTC kernels, copies, alloc/free and host; then per-op
 # attribution of those profiled steps: top 15 ops by launch count and by GPU
 # time, launches per phase (forward, backward, optimizer) and layer type, and
-# a PROFILE_OPS line. At each batch size the groups must sum to the launch
-# counter.
+# a PROFILE_OPS line; then per launch (op, phase, layer, operand shapes,
+# strides and layout, bytes) the top 30 groups by GPU time with achieved GB/s
+# and percent of the peak from the device attributes, and a PROFILE_LAUNCHES
+# line. At each batch size both groupings must sum to the launch counter.
 for B in 16 256; do
     echo; echo "---- gpu_profile --profile, batch $B ----"
     if [ "$BUILT" != 1 ]; then
@@ -404,10 +445,12 @@ for B in 16 256; do
     elif [ "$SHAKES_OK" != 1 ]; then
         record FAIL "profile one step batch $B" "no Tiny Shakespeare at $SHAKES"; continue
     fi
-    run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20 --profile
+    sampled "profile_b$B" run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20 --profile
     echo "$out"
     line="$(echo "$out" | grep -E '^PROFILE ' | tail -1)"
     ops="$(echo "$out" | grep -E '^PROFILE_OPS ' | tail -1)"
+    lau="$(echo "$out" | grep -E '^PROFILE_LAUNCHES ' | tail -1)"
+    pl() { echo "$lau" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
     pf() { echo "$line" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
     po() { echo "$ops" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
     if [ $rc -ne 0 ] || [ -z "$line" ]; then
@@ -418,8 +461,12 @@ for B in 16 256; do
         record FAIL "profile one step batch $B" "PROFILE_OPS is for batch $(po batch)"
     elif [ "$(po launches)" != "$(po attributed)" ]; then
         record FAIL "profile one step batch $B" "per-op groups sum to $(po attributed) launches/step, counter says $(po launches)"
+    elif [ -z "$lau" ]; then
+        record FAIL "profile one step batch $B" "no PROFILE_LAUNCHES line"
+    elif [ "$(pl launches)" != "$(pl attributed)" ]; then
+        record FAIL "profile one step batch $B" "launch groups hold $(pl attributed) launches/step, counter says $(pl launches)"
     else
-        record PASS "profile one step batch $B" "$(pf step_ms) ms/step; $(pf launches) launches, $(pf cublas) cuBLAS, $(pf alloc) cuMemAlloc, $(pf free) cuMemFree, $(pf h2d)+$(pf d2h) H2D+D2H copies, $(pf syncs) syncs; top ms $(po top_ms | cut -d, -f1-3)"
+        record PASS "profile one step batch $B" "$(pf step_ms) ms/step; $(pf launches) launches, $(pf cublas) cuBLAS, $(pf alloc) cuMemAlloc, $(pf free) cuMemFree, $(pf h2d)+$(pf d2h) H2D+D2H copies, $(pf syncs) syncs; top ms $(po top_ms | cut -d, -f1-3); peak $(pl peak_gbs) GB/s"
     fi
 done
 
@@ -433,7 +480,7 @@ if [ "$BUILT" != 1 ] || [ "$SHAKES_OK" != 1 ]; then
 else
     sweep_ok=1
     for B in 16 64 256; do
-        run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20 --no-ops
+        sampled "sweep_ferrum_b$B" run_capture "$EX/gpu_profile" --data "$SHAKES" --device cuda --batch "$B" --warmup 5 --steps 20 --no-ops
         echo "$out" | grep -E '^(step time|PROFILE )'
         fl="$(echo "$out" | grep -E '^PROFILE ' | tail -1)"
         [ $rc -eq 0 ] && [ -n "$fl" ] || { echo "FERRUM batch $B: exit $rc"; sweep_ok=0; }
@@ -441,7 +488,7 @@ else
         fms="$(echo "$fl" | tr ' ' '\n' | sed -n 's/^step_ms=//p')"
         ttps=""; tms=""
         if [ -n "$PY" ] && "$PY" -c 'import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)' 2>/dev/null; then
-            run_capture "$PY" ferrum-examples/examples/train_shakespeare.py --data "$SHAKES" \
+            sampled "sweep_pytorch_b$B" run_capture "$PY" ferrum-examples/examples/train_shakespeare.py --data "$SHAKES" \
                 --out "$REPO/target/sweep_torch_$B" --device cuda --batch "$B" --steps 30 --warmup 5 \
                 --eval-every 1000 --eval-batches 1 --sample-len 0
             ttps="$(result_field "$out" tokens_per_sec)"
@@ -477,6 +524,7 @@ else
         record FAIL "batch sweep" "a run failed; see the section above"
     fi
 fi
+gpu_clocks benchmarks_end
 
 # ── 10. CIFAR-10 on GPU (FERRUM_SKIP_CIFAR=1 turns it off) ────────────
 section "CIFAR-10 short run on GPU"

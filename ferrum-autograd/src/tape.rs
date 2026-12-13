@@ -125,7 +125,9 @@ impl GradientTape {
     ///
     /// # Returns
     ///
-    /// A vector of gradients, one for each input tensor.
+    /// A vector of gradients, one for each input tensor (zeros for one that
+    /// `output` does not depend on). An error when an input is the result of a
+    /// recorded op: backward keeps gradients only for leaves.
     pub fn gradient(&self, output: &Tensor, inputs: &[&Tensor]) -> Result<Vec<Tensor>> {
         // Verify output is scalar
         if output.numel() != 1 {
@@ -137,8 +139,19 @@ impl GradientTape {
             });
         }
 
+        {
+            let graph = self.graph.lock();
+            if let Some(i) = inputs.iter().position(|t| graph.get_node_for_tensor(t.autograd_id()).is_some()) {
+                return Err(ferrum_core::FerrumError::AutogradError {
+                    message: format!(
+                        "gradient(): input {i} is the result of a recorded op; only leaf tensors keep a gradient"
+                    ),
+                });
+            }
+        }
+
         // Run backward pass
-        crate::backward::backward(output, &self.graph.lock())?;
+        crate::backward::backward(output, &self.graph.lock(), false)?;
 
         // Collect gradients for requested inputs
         let grads: Vec<Tensor> = inputs
@@ -215,7 +228,14 @@ impl GradientTape {
 
     /// Compute gradients via backward pass (internal method called from autograd_ops).
     fn backward(&self, output: &Tensor) -> Result<()> {
-        crate::backward::backward(output, &self.graph.lock())
+        crate::backward::backward(output, &self.graph.lock(), false)
+    }
+
+    /// `output.backward()` that keeps the graph, so a later backward can go
+    /// through the same nodes again (its gradients add to `.grad()`). What the
+    /// nodes saved stays in memory until the last backward or the tape's end.
+    pub fn backward_retain_graph(&self, output: &Tensor) -> Result<()> {
+        crate::backward::backward(output, &self.graph.lock(), true)
     }
 
     /// Get the current thread-local tape (if any).
@@ -234,6 +254,10 @@ impl crate::function::Function for BackwardFnAdapter {
     
     fn backward(&self, saved: &[Tensor], grad_output: &Tensor) -> Result<Vec<Option<Tensor>>> {
         self.0.backward(saved, grad_output)
+    }
+
+    fn backward_needed(&self, saved: &[Tensor], grad_output: &Tensor, needs: &[bool]) -> Result<Vec<Option<Tensor>>> {
+        self.0.backward_needed(saved, grad_output, needs)
     }
     
     fn clone_box(&self) -> Box<dyn crate::function::Function> {

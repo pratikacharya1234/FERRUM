@@ -27,7 +27,7 @@ impl Tensor {
     }
 
     #[cfg(not(feature = "cuda"))]
-    fn no_cuda<T>(op: &str) -> Result<T> {
+    pub(super) fn no_cuda<T>(op: &str) -> Result<T> {
         Err(FerrumError::not_implemented(format!("{op}: ferrum-core was built without the `cuda` feature")))
     }
 
@@ -45,7 +45,7 @@ impl Tensor {
             let outer: usize = shape[..dim].iter().product();
             let inner: usize = shape[dim + 1..].iter().product();
             let x = self.contiguous()?;
-            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
             // Profile only: what the softmax runs on, and its memory floor
             // (read x once, write y once).
             crate::gpu::note_op_shape(if log { "log_softmax" } else { "softmax" }, 2 * 4 * self.numel() as u64, || {
@@ -81,7 +81,7 @@ impl Tensor {
             let rows = if len == 0 { 0 } else { self.numel() / len };
             let y = self.contiguous()?;
             let g = grad.contiguous()?;
-            let dx = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+            let dx = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
             // Profile only: read y and g, write dx.
             crate::gpu::note_op_shape("softmax_backward", 3 * 4 * self.numel() as u64, || {
                 format!("{:?} {:?} dim={} rows={rows} row_len={len} inner=1", self.shape(), self.dtype, self.shape().len() - 1)
@@ -98,6 +98,302 @@ impl Tensor {
         }
     }
 
+    /// Whether [`Self::cuda_attn_softmax`] takes `self` (any strides; a
+    /// strided input is copied to a contiguous one first) with this mask:
+    /// `self` F32 on CUDA, rank >= 1, not empty; the mask, if any, F32 on
+    /// the same device, contiguous, of shape `[q, len]` equal to the last
+    /// two dimensions of `self` (so rank >= 2), e.g. `[t, t]` for attention
+    /// scores `[b, heads, t, t]`. Otherwise callers compose the scale, the
+    /// mask and the softmax from primitive ops.
+    pub fn cuda_attn_softmax_supported(&self, mask: Option<&Tensor>) -> bool {
+        let s = self.shape();
+        let r = s.len();
+        cfg!(feature = "cuda")
+            && self.device.is_cuda()
+            && self.dtype == DType::F32
+            && r >= 1
+            && self.numel() > 0
+            && mask.is_none_or(|m| {
+                r >= 2 && m.device == self.device && m.dtype == DType::F32 && m.is_contiguous() && m.shape() == &s[r - 2..]
+            })
+    }
+
+    /// Fused `softmax(self * scale + mask)` over the last axis of a CUDA F32
+    /// tensor, one launch: each element is `self * f32(scale)` rounded to
+    /// f32, plus the mask element (row `i` of the `[q, len]` mask for row
+    /// `i` of every `[q, len]` slice) rounded to f32, then the last-axis
+    /// softmax of [`Self::cuda_softmax`] with its reductions in the same
+    /// order. That is the composed `mul_scalar`, `add`, `softmax` bit for
+    /// bit. `scale` is rounded to f32 as `mul_scalar` rounds it. A strided
+    /// `self` is copied to a contiguous tensor first (one more launch).
+    /// Returns a new contiguous tensor. Requires
+    /// [`Self::cuda_attn_softmax_supported`].
+    pub fn cuda_attn_softmax(&self, scale: f64, mask: Option<&Tensor>) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        {
+            let backend = self.cuda_f32_backend("attn_softmax")?;
+            if !self.cuda_attn_softmax_supported(mask) {
+                return Err(FerrumError::InvalidShape {
+                    message: format!(
+                        "attn_softmax: x {:?} {:?}, mask {:?} not supported by the fused kernel",
+                        self.shape(),
+                        self.dtype,
+                        mask.map(|m| (m.shape().to_vec(), m.dtype, m.is_contiguous()))
+                    ),
+                });
+            }
+            let shape = self.shape();
+            let len = shape[shape.len() - 1];
+            let rows = self.numel() / len;
+            let (mask_ptr, mask_rows) = match mask {
+                Some(m) => (m.cuda_elem_ptr(), m.shape()[0]),
+                None => (0, 1),
+            };
+            let x = self.contiguous()?;
+            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
+            // Profile only: read x, write y (the mask is small and cached).
+            crate::gpu::note_op_shape("attn_softmax", 2 * 4 * self.numel() as u64, || {
+                format!("{:?} {:?} rows={rows} row_len={len} mask={:?}", shape, self.dtype, mask.map(|m| m.shape().to_vec()))
+            });
+            backend
+                .attn_softmax_f32(x.cuda_elem_ptr(), mask_ptr, out.cuda_elem_ptr(), rows, len, mask_rows, scale as f32)
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA attn_softmax failed: {e}") })?;
+            Ok(out)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (scale, mask);
+            Self::no_cuda("attn_softmax")
+        }
+    }
+
+    /// Backward of [`Self::cuda_attn_softmax`] in one kernel, `self` the
+    /// forward output `y` and `grad` the gradient of it: `dx = ((grad -
+    /// sum(grad * y)) * y) * f32(scale)` per row of the last axis, i.e.
+    /// [`Self::cuda_softmax_backward_last_dim`] followed by `mul_scalar`,
+    /// bit for bit. `grad` is made contiguous first if it is not.
+    pub fn cuda_attn_softmax_backward(&self, grad: &Tensor, scale: f64) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        {
+            let backend = self.cuda_f32_backend("attn_softmax_backward")?;
+            grad.cuda_f32_backend("attn_softmax_backward")?;
+            if self.shape() != grad.shape() || self.shape().is_empty() || grad.device != self.device {
+                return Err(FerrumError::InvalidShape {
+                    message: format!("attn_softmax_backward: y {:?} and grad {:?}", self.shape(), grad.shape()),
+                });
+            }
+            let len = *self.shape().last().unwrap();
+            let rows = if len == 0 { 0 } else { self.numel() / len };
+            let y = self.contiguous()?;
+            let g = grad.contiguous()?;
+            let dx = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
+            // Profile only: read y and g, write dx.
+            crate::gpu::note_op_shape("attn_softmax_backward", 3 * 4 * self.numel() as u64, || {
+                format!("{:?} {:?} rows={rows} row_len={len}", self.shape(), self.dtype)
+            });
+            backend
+                .attn_softmax_backward_f32(y.cuda_elem_ptr(), g.cuda_elem_ptr(), dx.cuda_elem_ptr(), rows, len, scale as f32)
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA attn_softmax backward failed: {e}") })?;
+            Ok(dx)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (grad, scale);
+            Self::no_cuda("attn_softmax_backward")
+        }
+    }
+
+    /// Whether [`Self::cuda_rope`] takes `self` (any strides) with these
+    /// tables: all F32 on the same CUDA device, `self` of rank 2 to 4 and
+    /// shape `[..., T, D]` with D even and nonzero, `cos` and `sin`
+    /// contiguous `[T, D]`, nothing empty. Otherwise callers compose RoPE
+    /// from primitive ops.
+    pub fn cuda_rope_supported(&self, cos: &Tensor, sin: &Tensor) -> bool {
+        let s = self.shape();
+        let r = s.len();
+        cfg!(feature = "cuda")
+            && self.device.is_cuda()
+            && (2..=4).contains(&r)
+            && [cos, sin].iter().all(|t| {
+                t.device == self.device && t.dtype == DType::F32 && t.is_contiguous() && t.shape() == &s[r - 2..]
+            })
+            && self.dtype == DType::F32
+            && s[r - 1] % 2 == 0
+            && self.numel() > 0
+    }
+
+    /// Fused rotary embedding (rotate-half layout) of a CUDA F32 tensor,
+    /// one launch, read through its strides. Forward (`backward` false):
+    /// `y = x*cos + rot(x)*sin`, `rot(x) = [-x2, x1]` over the halves of
+    /// the last axis. Backward (`self` is dy): `dx = dy*cos +
+    /// rot^T(dy*sin)`, `rot^T(v) = [v2, -v1]`. Each product and the sum
+    /// rounded to f32 on its own (no FMA), in the order of the composed
+    /// ops. Returns a new contiguous tensor of `self`'s shape. Requires
+    /// [`Self::cuda_rope_supported`].
+    pub fn cuda_rope(&self, cos: &Tensor, sin: &Tensor, backward: bool) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        {
+            let op = if backward { "rope_backward" } else { "rope" };
+            let backend = self.cuda_f32_backend(op)?;
+            if !self.cuda_rope_supported(cos, sin) {
+                return Err(FerrumError::InvalidShape {
+                    message: format!(
+                        "{op}: x {:?} {:?}, cos {:?}, sin {:?} not supported by the fused kernel",
+                        self.shape(),
+                        self.dtype,
+                        cos.shape(),
+                        sin.shape()
+                    ),
+                });
+            }
+            let (s, st) = (self.shape(), self.strides());
+            let pad = 4 - s.len();
+            let mut dims = [1usize; 4];
+            let mut strides = [0i64; 4];
+            for k in 0..s.len() {
+                dims[pad + k] = s[k];
+                strides[pad + k] = st[k] as i64;
+            }
+            let y = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
+            backend
+                .rope_f32(self.cuda_elem_ptr(), cos.cuda_elem_ptr(), sin.cuda_elem_ptr(), y.cuda_elem_ptr(), dims, strides, backward)
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA {op} failed: {e}") })?;
+            Ok(y)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (cos, sin, backward);
+            Self::no_cuda("rope")
+        }
+    }
+
+    /// Whether [`Self::cuda_rms_norm`] takes `self` (the input) and
+    /// `weight`: both F32, contiguous, on the same CUDA device, `weight` of
+    /// shape `[len]` with `len` the last dimension of `self`, and neither
+    /// empty. Otherwise callers compose the norm from primitive ops.
+    pub fn cuda_rms_norm_supported(&self, weight: &Tensor) -> bool {
+        cfg!(feature = "cuda")
+            && self.device.is_cuda()
+            && weight.device == self.device
+            && self.dtype == DType::F32
+            && weight.dtype == DType::F32
+            && self.is_contiguous()
+            && weight.is_contiguous()
+            && weight.shape().len() == 1
+            && self.shape().last() == Some(&weight.shape()[0])
+            && self.numel() > 0
+    }
+
+    /// Fused RMSNorm forward over the last axis of a CUDA F32 tensor, one
+    /// launch: `y = (x * r) * weight` with `r = 1 / sqrt(mean(x^2) + eps)`
+    /// per row. Returns `(y, rstd)`, `rstd` of shape `[rows]` holding `r`
+    /// for the backward. Requires [`Self::cuda_rms_norm_supported`].
+    pub fn cuda_rms_norm(&self, weight: &Tensor, eps: f64) -> Result<(Tensor, Tensor)> {
+        #[cfg(feature = "cuda")]
+        {
+            let backend = self.cuda_f32_backend("rms_norm")?;
+            if !self.cuda_rms_norm_supported(weight) {
+                return Err(FerrumError::InvalidShape {
+                    message: format!(
+                        "rms_norm: x {:?} {:?} contiguous={} and weight {:?} {:?} not supported by the fused kernel",
+                        self.shape(),
+                        self.dtype,
+                        self.is_contiguous(),
+                        weight.shape(),
+                        weight.dtype
+                    ),
+                });
+            }
+            let len = weight.shape()[0];
+            let rows = self.numel() / len;
+            let y = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
+            let rstd = Self::cuda_output([rows], DType::F32, self.device)?;
+            // Profile only: read x once, write y once.
+            crate::gpu::note_op_shape("rms_norm", 2 * 4 * self.numel() as u64, || {
+                format!("{:?} {:?} rows={rows} row_len={len}", self.shape(), self.dtype)
+            });
+            backend
+                .rms_norm_f32(self.cuda_elem_ptr(), weight.cuda_elem_ptr(), y.cuda_elem_ptr(), rstd.cuda_elem_ptr(), rows, len, eps as f32)
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA rms_norm failed: {e}") })?;
+            Ok((y, rstd))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (weight, eps);
+            Self::no_cuda("rms_norm")
+        }
+    }
+
+    /// Fused RMSNorm backward: `self` is the forward input `x`, with the
+    /// same `weight`, the forward's `rstd` and the output gradient `grad`
+    /// (made contiguous first if it is not). Returns `(dx, dw)`, each only
+    /// when asked for. dx alone is one launch; dw takes two (per-block
+    /// partial sums, then their sum in a fixed order), and dx comes from the
+    /// first of them. No atomics: the same inputs give the same bits.
+    pub fn cuda_rms_norm_backward(
+        &self,
+        weight: &Tensor,
+        rstd: &Tensor,
+        grad: &Tensor,
+        want_dx: bool,
+        want_dw: bool,
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
+        #[cfg(feature = "cuda")]
+        {
+            let backend = self.cuda_f32_backend("rms_norm_backward")?;
+            grad.cuda_f32_backend("rms_norm_backward")?;
+            if !self.cuda_rms_norm_supported(weight) || grad.shape() != self.shape() || grad.device != self.device {
+                return Err(FerrumError::InvalidShape {
+                    message: format!(
+                        "rms_norm_backward: x {:?}, weight {:?}, grad {:?} not supported by the fused kernel",
+                        self.shape(),
+                        weight.shape(),
+                        grad.shape()
+                    ),
+                });
+            }
+            let len = weight.shape()[0];
+            let rows = self.numel() / len;
+            if rstd.shape() != [rows] || !rstd.is_contiguous() || rstd.device != self.device {
+                return Err(FerrumError::InvalidShape { message: format!("rms_norm_backward: rstd {:?}, want [{rows}]", rstd.shape()) });
+            }
+            if !(want_dx || want_dw) {
+                return Ok((None, None));
+            }
+            let g = grad.contiguous()?;
+            let dx = want_dx.then(|| Self::cuda_output(self.shape.clone(), DType::F32, self.device)).transpose()?;
+            let (dw, part) = if want_dw {
+                let parts = crate::gpu::rms_norm_dw_parts(rows, len).0;
+                (
+                    Some(Self::cuda_output(weight.shape.clone(), DType::F32, self.device)?),
+                    Some(Self::cuda_output([parts, len], DType::F32, self.device)?),
+                )
+            } else {
+                (None, None)
+            };
+            let ptr = |t: &Option<Tensor>| t.as_ref().map_or(0, |t| t.cuda_elem_ptr());
+            backend
+                .rms_norm_backward_f32(
+                    self.cuda_elem_ptr(),
+                    weight.cuda_elem_ptr(),
+                    g.cuda_elem_ptr(),
+                    rstd.cuda_elem_ptr(),
+                    ptr(&dx),
+                    ptr(&part),
+                    ptr(&dw),
+                    rows,
+                    len,
+                )
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA rms_norm backward failed: {e}") })?;
+            Ok((dx, dw))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (weight, rstd, grad, want_dx, want_dw);
+            Self::no_cuda("rms_norm_backward")
+        }
+    }
+
     /// GELU or SiLU of a CUDA F32 tensor, and (when `with_derivative`) the
     /// elementwise derivative `d out / d x`, both new contiguous tensors.
     pub fn cuda_activation(&self, op: GpuActivation, with_derivative: bool) -> Result<(Tensor, Option<Tensor>)> {
@@ -105,8 +401,8 @@ impl Tensor {
         {
             let backend = self.cuda_f32_backend("activation")?;
             let x = self.contiguous()?;
-            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
-            let deriv = with_derivative.then(|| Self::cuda_output(self.shape.clone(), DType::F32, self.device));
+            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
+            let deriv = with_derivative.then(|| Self::cuda_output(self.shape.clone(), DType::F32, self.device)).transpose()?;
             backend
                 .activation_f32(
                     x.cuda_elem_ptr(),
@@ -122,6 +418,34 @@ impl Tensor {
         {
             let _ = (op, with_derivative);
             Self::no_cuda("activation")
+        }
+    }
+
+    /// GELU / SiLU backward with `self` the forward input: `grad * op'(self)`,
+    /// one kernel. The forward then saves its input, not a derivative.
+    pub fn cuda_activation_backward(&self, grad: &Tensor, op: GpuActivation) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        {
+            let backend = self.cuda_f32_backend("activation_backward")?;
+            grad.cuda_f32_only("activation_backward")?;
+            if self.shape() != grad.shape() || self.device != grad.device {
+                return Err(FerrumError::shape_mismatch(
+                    "activation_backward",
+                    format!("{:?} on {:?}", self.shape(), self.device),
+                    format!("{:?} on {:?}", grad.shape(), grad.device),
+                ));
+            }
+            let (x, g) = (self.contiguous()?, grad.contiguous()?);
+            let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
+            backend
+                .activation_backward_f32(x.cuda_elem_ptr(), g.cuda_elem_ptr(), out.cuda_elem_ptr(), self.numel(), op)
+                .map_err(|e| FerrumError::InternalError { message: format!("CUDA {op:?} backward failed: {e}") })?;
+            Ok(out)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (grad, op);
+            Self::no_cuda("activation_backward")
         }
     }
 
@@ -148,7 +472,7 @@ impl Tensor {
                     });
                 }
                 let (x, g) = (self.contiguous()?, grad.contiguous()?);
-                let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device);
+                let out = Self::cuda_output(self.shape.clone(), DType::F32, self.device)?;
                 backend
                     .relu_backward_f32(x.cuda_elem_ptr(), g.cuda_elem_ptr(), out.cuda_elem_ptr(), self.numel())
                     .map_err(|e| FerrumError::InternalError { message: format!("CUDA relu_backward failed: {e}") })?;
@@ -189,7 +513,7 @@ impl Tensor {
             let mut out_shape = indices.shape().to_vec();
             out_shape.push(dim);
             let w = weight.contiguous()?;
-            let out = Self::cuda_output(out_shape, DType::F32, weight.device);
+            let out = Self::cuda_output(out_shape, DType::F32, weight.device)?;
             let status = if check_bounds { Some(Tensor::zeros([1], DType::I32, weight.device)) } else { None };
             backend
                 .embedding_f32(
@@ -245,7 +569,7 @@ impl Tensor {
                 });
             }
             let (g, idx) = (grad.contiguous()?, indices.contiguous()?);
-            let out = Self::cuda_output([num, dim], DType::F32, grad.device);
+            let out = Self::cuda_output([num, dim], DType::F32, grad.device)?;
             backend
                 .embedding_backward_f32(g.cuda_elem_ptr(), idx.cuda_elem_ptr(), out.cuda_elem_ptr(), rows, num, dim, padding)
                 .map_err(|e| FerrumError::InternalError { message: format!("CUDA embedding_backward failed: {e}") })?;
